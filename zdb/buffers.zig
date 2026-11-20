@@ -39,6 +39,64 @@ pub const TableIndex = schema.Table(&.{
     // certain and a hit is certain. Absent on a `bytes` tree's table,
     // which carries `binary_fuse` instead.
     .{ .id = 10, .name = "egid_bitmap", .ty = schema.Bytes },
+    // What the table holds, counted as it was built (`TableStats`).
+    // Absent on a table written before the field existed, which a
+    // reader treats as unknown.
+    .{ .id = 11, .name = "stats", .ty = TableStats },
+});
+
+// Counts over a table's keys, by each key's newest version in the
+// table, so a tree's totals are sums over its tables and a tree's live
+// rows are one bitmap difference (Tree.computeStats). `key_count` on
+// the TableIndex counts versions; `distinct_keys` counts keys.
+pub const TableStats = schema.Table(&.{
+    .{ .id = 1, .name = "distinct_keys", .ty = schema.U32 },
+    // Keys whose newest version here is a state, a delta, a tombstone.
+    .{ .id = 2, .name = "state_keys", .ty = schema.U32 },
+    .{ .id = 3, .name = "delta_keys", .ty = schema.U32 },
+    .{ .id = 4, .name = "deleted_keys", .ty = schema.U32 },
+    // Bytes of the values that are newest states: over `state_keys`,
+    // the bytes of a live row.
+    .{ .id = 5, .name = "value_bytes", .ty = schema.U64 },
+    // A `rows` table's egids whose newest version here is a tombstone,
+    // as a roaring bitmap (zroar buffer); empty when none. With
+    // `egid_bitmap` over every table of a tree: live = OR(egid_bitmap)
+    // ANDNOT OR(tombstoned_egids), exact, since an egid is never reused.
+    .{ .id = 6, .name = "tombstoned_egids", .ty = schema.Bytes },
+    // An index table's sketch of its keys (sketch.Hll), for the tree's
+    // distinct count: merged across tables, a key in many of them
+    // counts once. Always written for an index table.
+    .{ .id = 7, .name = "key_hll", .ty = schema.Bytes },
+    // The distribution of an index table's keys, written once the
+    // table has `table/stats_builder.zig`'s `min_keys`: equi-depth
+    // boundaries, each with the keys at or below it (`key_hist`) and,
+    // for a posting table, the keys' cardinality at or below it
+    // (`key_card_hist`, `posting_card` along the key axis; by key, not
+    // by cardinality, which is `fan_out_hist`). The keys are cut to
+    // `sketch.Histogram.key_cut` bytes, which keeps their order.
+    .{ .id = 8, .name = "key_hist", .ty = schema.Array(KeyCount) },
+    .{ .id = 9, .name = "key_card_hist", .ty = schema.Array(KeyCount) },
+    // A posting table's rows: the cardinality of every newest state
+    // plus the net of every newest delta. Signed, since a table that
+    // holds a key's deltas but not its state can net below zero, and
+    // a tree's tables must sum to the folded rows. Always written.
+    .{ .id = 10, .name = "posting_card", .ty = schema.I64 },
+    // Over the states: the sum of `max egid - min egid + 1`, so
+    // `posting_card / egid_span` is how contiguous a value's rows are,
+    // and how many states have 1 row, 2-3, 4-7, ... (16 buckets by
+    // power of two). Always written, as they are a few words.
+    .{ .id = 11, .name = "egid_span", .ty = schema.U64 },
+    .{ .id = 12, .name = "fan_out_hist", .ty = schema.Array(schema.U32) },
+    // The keys with the most rows, up to 32, each over 1/256 of
+    // `posting_card`. Past the gate only.
+    .{ .id = 13, .name = "heavy_keys", .ty = schema.Array(KeyCount) },
+});
+
+// A key with a count: a histogram boundary with the total at or below
+// it, or a heavy key with its rows.
+pub const KeyCount = schema.Table(&.{
+    .{ .id = 1, .name = "key", .ty = schema.Bytes },
+    .{ .id = 2, .name = "count", .ty = schema.U64 },
 });
 
 pub const Op = schema.EnumDef(&.{
@@ -296,6 +354,8 @@ pub const records: []const schema.Named = &.{
     .{ .name = "RoaringDelta", .ty = RoaringDelta, .id = tableId(10) },
     .{ .name = "TableChange", .ty = TableChange, .id = tableId(11) },
     .{ .name = "SnapshotObject", .ty = SnapshotObject, .id = tableId(12) },
+    .{ .name = "TableStats", .ty = TableStats, .id = tableId(13) },
+    .{ .name = "KeyCount", .ty = KeyCount, .id = tableId(14) },
 
     // Packed records: no message id.
     .{ .name = "BlockVersion", .ty = BlockVersion },

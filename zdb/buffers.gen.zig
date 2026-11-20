@@ -71,6 +71,8 @@ pub fn parseMessageWithTail(buf: []const u8) Error!MessageReader {
         RoaringDeltaReader.TABLE_ID => .{ .RoaringDelta = try RoaringDeltaReader.init(payload_buf, 0) },
         TableChangeReader.TABLE_ID => .{ .TableChange = try TableChangeReader.init(payload_buf, 0) },
         SnapshotObjectReader.TABLE_ID => .{ .SnapshotObject = try SnapshotObjectReader.init(payload_buf, 0) },
+        TableStatsReader.TABLE_ID => .{ .TableStats = try TableStatsReader.init(payload_buf, 0) },
+        KeyCountReader.TABLE_ID => .{ .KeyCount = try KeyCountReader.init(payload_buf, 0) },
         else => zbuf.Error.Invalid,
     };
 }
@@ -88,6 +90,8 @@ pub const MessageReader = union(enum) {
     RoaringDelta: RoaringDeltaReader,
     TableChange: TableChangeReader,
     SnapshotObject: SnapshotObjectReader,
+    TableStats: TableStatsReader,
+    KeyCount: KeyCountReader,
 };
 
 pub const BlockIndexStruct = struct {
@@ -257,6 +261,7 @@ pub const TableIndexStruct = struct {
     blocks: []BlockIndexStruct = &.{},
     binary_fuse: ?BinaryFuseFilterStruct = null,
     egid_bitmap: []const u8 = &.{},
+    stats: ?TableStatsStruct = null,
     pub fn deinit(self: *TableIndexStruct, alloc: std.mem.Allocator) void {
         alloc.free(self.last_key);
         self.last_key = &.{};
@@ -267,6 +272,8 @@ pub const TableIndexStruct = struct {
         self.binary_fuse = null;
         alloc.free(self.egid_bitmap);
         self.egid_bitmap = &.{};
+        if (self.stats) |*_bf| _bf.deinit(alloc);
+        self.stats = null;
     }
 
     pub fn destroy(self: *TableIndexStruct, alloc: std.mem.Allocator) void {
@@ -295,6 +302,9 @@ pub const TableIndexStruct = struct {
         }
         if (self.binary_fuse) |_child| {
             s.binary_fuse = try _child.cloneValue(alloc);
+        }
+        if (self.stats) |_child| {
+            s.stats = try _child.cloneValue(alloc);
         }
         return s;
     }
@@ -328,6 +338,10 @@ pub const TableIndexStruct = struct {
             try writer.setBinaryFuse(child_off);
         }
         try writer.setEgidBitmap(self.egid_bitmap);
+        if (self.stats) |child| {
+            const child_off = try child.marshalTo(alloc, out);
+            try writer.setStats(child_off);
+        }
         const result = try writer.finish();
         return result.offset;
     }
@@ -338,7 +352,7 @@ pub const TableIndexReader = struct {
     t: zbuf.Table,
 
     pub const TABLE_ID: u16 = 46594;
-    pub const SIZE_BYTES: u16 = 58;
+    pub const SIZE_BYTES: u16 = 62;
 
     pub fn parseRoot(buf: []const u8) Error!Self {
         return .{ .t = try zbuf.Table.parseRoot(buf, TABLE_ID) };
@@ -393,6 +407,11 @@ pub const TableIndexReader = struct {
         return self.t.bytes(50);
     }
 
+    pub fn stats(self: Self) ?TableStatsReader {
+        const off = self.t.child(58) orelse return null;
+        return TableStatsReader.init(self.t.buf, off) catch null;
+    }
+
     pub fn cloneInto(self: Self, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) Error!u32 {
         var writer = try TableIndexWriter.initWithBuf(alloc, out);
         try writer.setFormatVersion(self.formatVersion());
@@ -418,6 +437,10 @@ pub const TableIndexReader = struct {
             try writer.setBinaryFuse(child_off);
         }
         try writer.setEgidBitmap(self.egidBitmap());
+        if (self.stats()) |child| {
+            const child_off = try child.cloneInto(alloc, out);
+            try writer.setStats(child_off);
+        }
         const result = try writer.finish();
         return result.offset;
     }
@@ -431,6 +454,7 @@ pub const TableIndexReader = struct {
         }
         if (self.binaryFuse()) |child_view| try child_view.verify();
         try self.t.verifyBytes(50);
+        if (self.stats()) |child_view| try child_view.verify();
     }
     pub fn toStructValue(self: Self, alloc: std.mem.Allocator) Error!TableIndexStruct {
         var s = TableIndexStruct{
@@ -456,6 +480,9 @@ pub const TableIndexReader = struct {
         if (self.binaryFuse()) |_child| {
             s.binary_fuse = try _child.toStructValue(alloc);
         }
+        if (self.stats()) |_child| {
+            s.stats = try _child.toStructValue(alloc);
+        }
         return s;
     }
     pub fn toStruct(self: Self, alloc: std.mem.Allocator) Error!*TableIndexStruct {
@@ -473,9 +500,9 @@ pub const TableIndexWriter = struct {
     w: zbuf.TableWriter,
 
     pub const TABLE_ID: u16 = 46594;
-    pub const SIZE_BYTES: u16 = 58;
+    pub const SIZE_BYTES: u16 = 62;
     /// Slots of nested tables, null until set.
-    const child_slots = [_]u16{46};
+    const child_slots = [_]u16{ 46, 58 };
 
     pub fn initWithBuf(alloc: std.mem.Allocator, buf: *std.ArrayList(u8)) Error!Self {
         return .{ .w = try zbuf.TableWriter.initWithBuf(alloc, buf, SIZE_BYTES, &child_slots) };
@@ -525,6 +552,10 @@ pub const TableIndexWriter = struct {
         return self.w.setBytes(50, data);
     }
 
+    pub fn setStats(self: *Self, child_off: u32) Error!void {
+        return self.w.setChild(58, child_off);
+    }
+
     pub fn set(self: *Self, values: anytype) Error!void {
         const Values = @TypeOf(values);
         if (@typeInfo(Values) != .@"struct") {
@@ -540,6 +571,7 @@ pub const TableIndexWriter = struct {
         if (@hasField(Values, "blocks")) try self.setBlocks(@field(values, "blocks"));
         if (@hasField(Values, "binary_fuse")) try self.setBinaryFuse(@field(values, "binary_fuse"));
         if (@hasField(Values, "egid_bitmap")) try self.setEgidBitmap(@field(values, "egid_bitmap"));
+        if (@hasField(Values, "stats")) try self.setStats(@field(values, "stats"));
     }
 
     pub fn finish(self: *Self) Error!TableIndexBuffer {
@@ -2633,6 +2665,584 @@ pub const SnapshotObjectWriter = struct {
     /// first on an empty buffer.
     pub fn finishWithTail(self: *Self) Error!SnapshotObjectBuffer {
         return self.w.finishWithTail(SnapshotObjectBuffer, TABLE_ID);
+    }
+
+    pub fn deinit(self: *Self) void {
+        self.w.deinit();
+    }
+};
+
+pub const TableStatsStruct = struct {
+    pub const TABLE_ID: u16 = 46605;
+    distinct_keys: u32 = 0,
+    state_keys: u32 = 0,
+    delta_keys: u32 = 0,
+    deleted_keys: u32 = 0,
+    value_bytes: u64 = 0,
+    tombstoned_egids: []const u8 = &.{},
+    key_hll: []const u8 = &.{},
+    key_hist: []KeyCountStruct = &.{},
+    key_card_hist: []KeyCountStruct = &.{},
+    posting_card: i64 = 0,
+    egid_span: u64 = 0,
+    fan_out_hist: []u32 = &.{},
+    heavy_keys: []KeyCountStruct = &.{},
+    pub fn deinit(self: *TableStatsStruct, alloc: std.mem.Allocator) void {
+        alloc.free(self.tombstoned_egids);
+        self.tombstoned_egids = &.{};
+        alloc.free(self.key_hll);
+        self.key_hll = &.{};
+        for (self.key_hist) |*_b| _b.deinit(alloc);
+        alloc.free(self.key_hist);
+        self.key_hist = &.{};
+        for (self.key_card_hist) |*_b| _b.deinit(alloc);
+        alloc.free(self.key_card_hist);
+        self.key_card_hist = &.{};
+        alloc.free(self.fan_out_hist);
+        self.fan_out_hist = &.{};
+        for (self.heavy_keys) |*_b| _b.deinit(alloc);
+        alloc.free(self.heavy_keys);
+        self.heavy_keys = &.{};
+    }
+
+    pub fn destroy(self: *TableStatsStruct, alloc: std.mem.Allocator) void {
+        self.deinit(alloc);
+        alloc.destroy(self);
+    }
+
+    fn cloneValue(self: TableStatsStruct, alloc: std.mem.Allocator) Error!TableStatsStruct {
+        var s = TableStatsStruct{
+            .distinct_keys = self.distinct_keys,
+            .state_keys = self.state_keys,
+            .delta_keys = self.delta_keys,
+            .deleted_keys = self.deleted_keys,
+            .value_bytes = self.value_bytes,
+            .posting_card = self.posting_card,
+            .egid_span = self.egid_span,
+        };
+        errdefer s.deinit(alloc);
+        s.tombstoned_egids = try alloc.dupe(u8, self.tombstoned_egids);
+        s.key_hll = try alloc.dupe(u8, self.key_hll);
+        s.fan_out_hist = try alloc.dupe(u32, self.fan_out_hist);
+        {
+            s.key_hist = try alloc.alloc(KeyCountStruct, self.key_hist.len);
+            @memset(s.key_hist, .{});
+            for (self.key_hist, 0..) |_child, _i| {
+                s.key_hist[_i] = try _child.cloneValue(alloc);
+            }
+        }
+        {
+            s.key_card_hist = try alloc.alloc(KeyCountStruct, self.key_card_hist.len);
+            @memset(s.key_card_hist, .{});
+            for (self.key_card_hist, 0..) |_child, _i| {
+                s.key_card_hist[_i] = try _child.cloneValue(alloc);
+            }
+        }
+        {
+            s.heavy_keys = try alloc.alloc(KeyCountStruct, self.heavy_keys.len);
+            @memset(s.heavy_keys, .{});
+            for (self.heavy_keys, 0..) |_child, _i| {
+                s.heavy_keys[_i] = try _child.cloneValue(alloc);
+            }
+        }
+        return s;
+    }
+
+    pub fn clone(self: TableStatsStruct, alloc: std.mem.Allocator) Error!*TableStatsStruct {
+        const ptr = try alloc.create(TableStatsStruct);
+        errdefer alloc.destroy(ptr);
+        ptr.* = try self.cloneValue(alloc);
+        return ptr;
+    }
+
+    pub fn marshalTo(self: TableStatsStruct, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) Error!u32 {
+        var writer = try TableStatsWriter.initWithBuf(alloc, out);
+        try writer.setDistinctKeys(self.distinct_keys);
+        try writer.setStateKeys(self.state_keys);
+        try writer.setDeltaKeys(self.delta_keys);
+        try writer.setDeletedKeys(self.deleted_keys);
+        try writer.setValueBytes(self.value_bytes);
+        try writer.setTombstonedEgids(self.tombstoned_egids);
+        try writer.setKeyHll(self.key_hll);
+        if (self.key_hist.len > 0) {
+            const offsets = try alloc.alloc(u32, self.key_hist.len);
+            defer alloc.free(offsets);
+            for (self.key_hist, 0..) |child, ci| {
+                offsets[ci] = try child.marshalTo(alloc, out);
+            }
+            try writer.setKeyHist(offsets);
+        }
+        if (self.key_card_hist.len > 0) {
+            const offsets = try alloc.alloc(u32, self.key_card_hist.len);
+            defer alloc.free(offsets);
+            for (self.key_card_hist, 0..) |child, ci| {
+                offsets[ci] = try child.marshalTo(alloc, out);
+            }
+            try writer.setKeyCardHist(offsets);
+        }
+        try writer.setPostingCard(self.posting_card);
+        try writer.setEgidSpan(self.egid_span);
+        if (self.fan_out_hist.len > 0) try writer.setFanOutHist(self.fan_out_hist);
+        if (self.heavy_keys.len > 0) {
+            const offsets = try alloc.alloc(u32, self.heavy_keys.len);
+            defer alloc.free(offsets);
+            for (self.heavy_keys, 0..) |child, ci| {
+                offsets[ci] = try child.marshalTo(alloc, out);
+            }
+            try writer.setHeavyKeys(offsets);
+        }
+        const result = try writer.finish();
+        return result.offset;
+    }
+};
+
+pub const TableStatsReader = struct {
+    const Self = @This();
+    t: zbuf.Table,
+
+    pub const TABLE_ID: u16 = 46605;
+    pub const SIZE_BYTES: u16 = 90;
+
+    pub fn parseRoot(buf: []const u8) Error!Self {
+        return .{ .t = try zbuf.Table.parseRoot(buf, TABLE_ID) };
+    }
+
+    pub fn init(buf: []const u8, base: u32) Error!Self {
+        return .{ .t = try zbuf.Table.init(buf, base) };
+    }
+
+    pub fn distinctKeys(self: Self) u32 {
+        return self.t.scalar(u32, 2);
+    }
+
+    pub fn stateKeys(self: Self) u32 {
+        return self.t.scalar(u32, 6);
+    }
+
+    pub fn deltaKeys(self: Self) u32 {
+        return self.t.scalar(u32, 10);
+    }
+
+    pub fn deletedKeys(self: Self) u32 {
+        return self.t.scalar(u32, 14);
+    }
+
+    pub fn valueBytes(self: Self) u64 {
+        return self.t.scalar(u64, 18);
+    }
+
+    pub fn tombstonedEgids(self: Self) []const u8 {
+        return self.t.bytes(26);
+    }
+
+    pub fn keyHll(self: Self) []const u8 {
+        return self.t.bytes(34);
+    }
+
+    pub fn keyHistLen(self: Self) u32 {
+        return self.t.arrayLen(42, 4);
+    }
+
+    pub fn keyHistAt(self: Self, i: u32) Error!KeyCountReader {
+        return KeyCountReader.init(self.t.buf, try self.t.arrayChild(42, i));
+    }
+
+    pub fn keyCardHistLen(self: Self) u32 {
+        return self.t.arrayLen(50, 4);
+    }
+
+    pub fn keyCardHistAt(self: Self, i: u32) Error!KeyCountReader {
+        return KeyCountReader.init(self.t.buf, try self.t.arrayChild(50, i));
+    }
+
+    pub fn postingCard(self: Self) i64 {
+        return self.t.scalar(i64, 58);
+    }
+
+    pub fn egidSpan(self: Self) u64 {
+        return self.t.scalar(u64, 66);
+    }
+
+    pub fn fanOutHistLen(self: Self) u32 {
+        return self.t.arrayLen(74, 4);
+    }
+
+    pub fn fanOutHistAt(self: Self, i: u32) Error!u32 {
+        return self.t.arrayScalar(u32, 74, i);
+    }
+
+    pub fn fanOutHistToSliceAlloc(self: Self, alloc: std.mem.Allocator) Error![]u32 {
+        return self.t.arrayToSliceAlloc(u32, 74, alloc);
+    }
+
+    pub fn heavyKeysLen(self: Self) u32 {
+        return self.t.arrayLen(82, 4);
+    }
+
+    pub fn heavyKeysAt(self: Self, i: u32) Error!KeyCountReader {
+        return KeyCountReader.init(self.t.buf, try self.t.arrayChild(82, i));
+    }
+
+    pub fn cloneInto(self: Self, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) Error!u32 {
+        var writer = try TableStatsWriter.initWithBuf(alloc, out);
+        try writer.setDistinctKeys(self.distinctKeys());
+        try writer.setStateKeys(self.stateKeys());
+        try writer.setDeltaKeys(self.deltaKeys());
+        try writer.setDeletedKeys(self.deletedKeys());
+        try writer.setValueBytes(self.valueBytes());
+        try writer.setTombstonedEgids(self.tombstonedEgids());
+        try writer.setKeyHll(self.keyHll());
+        const count_keyHist: u32 = self.keyHistLen();
+        if (count_keyHist != 0) {
+            var child_offsets_keyHist = try alloc.alloc(u32, @intCast(count_keyHist));
+            defer alloc.free(child_offsets_keyHist);
+            var i_keyHist: u32 = 0;
+            while (i_keyHist < count_keyHist) : (i_keyHist += 1) {
+                const child = try self.keyHistAt(i_keyHist);
+                child_offsets_keyHist[@intCast(i_keyHist)] = try child.cloneInto(alloc, out);
+            }
+            try writer.setKeyHist(child_offsets_keyHist);
+        }
+        const count_keyCardHist: u32 = self.keyCardHistLen();
+        if (count_keyCardHist != 0) {
+            var child_offsets_keyCardHist = try alloc.alloc(u32, @intCast(count_keyCardHist));
+            defer alloc.free(child_offsets_keyCardHist);
+            var i_keyCardHist: u32 = 0;
+            while (i_keyCardHist < count_keyCardHist) : (i_keyCardHist += 1) {
+                const child = try self.keyCardHistAt(i_keyCardHist);
+                child_offsets_keyCardHist[@intCast(i_keyCardHist)] = try child.cloneInto(alloc, out);
+            }
+            try writer.setKeyCardHist(child_offsets_keyCardHist);
+        }
+        try writer.setPostingCard(self.postingCard());
+        try writer.setEgidSpan(self.egidSpan());
+        const values_fanOutHist = try self.fanOutHistToSliceAlloc(alloc);
+        defer alloc.free(values_fanOutHist);
+        if (values_fanOutHist.len > 0) try writer.setFanOutHist(values_fanOutHist);
+        const count_heavyKeys: u32 = self.heavyKeysLen();
+        if (count_heavyKeys != 0) {
+            var child_offsets_heavyKeys = try alloc.alloc(u32, @intCast(count_heavyKeys));
+            defer alloc.free(child_offsets_heavyKeys);
+            var i_heavyKeys: u32 = 0;
+            while (i_heavyKeys < count_heavyKeys) : (i_heavyKeys += 1) {
+                const child = try self.heavyKeysAt(i_heavyKeys);
+                child_offsets_heavyKeys[@intCast(i_heavyKeys)] = try child.cloneInto(alloc, out);
+            }
+            try writer.setHeavyKeys(child_offsets_heavyKeys);
+        }
+        const result = try writer.finish();
+        return result.offset;
+    }
+
+    pub fn verify(self: Self) Error!void {
+        try self.t.verifyHeader();
+        try self.t.verifyBytes(26);
+        try self.t.verifyBytes(34);
+        try self.t.verifyArray(42, 4);
+        for (0..self.keyHistLen()) |i| {
+            try (try self.keyHistAt(@intCast(i))).verify();
+        }
+        try self.t.verifyArray(50, 4);
+        for (0..self.keyCardHistLen()) |i| {
+            try (try self.keyCardHistAt(@intCast(i))).verify();
+        }
+        try self.t.verifyArray(74, 4);
+        try self.t.verifyArray(82, 4);
+        for (0..self.heavyKeysLen()) |i| {
+            try (try self.heavyKeysAt(@intCast(i))).verify();
+        }
+    }
+    pub fn toStructValue(self: Self, alloc: std.mem.Allocator) Error!TableStatsStruct {
+        var s = TableStatsStruct{
+            .distinct_keys = self.distinctKeys(),
+            .state_keys = self.stateKeys(),
+            .delta_keys = self.deltaKeys(),
+            .deleted_keys = self.deletedKeys(),
+            .value_bytes = self.valueBytes(),
+            .posting_card = self.postingCard(),
+            .egid_span = self.egidSpan(),
+        };
+        errdefer s.deinit(alloc);
+        s.tombstoned_egids = try alloc.dupe(u8, self.tombstonedEgids());
+        s.key_hll = try alloc.dupe(u8, self.keyHll());
+        s.fan_out_hist = try self.fanOutHistToSliceAlloc(alloc);
+        {
+            const _cnt = self.keyHistLen();
+            s.key_hist = try alloc.alloc(KeyCountStruct, @intCast(_cnt));
+            @memset(s.key_hist, .{});
+            for (0.._cnt) |_i| {
+                const _child = try self.keyHistAt(@intCast(_i));
+                s.key_hist[_i] = try _child.toStructValue(alloc);
+            }
+        }
+        {
+            const _cnt = self.keyCardHistLen();
+            s.key_card_hist = try alloc.alloc(KeyCountStruct, @intCast(_cnt));
+            @memset(s.key_card_hist, .{});
+            for (0.._cnt) |_i| {
+                const _child = try self.keyCardHistAt(@intCast(_i));
+                s.key_card_hist[_i] = try _child.toStructValue(alloc);
+            }
+        }
+        {
+            const _cnt = self.heavyKeysLen();
+            s.heavy_keys = try alloc.alloc(KeyCountStruct, @intCast(_cnt));
+            @memset(s.heavy_keys, .{});
+            for (0.._cnt) |_i| {
+                const _child = try self.heavyKeysAt(@intCast(_i));
+                s.heavy_keys[_i] = try _child.toStructValue(alloc);
+            }
+        }
+        return s;
+    }
+    pub fn toStruct(self: Self, alloc: std.mem.Allocator) Error!*TableStatsStruct {
+        const ptr = try alloc.create(TableStatsStruct);
+        errdefer alloc.destroy(ptr);
+        ptr.* = try self.toStructValue(alloc);
+        return ptr;
+    }
+};
+
+pub const TableStatsBuffer = zbuf.Buffer(TableStatsReader);
+
+pub const TableStatsWriter = struct {
+    const Self = @This();
+    w: zbuf.TableWriter,
+
+    pub const TABLE_ID: u16 = 46605;
+    pub const SIZE_BYTES: u16 = 90;
+    /// Slots of nested tables, null until set.
+    const child_slots = [_]u16{};
+
+    pub fn initWithBuf(alloc: std.mem.Allocator, buf: *std.ArrayList(u8)) Error!Self {
+        return .{ .w = try zbuf.TableWriter.initWithBuf(alloc, buf, SIZE_BYTES, &child_slots) };
+    }
+
+    pub fn init(alloc: std.mem.Allocator) Error!Self {
+        return .{ .w = try zbuf.TableWriter.init(alloc, SIZE_BYTES, &child_slots) };
+    }
+
+    pub fn setDistinctKeys(self: *Self, v: u32) Error!void {
+        return self.w.setScalar(u32, 2, v);
+    }
+
+    pub fn setStateKeys(self: *Self, v: u32) Error!void {
+        return self.w.setScalar(u32, 6, v);
+    }
+
+    pub fn setDeltaKeys(self: *Self, v: u32) Error!void {
+        return self.w.setScalar(u32, 10, v);
+    }
+
+    pub fn setDeletedKeys(self: *Self, v: u32) Error!void {
+        return self.w.setScalar(u32, 14, v);
+    }
+
+    pub fn setValueBytes(self: *Self, v: u64) Error!void {
+        return self.w.setScalar(u64, 18, v);
+    }
+
+    pub fn setTombstonedEgids(self: *Self, data: []const u8) Error!void {
+        return self.w.setBytes(26, data);
+    }
+
+    pub fn setKeyHll(self: *Self, data: []const u8) Error!void {
+        return self.w.setBytes(34, data);
+    }
+
+    pub fn setKeyHist(self: *Self, values: []const u32) Error!void {
+        return self.w.setArray(u32, 42, values);
+    }
+
+    pub fn setKeyCardHist(self: *Self, values: []const u32) Error!void {
+        return self.w.setArray(u32, 50, values);
+    }
+
+    pub fn setPostingCard(self: *Self, v: i64) Error!void {
+        return self.w.setScalar(i64, 58, v);
+    }
+
+    pub fn setEgidSpan(self: *Self, v: u64) Error!void {
+        return self.w.setScalar(u64, 66, v);
+    }
+
+    pub fn setFanOutHist(self: *Self, values: []const u32) Error!void {
+        return self.w.setArray(u32, 74, values);
+    }
+
+    pub fn setHeavyKeys(self: *Self, values: []const u32) Error!void {
+        return self.w.setArray(u32, 82, values);
+    }
+
+    pub fn set(self: *Self, values: anytype) Error!void {
+        const Values = @TypeOf(values);
+        if (@typeInfo(Values) != .@"struct") {
+            @compileError("set() expects a struct literal like .{ .field = value }");
+        }
+        if (@hasField(Values, "distinct_keys")) try self.setDistinctKeys(@field(values, "distinct_keys"));
+        if (@hasField(Values, "state_keys")) try self.setStateKeys(@field(values, "state_keys"));
+        if (@hasField(Values, "delta_keys")) try self.setDeltaKeys(@field(values, "delta_keys"));
+        if (@hasField(Values, "deleted_keys")) try self.setDeletedKeys(@field(values, "deleted_keys"));
+        if (@hasField(Values, "value_bytes")) try self.setValueBytes(@field(values, "value_bytes"));
+        if (@hasField(Values, "tombstoned_egids")) try self.setTombstonedEgids(@field(values, "tombstoned_egids"));
+        if (@hasField(Values, "key_hll")) try self.setKeyHll(@field(values, "key_hll"));
+        if (@hasField(Values, "key_hist")) try self.setKeyHist(@field(values, "key_hist"));
+        if (@hasField(Values, "key_card_hist")) try self.setKeyCardHist(@field(values, "key_card_hist"));
+        if (@hasField(Values, "posting_card")) try self.setPostingCard(@field(values, "posting_card"));
+        if (@hasField(Values, "egid_span")) try self.setEgidSpan(@field(values, "egid_span"));
+        if (@hasField(Values, "fan_out_hist")) try self.setFanOutHist(@field(values, "fan_out_hist"));
+        if (@hasField(Values, "heavy_keys")) try self.setHeavyKeys(@field(values, "heavy_keys"));
+    }
+
+    pub fn finish(self: *Self) Error!TableStatsBuffer {
+        return self.w.finish(TableStatsBuffer);
+    }
+
+    /// Root must be at payload offset 0: initialize the root writer
+    /// first on an empty buffer.
+    pub fn finishWithTail(self: *Self) Error!TableStatsBuffer {
+        return self.w.finishWithTail(TableStatsBuffer, TABLE_ID);
+    }
+
+    pub fn deinit(self: *Self) void {
+        self.w.deinit();
+    }
+};
+
+pub const KeyCountStruct = struct {
+    pub const TABLE_ID: u16 = 46606;
+    key: []const u8 = &.{},
+    count: u64 = 0,
+    pub fn deinit(self: *KeyCountStruct, alloc: std.mem.Allocator) void {
+        alloc.free(self.key);
+        self.key = &.{};
+    }
+
+    pub fn destroy(self: *KeyCountStruct, alloc: std.mem.Allocator) void {
+        self.deinit(alloc);
+        alloc.destroy(self);
+    }
+
+    fn cloneValue(self: KeyCountStruct, alloc: std.mem.Allocator) Error!KeyCountStruct {
+        var s = KeyCountStruct{
+            .count = self.count,
+        };
+        errdefer s.deinit(alloc);
+        s.key = try alloc.dupe(u8, self.key);
+        return s;
+    }
+
+    pub fn clone(self: KeyCountStruct, alloc: std.mem.Allocator) Error!*KeyCountStruct {
+        const ptr = try alloc.create(KeyCountStruct);
+        errdefer alloc.destroy(ptr);
+        ptr.* = try self.cloneValue(alloc);
+        return ptr;
+    }
+
+    pub fn marshalTo(self: KeyCountStruct, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) Error!u32 {
+        var writer = try KeyCountWriter.initWithBuf(alloc, out);
+        try writer.setKey(self.key);
+        try writer.setCount(self.count);
+        const result = try writer.finish();
+        return result.offset;
+    }
+};
+
+pub const KeyCountReader = struct {
+    const Self = @This();
+    t: zbuf.Table,
+
+    pub const TABLE_ID: u16 = 46606;
+    pub const SIZE_BYTES: u16 = 18;
+
+    pub fn parseRoot(buf: []const u8) Error!Self {
+        return .{ .t = try zbuf.Table.parseRoot(buf, TABLE_ID) };
+    }
+
+    pub fn init(buf: []const u8, base: u32) Error!Self {
+        return .{ .t = try zbuf.Table.init(buf, base) };
+    }
+
+    pub fn key(self: Self) []const u8 {
+        return self.t.bytes(2);
+    }
+
+    pub fn count(self: Self) u64 {
+        return self.t.scalar(u64, 10);
+    }
+
+    pub fn cloneInto(self: Self, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) Error!u32 {
+        var writer = try KeyCountWriter.initWithBuf(alloc, out);
+        try writer.setKey(self.key());
+        try writer.setCount(self.count());
+        const result = try writer.finish();
+        return result.offset;
+    }
+
+    pub fn verify(self: Self) Error!void {
+        try self.t.verifyHeader();
+        try self.t.verifyBytes(2);
+    }
+    pub fn toStructValue(self: Self, alloc: std.mem.Allocator) Error!KeyCountStruct {
+        var s = KeyCountStruct{
+            .count = self.count(),
+        };
+        errdefer s.deinit(alloc);
+        s.key = try alloc.dupe(u8, self.key());
+        return s;
+    }
+    pub fn toStruct(self: Self, alloc: std.mem.Allocator) Error!*KeyCountStruct {
+        const ptr = try alloc.create(KeyCountStruct);
+        errdefer alloc.destroy(ptr);
+        ptr.* = try self.toStructValue(alloc);
+        return ptr;
+    }
+};
+
+pub const KeyCountBuffer = zbuf.Buffer(KeyCountReader);
+
+pub const KeyCountWriter = struct {
+    const Self = @This();
+    w: zbuf.TableWriter,
+
+    pub const TABLE_ID: u16 = 46606;
+    pub const SIZE_BYTES: u16 = 18;
+    /// Slots of nested tables, null until set.
+    const child_slots = [_]u16{};
+
+    pub fn initWithBuf(alloc: std.mem.Allocator, buf: *std.ArrayList(u8)) Error!Self {
+        return .{ .w = try zbuf.TableWriter.initWithBuf(alloc, buf, SIZE_BYTES, &child_slots) };
+    }
+
+    pub fn init(alloc: std.mem.Allocator) Error!Self {
+        return .{ .w = try zbuf.TableWriter.init(alloc, SIZE_BYTES, &child_slots) };
+    }
+
+    pub fn setKey(self: *Self, data: []const u8) Error!void {
+        return self.w.setBytes(2, data);
+    }
+
+    pub fn setCount(self: *Self, v: u64) Error!void {
+        return self.w.setScalar(u64, 10, v);
+    }
+
+    pub fn set(self: *Self, values: anytype) Error!void {
+        const Values = @TypeOf(values);
+        if (@typeInfo(Values) != .@"struct") {
+            @compileError("set() expects a struct literal like .{ .field = value }");
+        }
+        if (@hasField(Values, "key")) try self.setKey(@field(values, "key"));
+        if (@hasField(Values, "count")) try self.setCount(@field(values, "count"));
+    }
+
+    pub fn finish(self: *Self) Error!KeyCountBuffer {
+        return self.w.finish(KeyCountBuffer);
+    }
+
+    /// Root must be at payload offset 0: initialize the root writer
+    /// first on an empty buffer.
+    pub fn finishWithTail(self: *Self) Error!KeyCountBuffer {
+        return self.w.finishWithTail(KeyCountBuffer, TABLE_ID);
     }
 
     pub fn deinit(self: *Self) void {

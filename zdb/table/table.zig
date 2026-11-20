@@ -97,6 +97,9 @@ pub const Table = struct {
     /// or neither for a table written without one.
     binary_fuse: ?_binaryfuse.BinaryFuse(u16),
     egid_bm: ?zroar.Bitmap,
+    /// A `rows` table's tombstoned egids (`TableStats.tombstoned_egids`),
+    /// or null when it has none: what `Tree.refreshStats` subtracts.
+    tombstoned_bm: ?zroar.Bitmap,
     ref: std.atomic.Value(i32),
     /// The table's key bounds, primary only (namespace and table_id 0):
     /// compare them with `Key.orderPrimary`.
@@ -309,13 +312,25 @@ pub const Table = struct {
             null;
         errdefer if (egid_bm) |*bm| @constCast(bm).deinit();
 
-        // The serialized index carries the filter and the bitmap too;
+        // The tombstoned egids, copied out and released the same way.
+        const tombstoned_raw: String = if (table_index.stats) |st|
+            st.tombstoned_egids
+        else
+            &.{};
+        const tombstoned_bm: ?zroar.Bitmap = if (tombstoned_raw.len > 0)
+            try zroar.Bitmap.fromBufferCopy(allocator, tombstoned_raw)
+        else
+            null;
+        errdefer if (tombstoned_bm) |*bm| @constCast(bm).deinit();
+
+        // The serialized index carries the filter and the bitmaps too;
         // `index` is the rest: the block list and the `cached` bitset.
         const filter_bytes: u64 = if (binary_fuse) |*bf|
             bf.sizeInBytes()
         else
             0;
-        const egid_bytes: u64 = table_index.egid_bitmap.len;
+        const egid_bytes: u64 = table_index.egid_bitmap.len +
+            tombstoned_raw.len;
         const res: Resident = .{
             .index = (index_len -| (filter_bytes + egid_bytes)) +
                 cached.len * @sizeOf(std.atomic.Value(u64)),
@@ -325,6 +340,10 @@ pub const Table = struct {
 
         allocator.free(table_index.egid_bitmap);
         table_index.egid_bitmap = &.{};
+        if (table_index.stats) |*st| {
+            allocator.free(st.tombstoned_egids);
+            st.tombstoned_egids = &.{};
+        }
 
         const smallest_raw = if (table_index.blocks.len > 0) table_index.blocks[0].key else &.{};
         t.* = .{
@@ -333,6 +352,7 @@ pub const Table = struct {
             .index = table_index,
             .binary_fuse = binary_fuse,
             .egid_bm = egid_bm,
+            .tombstoned_bm = tombstoned_bm,
             .resident = res,
             .smallest = if (smallest_raw.len >= min_key_len)
                 Key{ .primary = smallest_raw }
@@ -364,6 +384,7 @@ pub const Table = struct {
         self.index.destroy(self.allocator);
         if (self.binary_fuse) |*bf| bf.deinit(self.allocator);
         if (self.egid_bm) |*bm| bm.deinit();
+        if (self.tombstoned_bm) |*bm| bm.deinit();
         self.obj.decrRef();
     }
 

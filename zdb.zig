@@ -18,6 +18,7 @@ pub const stats = @import("zdb/stats.zig");
 pub const binaryfusefilter = @import("zdb/binaryfusefilter.zig");
 pub const metrics = @import("zdb/metrics.zig");
 pub const validate = @import("zdb/validate.zig");
+pub const sketch = @import("zdb/sketch.zig");
 pub const vfs = @import("vfs");
 // Re-exported so consumers of `getBitmap` (the future SQL index reader)
 // get the Bitmap type from zdb itself, without their own zroar edge.

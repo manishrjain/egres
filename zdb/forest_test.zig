@@ -2129,6 +2129,195 @@ test "forest: a tombstone reads as absent" {
     try std.testing.expectEqualStrings("v", before.newest().value);
 }
 
+/// One version of row `egid` into the live memtable.
+fn putEgid(
+    f: *Forest,
+    egid: u64,
+    ts: u64,
+    meta: zdb.kv.Meta,
+    value: String,
+) !void {
+    const key = beKey(egid);
+    const items = [_]zdb.kv.Item{.{
+        .key = .{ .namespace = 1, .table_id = 0, .primary = &key },
+        .versions = .{ .one = .{ .ts = ts, .meta = meta, .value = value } },
+    }};
+    try f.put(&items);
+}
+
+test "forest: tree stats count live rows across flushes and compaction" {
+    const alloc = std.testing.allocator;
+    var tmp = try vfs.TmpDir.init(alloc);
+    defer tmp.deinit();
+
+    // Two levels, so the first push lands at the bottom and drops the
+    // tombstones under the read floor.
+    const f_live = try flags.Live(Config).create(alloc, .{
+        .max_levels = 2,
+        .lmax_target_bytes = push_lmax,
+    });
+    defer f_live.destroy();
+    var store = try vfs.Store.initFile(alloc, tmp.path, vfs.g());
+    defer store.deinit();
+    const f = try Forest.open(alloc, f_live, &store);
+    defer f.close();
+    const tree_id = try createTree(f, ns1_table0, .{}, .rows);
+
+    // Nothing installed: zero, not unknown.
+    var st = f.treeStats(1, tree_id) orelse return error.TestExpectedTree;
+    try std.testing.expectEqual(@as(u64, 0), st.rows_live);
+    try std.testing.expectEqual(@as(u32, 0), st.tables_unknown);
+
+    // 100 rows of 12 bytes, flushed: 100 live, 20 bytes each with the key.
+    var index: u64 = 1;
+    try f.newMemtable(index);
+    var egid: u64 = 1;
+    while (egid <= 100) : (egid += 1) {
+        try putEgid(f, egid, 10, .{}, "0123456789ab");
+    }
+    index += 1;
+    try f.newMemtable(index);
+    {
+        var flush = (try f.buildFlush()) orelse return error.TestExpectedFlush;
+        defer flush.changes.deinit(alloc);
+        index += 1;
+        try f.applyFlush(index, flush.changes.items, flush.newest_memtable_id);
+    }
+    _ = try f.refreshStaleStats(1);
+    st = f.treeStats(1, tree_id) orelse return error.TestExpectedTree;
+    try std.testing.expectEqual(@as(u64, 100), st.rows_live);
+    try std.testing.expectEqual(@as(u64, 100), st.state_keys);
+    try std.testing.expectEqual(@as(u32, 20), st.bytesPerRow());
+    try std.testing.expectEqual(@as(u64, 10), st.as_of_ts);
+
+    // Delete 1..10 and rewrite 11..20 in a second flush: 90 live. The
+    // rewritten rows are in both tables' egid bitmaps and counted once;
+    // the counters are per table, so the keys add up to 120.
+    egid = 1;
+    while (egid <= 10) : (egid += 1) {
+        try putEgid(f, egid, 20, .{ .kind = .deleted }, "");
+    }
+    while (egid <= 20) : (egid += 1) {
+        try putEgid(f, egid, 20, .{}, "0123456789ab");
+    }
+    index += 1;
+    try f.newMemtable(index);
+    {
+        var flush = (try f.buildFlush()) orelse return error.TestExpectedFlush;
+        defer flush.changes.deinit(alloc);
+        index += 1;
+        try f.applyFlush(index, flush.changes.items, flush.newest_memtable_id);
+    }
+    _ = try f.refreshStaleStats(1);
+    st = f.treeStats(1, tree_id) orelse return error.TestExpectedTree;
+    try std.testing.expectEqual(@as(u64, 90), st.rows_live);
+    try std.testing.expectEqual(@as(u64, 120), st.distinct_keys);
+    try std.testing.expectEqual(@as(u64, 110), st.state_keys);
+    try std.testing.expectEqual(@as(u64, 10), st.deleted_keys);
+    try std.testing.expectEqual(@as(u64, 20), st.as_of_ts);
+
+    // Compacted to the bottom with the floor past the deletes: the
+    // tombstones and the rows they shadow are gone, the count holds.
+    _ = f.setSnapshotTs(25);
+    const tree = f.getTree(1, tree_id) orelse return error.TestExpectedTree;
+    defer tree.release();
+    var rounds: usize = 0;
+    while (rounds < 4) : (rounds += 1) {
+        var comp = try buildCompaction(tree, f.snapshotTs());
+        defer comp.deinit(alloc);
+        if (comp.items.len == 0) break;
+        index += 1;
+        try tree.applyCompaction(index, comp.items);
+    }
+    try std.testing.expectEqual(@as(usize, 0), tree.numTablesAt(0));
+    _ = try f.refreshStaleStats(1);
+    st = f.treeStats(1, tree_id) orelse return error.TestExpectedTree;
+    try std.testing.expectEqual(@as(u64, 90), st.rows_live);
+    try std.testing.expectEqual(@as(u64, 90), st.distinct_keys);
+    try std.testing.expectEqual(@as(u64, 90), st.state_keys);
+    try std.testing.expectEqual(@as(u64, 0), st.deleted_keys);
+    try std.testing.expectEqual(@as(u64, 20), st.as_of_ts);
+
+    // A tree reopened from the manifest recomputes the same figures.
+    const reopened = try Tree.open(&f.ground, 1, tree_id);
+    defer reopened.release();
+    try reopened.refreshStats();
+    try std.testing.expectEqual(st, reopened.getStats());
+}
+
+test "forest: posting tree stats count rows through flush and fold" {
+    const alloc = std.testing.allocator;
+    var tmp = try vfs.TmpDir.init(alloc);
+    defer tmp.deinit();
+
+    // Two levels, so the push lands at the bottom and folds each
+    // key's chain into one state.
+    const f_live = try flags.Live(Config).create(alloc, .{
+        .max_levels = 2,
+        .lmax_target_bytes = push_lmax,
+    });
+    defer f_live.destroy();
+    var store = try vfs.Store.initFile(alloc, tmp.path, vfs.g());
+    defer store.deinit();
+    const f = try Forest.open(alloc, f_live, &store);
+    defer f.close();
+    const tree_id = try createTree(f, ns1_table0, .{}, .posting_index);
+    try f.newMemtable(1);
+
+    // Ten values, each a state of three rows and a delta adding two
+    // and removing one: four rows each once folded.
+    var name: [2]u8 = undefined;
+    for (0..10) |i| {
+        const base: u64 = @intCast(i * 100);
+        name = .{ 'k', @intCast('a' + i) };
+        try roar.putState(f, alloc, &name, 10, &.{ base, base + 1, base + 2 });
+        try roar.putDelta(f, alloc, &name, 20, &.{ base + 5, base + 6 }, &.{base});
+    }
+    try roar.flush(f, alloc, 2);
+    _ = try f.refreshStaleStats(1);
+
+    // In L0 the states and the deltas' nets add up to the same rows,
+    // and the sketch is exact over so few keys.
+    var st = f.treeStats(1, tree_id) orelse return error.TestExpectedTree;
+    try std.testing.expectEqual(@as(i64, 40), st.posting_card);
+    try std.testing.expectEqual(@as(u64, 10), st.ndistinct);
+    try std.testing.expectEqual(@as(u64, 10), st.distinct_keys);
+    try std.testing.expectEqual(@as(u64, 10), st.delta_keys);
+    try std.testing.expectEqual(@as(u32, 0), st.tables_with_hist);
+
+    const tree = f.getTree(1, tree_id) orelse return error.TestExpectedTree;
+    defer tree.release();
+    var index: u64 = 10;
+    var rounds: usize = 0;
+    while (rounds < 4) : (rounds += 1) {
+        var comp = try buildCompaction(tree, f.snapshotTs());
+        defer comp.deinit(alloc);
+        if (comp.items.len == 0) break;
+        index += 1;
+        try tree.applyCompaction(index, comp.items);
+    }
+    try std.testing.expectEqual(@as(usize, 0), tree.numTablesAt(0));
+    _ = try f.refreshStaleStats(1);
+
+    // Folded: ten states of four rows, base+1 to base+6, and no deltas
+    // left.
+    st = f.treeStats(1, tree_id) orelse return error.TestExpectedTree;
+    try std.testing.expectEqual(@as(i64, 40), st.posting_card);
+    try std.testing.expectEqual(@as(u64, 60), st.egid_span);
+    try std.testing.expectEqual(@as(u64, 10), st.ndistinct);
+    try std.testing.expectEqual(@as(u64, 10), st.state_keys);
+    try std.testing.expectEqual(@as(u64, 0), st.delta_keys);
+    try std.testing.expectEqual(@as(u64, 10), st.fan_out_hist[2]);
+
+    // Under the gate, the merges have nothing to give.
+    const hist = try tree.histogram(alloc, .key_card_hist);
+    defer zdb.sketch.freePoints(alloc, hist);
+    try std.testing.expectEqual(@as(usize, 0), hist.len);
+    const heavy = try tree.heavyKeys(alloc);
+    defer zdb.sketch.freePoints(alloc, heavy);
+    try std.testing.expectEqual(@as(usize, 0), heavy.len);
+}
+
 test "forest: snapshotTs rejects older reads and only moves forward" {
     const alloc = std.testing.allocator;
     var tmp = try vfs.TmpDir.init(alloc);
@@ -4497,4 +4686,45 @@ test "maxL0TableCountForKeys counts each key's own table" {
     // tree of a table 1 key that follows one of its own.
     try std.testing.expectEqual(0, f.maxL0TableCountForKeys(&.{raw0}));
     try std.testing.expectEqual(3, f.maxL0TableCountForKeys(&.{ raw0, raw1 }));
+}
+
+test "forest: an install leaves the stats stale until the refresh" {
+    const alloc = std.testing.allocator;
+    var tmp = try vfs.TmpDir.init(alloc);
+    defer tmp.deinit();
+    const f_live = try flags.Live(Config).create(alloc, .{});
+    defer f_live.destroy();
+    var store = try vfs.Store.initFile(alloc, tmp.path, vfs.g());
+    defer store.deinit();
+    const f = try Forest.open(alloc, f_live, &store);
+    defer f.close();
+    const tree_id = try createTree(f, ns1_table0, .{}, .rows);
+    // Creating the tree posted it; nothing is installed, so the
+    // refresh finds zero rows and the set is empty after.
+    try std.testing.expectEqual(@as(usize, 1), try f.refreshStaleStats(8));
+    try std.testing.expectEqual(@as(usize, 0), f.ground.stale_stats.len());
+
+    var index: u64 = 1;
+    try f.newMemtable(index);
+    var egid: u64 = 1;
+    while (egid <= 50) : (egid += 1) {
+        try putEgid(f, egid, 10, .{}, "0123456789ab");
+    }
+    index += 1;
+    try f.newMemtable(index);
+    {
+        var flush = (try f.buildFlush()) orelse return error.TestExpectedFlush;
+        defer flush.changes.deinit(alloc);
+        index += 1;
+        try f.applyFlush(index, flush.changes.items, flush.newest_memtable_id);
+    }
+    // The install computed nothing: the old figures stand, the tree
+    // is posted once, and a refresh brings the figures up.
+    var st = f.treeStats(1, tree_id) orelse return error.TestExpectedTree;
+    try std.testing.expectEqual(@as(u64, 0), st.rows_live);
+    try std.testing.expectEqual(@as(usize, 1), f.ground.stale_stats.len());
+    try std.testing.expectEqual(@as(usize, 1), try f.refreshStaleStats(8));
+    st = f.treeStats(1, tree_id) orelse return error.TestExpectedTree;
+    try std.testing.expectEqual(@as(u64, 50), st.rows_live);
+    try std.testing.expectEqual(@as(usize, 0), try f.refreshStaleStats(8));
 }

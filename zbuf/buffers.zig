@@ -55,6 +55,12 @@ pub const U16ArrayOnly = schema.Table(&.{
     .{ .id = 1, .name = "values", .ty = schema.Array(schema.U16) },
 });
 
+// The signed scalar, alone and as array elements.
+pub const Signed = schema.Table(&.{
+    .{ .id = 1, .name = "net", .ty = schema.I64 },
+    .{ .id = 2, .name = "nets", .ty = schema.Array(schema.I64) },
+});
+
 // Packed records (schema.Packed), shaped like an SST block: a fixed
 // version header, an entry of a prefix-compressed key with its
 // versions and their bytes running to the entry's end, and a block of
@@ -77,6 +83,7 @@ pub const Entry = schema.Packed(&.{
 pub const Block = schema.Packed(&.{
     .{ .id = 1, .name = "entries", .ty = schema.Array(Entry) },
     .{ .id = 2, .name = "crc", .ty = schema.U64 },
+    .{ .id = 3, .name = "net", .ty = schema.I64 },
 });
 
 // A fixed record nested in another, an enum, and every prefix width.
@@ -102,6 +109,7 @@ pub const records: []const schema.Named = &.{
     .{ .name = "U64ArrayOnly", .ty = U64ArrayOnly, .id = 5 },
     .{ .name = "U16ArrayOnly", .ty = U16ArrayOnly, .id = 6 },
     .{ .name = "U8ArrayOnly", .ty = U8ArrayOnly, .id = 7 },
+    .{ .name = "Signed", .ty = Signed, .id = 8 },
 
     // Packed records: no message id.
     .{ .name = "VersionHdr", .ty = VersionHdr },

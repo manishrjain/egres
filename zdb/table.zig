@@ -3,6 +3,7 @@
 
 pub const index = @import("table/index.zig");
 pub const builder = @import("table/builder.zig");
+pub const stats_builder = @import("table/stats_builder.zig");
 pub const table = @import("table/table.zig");
 pub const Table = table.Table;
 pub const TableIterator = table.TableIterator;

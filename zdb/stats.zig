@@ -247,6 +247,7 @@ pub fn writeTreeStats(self: *Forest, w: *std.Io.Writer, tk: TreeKey) !void {
     const per_level = try self.allocator.alloc(LevelStat, tree.levels.len);
     defer self.allocator.free(per_level);
     var pinned: _table.table.Resident = .{};
+    var stats: _tree.Tree.Stats = undefined;
     const total: i64, const candidate: ?_tree.CompactCandidate = blk: {
         const held = tree.mu.hold(.shared, @src());
         defer held.release();
@@ -264,6 +265,7 @@ pub fn writeTreeStats(self: *Forest, w: *std.Io.Writer, tk: TreeKey) !void {
                 .raw = raw,
             };
         }
+        stats = tree.stats;
         break :blk .{ tree.totalSize(held), tree.compact_candidate };
     };
 
@@ -293,6 +295,30 @@ pub fn writeTreeStats(self: *Forest, w: *std.Io.Writer, tk: TreeKey) !void {
     try w.print(", egid bitmaps ", .{});
     try writeBytes(w, pinned.egids);
     try w.print(")\n", .{});
+    try w.print(
+        "  stats: rows_live={d} bytes_per_row={d} keys={d} " ++
+            "(state {d}, delta {d}, deleted {d}) as_of_ts={d}",
+        .{
+            stats.rows_live,     stats.bytesPerRow(),
+            stats.distinct_keys, stats.state_keys,
+            stats.delta_keys,    stats.deleted_keys,
+            stats.as_of_ts,
+        },
+    );
+    if (stats.tables_unknown > 0) {
+        try w.print(" tables_unknown={d}", .{stats.tables_unknown});
+    }
+    try w.print("\n", .{});
+    if (stats.ndistinct > 0) {
+        try w.print(
+            "  index: ndistinct={d} posting_card={d} locality={d:.2} " ++
+                "tables_with_hist={d}\n",
+            .{
+                stats.ndistinct,  stats.posting_card,
+                stats.locality(), stats.tables_with_hist,
+            },
+        );
+    }
     if (candidate) |c| {
         try w.print(
             "  compact_candidate: L{d} {t} score={d:.2}\n",

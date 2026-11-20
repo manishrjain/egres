@@ -91,8 +91,8 @@ readers use `size_bytes` to skip unknown slots.
 
 Supported field encodings (slot sizes are `schema.slotSize`):
 
-- Scalars (`u8` 1, `u16` 2, `u32` 4, `u64` 8) stored inline in the fixed
-  header.
+- Scalars (`u8` 1, `u16` 2, `u32` 4, `u64` 8, `i64` 8, two's complement)
+  stored inline in the fixed header. A bool's backing field is unsigned.
 - Enums stored inline as a 1-byte tag.
 - Bools take **no slot of their own** (size 0): each addresses one bit of
   another field's slot, named by `.field_id` and `.bit`. That backing field

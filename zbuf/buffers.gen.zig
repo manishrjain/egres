@@ -43,6 +43,7 @@ pub fn parseMessageWithTail(buf: []const u8) Error!MessageReader {
         U64ArrayOnlyReader.TABLE_ID => .{ .U64ArrayOnly = try U64ArrayOnlyReader.init(payload_buf, 0) },
         U16ArrayOnlyReader.TABLE_ID => .{ .U16ArrayOnly = try U16ArrayOnlyReader.init(payload_buf, 0) },
         U8ArrayOnlyReader.TABLE_ID => .{ .U8ArrayOnly = try U8ArrayOnlyReader.init(payload_buf, 0) },
+        SignedReader.TABLE_ID => .{ .Signed = try SignedReader.init(payload_buf, 0) },
         else => zbuf.Error.Invalid,
     };
 }
@@ -55,6 +56,7 @@ pub const MessageReader = union(enum) {
     U64ArrayOnly: U64ArrayOnlyReader,
     U16ArrayOnly: U16ArrayOnlyReader,
     U8ArrayOnly: U8ArrayOnlyReader,
+    Signed: SignedReader,
 };
 
 pub const CellStruct = struct {
@@ -1358,6 +1360,157 @@ pub const U8ArrayOnlyWriter = struct {
     }
 };
 
+pub const SignedStruct = struct {
+    pub const TABLE_ID: u16 = 8;
+    net: i64 = 0,
+    nets: []i64 = &.{},
+    pub fn deinit(self: *SignedStruct, alloc: std.mem.Allocator) void {
+        alloc.free(self.nets);
+        self.nets = &.{};
+    }
+
+    pub fn destroy(self: *SignedStruct, alloc: std.mem.Allocator) void {
+        self.deinit(alloc);
+        alloc.destroy(self);
+    }
+
+    fn cloneValue(self: SignedStruct, alloc: std.mem.Allocator) Error!SignedStruct {
+        var s = SignedStruct{
+            .net = self.net,
+        };
+        errdefer s.deinit(alloc);
+        s.nets = try alloc.dupe(i64, self.nets);
+        return s;
+    }
+
+    pub fn clone(self: SignedStruct, alloc: std.mem.Allocator) Error!*SignedStruct {
+        const ptr = try alloc.create(SignedStruct);
+        errdefer alloc.destroy(ptr);
+        ptr.* = try self.cloneValue(alloc);
+        return ptr;
+    }
+
+    pub fn marshalTo(self: SignedStruct, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) Error!u32 {
+        var writer = try SignedWriter.initWithBuf(alloc, out);
+        try writer.setNet(self.net);
+        if (self.nets.len > 0) try writer.setNets(self.nets);
+        const result = try writer.finish();
+        return result.offset;
+    }
+};
+
+pub const SignedReader = struct {
+    const Self = @This();
+    t: zbuf.Table,
+
+    pub const TABLE_ID: u16 = 8;
+    pub const SIZE_BYTES: u16 = 18;
+
+    pub fn parseRoot(buf: []const u8) Error!Self {
+        return .{ .t = try zbuf.Table.parseRoot(buf, TABLE_ID) };
+    }
+
+    pub fn init(buf: []const u8, base: u32) Error!Self {
+        return .{ .t = try zbuf.Table.init(buf, base) };
+    }
+
+    pub fn net(self: Self) i64 {
+        return self.t.scalar(i64, 2);
+    }
+
+    pub fn netsLen(self: Self) u32 {
+        return self.t.arrayLen(10, 8);
+    }
+
+    pub fn netsAt(self: Self, i: u32) Error!i64 {
+        return self.t.arrayScalar(i64, 10, i);
+    }
+
+    pub fn netsToSliceAlloc(self: Self, alloc: std.mem.Allocator) Error![]i64 {
+        return self.t.arrayToSliceAlloc(i64, 10, alloc);
+    }
+
+    pub fn cloneInto(self: Self, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) Error!u32 {
+        var writer = try SignedWriter.initWithBuf(alloc, out);
+        try writer.setNet(self.net());
+        const values_nets = try self.netsToSliceAlloc(alloc);
+        defer alloc.free(values_nets);
+        if (values_nets.len > 0) try writer.setNets(values_nets);
+        const result = try writer.finish();
+        return result.offset;
+    }
+
+    pub fn verify(self: Self) Error!void {
+        try self.t.verifyHeader();
+        try self.t.verifyArray(10, 8);
+    }
+    pub fn toStructValue(self: Self, alloc: std.mem.Allocator) Error!SignedStruct {
+        var s = SignedStruct{
+            .net = self.net(),
+        };
+        errdefer s.deinit(alloc);
+        s.nets = try self.netsToSliceAlloc(alloc);
+        return s;
+    }
+    pub fn toStruct(self: Self, alloc: std.mem.Allocator) Error!*SignedStruct {
+        const ptr = try alloc.create(SignedStruct);
+        errdefer alloc.destroy(ptr);
+        ptr.* = try self.toStructValue(alloc);
+        return ptr;
+    }
+};
+
+pub const SignedBuffer = zbuf.Buffer(SignedReader);
+
+pub const SignedWriter = struct {
+    const Self = @This();
+    w: zbuf.TableWriter,
+
+    pub const TABLE_ID: u16 = 8;
+    pub const SIZE_BYTES: u16 = 18;
+    /// Slots of nested tables, null until set.
+    const child_slots = [_]u16{};
+
+    pub fn initWithBuf(alloc: std.mem.Allocator, buf: *std.ArrayList(u8)) Error!Self {
+        return .{ .w = try zbuf.TableWriter.initWithBuf(alloc, buf, SIZE_BYTES, &child_slots) };
+    }
+
+    pub fn init(alloc: std.mem.Allocator) Error!Self {
+        return .{ .w = try zbuf.TableWriter.init(alloc, SIZE_BYTES, &child_slots) };
+    }
+
+    pub fn setNet(self: *Self, v: i64) Error!void {
+        return self.w.setScalar(i64, 2, v);
+    }
+
+    pub fn setNets(self: *Self, values: []const i64) Error!void {
+        return self.w.setArray(i64, 10, values);
+    }
+
+    pub fn set(self: *Self, values: anytype) Error!void {
+        const Values = @TypeOf(values);
+        if (@typeInfo(Values) != .@"struct") {
+            @compileError("set() expects a struct literal like .{ .field = value }");
+        }
+        if (@hasField(Values, "net")) try self.setNet(@field(values, "net"));
+        if (@hasField(Values, "nets")) try self.setNets(@field(values, "nets"));
+    }
+
+    pub fn finish(self: *Self) Error!SignedBuffer {
+        return self.w.finish(SignedBuffer);
+    }
+
+    /// Root must be at payload offset 0: initialize the root writer
+    /// first on an empty buffer.
+    pub fn finishWithTail(self: *Self) Error!SignedBuffer {
+        return self.w.finishWithTail(SignedBuffer, TABLE_ID);
+    }
+
+    pub fn deinit(self: *Self) void {
+        self.w.deinit();
+    }
+};
+
 pub const VersionHdrStruct = struct {
     ts: u64 = 0,
     meta: u8 = 0,
@@ -1683,6 +1836,7 @@ pub const EntryWriter = struct {
 pub const BlockStruct = struct {
     entries: []EntryStruct = &.{},
     crc: u64 = 0,
+    net: i64 = 0,
     pub fn deinit(self: *BlockStruct, alloc: std.mem.Allocator) void {
         for (self.entries) |*_b| _b.deinit(alloc);
         alloc.free(self.entries);
@@ -1697,6 +1851,7 @@ pub const BlockStruct = struct {
     fn cloneValue(self: BlockStruct, alloc: std.mem.Allocator) Error!BlockStruct {
         var s = BlockStruct{
             .crc = self.crc,
+            .net = self.net,
         };
         errdefer s.deinit(alloc);
         {
@@ -1741,10 +1896,14 @@ pub const BlockReader = struct {
         const at = entries_off;
         return zbuf.packedRecordsEnd(self.buf, at, .u32);
     }
+    fn netOff(self: Self) u32 {
+        const at = self.crcOff();
+        return at + 8;
+    }
 
     /// Bytes the record spans, from its start to after its last field.
     pub fn size(self: Self) u32 {
-        const at = self.crcOff();
+        const at = self.netOff();
         return at + 8;
     }
 
@@ -1756,9 +1915,14 @@ pub const BlockReader = struct {
         return zbuf.load(u64, self.buf, self.crcOff());
     }
 
+    pub fn net(self: Self) i64 {
+        return zbuf.load(i64, self.buf, self.netOff());
+    }
+
     pub fn toStructValue(self: Self, alloc: std.mem.Allocator) Error!BlockStruct {
         var s = BlockStruct{
             .crc = self.crc(),
+            .net = self.net(),
         };
         errdefer s.deinit(alloc);
         {
@@ -1817,6 +1981,11 @@ pub const BlockWriter = struct {
         try self.w.int(u64, v);
     }
 
+    pub fn setNet(self: *Self, v: i64) Error!void {
+        self.cursor.field(2);
+        try self.w.int(i64, v);
+    }
+
     /// Every field, in order, from a struct literal or a *Struct: a
     /// packed record is positional, so none may be left out. Call once.
     pub fn set(self: *Self, values: anytype) Error!void {
@@ -1824,15 +1993,17 @@ pub const BlockWriter = struct {
         if (@typeInfo(Values) != .@"struct") @compileError("set() expects a struct like .{ .field = value }");
         if (!@hasField(Values, "entries")) @compileError("packed set() needs every field; missing: entries");
         if (!@hasField(Values, "crc")) @compileError("packed set() needs every field; missing: crc");
+        if (!@hasField(Values, "net")) @compileError("packed set() needs every field; missing: net");
         try self.entryCount(values.entries.len);
         for (values.entries) |elem| try self.addEntry(elem);
         try self.setCrc(values.crc);
+        try self.setNet(values.net);
     }
 
     /// The record is complete: in safe builds, that every field
     /// was written.
     pub fn finish(self: *Self) void {
-        self.cursor.done(2);
+        self.cursor.done(3);
     }
 };
 

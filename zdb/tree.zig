@@ -13,6 +13,7 @@ const vfs = @import("vfs");
 const _metrics = @import("metrics.zig");
 const _forest = @import("forest.zig");
 const zroar = @import("zroar");
+const _sketch = @import("sketch.zig");
 const _compaction = @import("compaction.zig");
 const flags = @import("flags");
 
@@ -374,6 +375,45 @@ pub const TableCache = struct {
 };
 
 /// What a forest's trees share: held by the forest at a fixed address,
+/// The trees whose `stats` are behind an install. An install posts its
+/// tree under the hold it already has and computes nothing; a
+/// background fiber takes the keys through `Forest.refreshStaleStats`,
+/// so neither the apply path nor a reader pays for the O(tables) pass.
+/// A set: a tree installed twice before its turn is refreshed once.
+pub const StaleStats = struct {
+    mu: fiber.Mutex(.untracked) = .{},
+    keys: std.AutoArrayHashMapUnmanaged(_kv.TreeKey, void) = .empty,
+    allocator: std.mem.Allocator,
+
+    pub fn init(allocator: std.mem.Allocator) StaleStats {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *StaleStats) void {
+        self.keys.deinit(self.allocator);
+    }
+
+    pub fn post(self: *StaleStats, key: _kv.TreeKey) !void {
+        self.mu.lock(@src());
+        defer self.mu.unlock();
+        try self.keys.put(self.allocator, key, {});
+    }
+
+    /// Any one posted key, removed; null when none is.
+    pub fn take(self: *StaleStats) ?_kv.TreeKey {
+        self.mu.lock(@src());
+        defer self.mu.unlock();
+        const kv = self.keys.pop() orelse return null;
+        return kv.key;
+    }
+
+    pub fn len(self: *StaleStats) usize {
+        self.mu.lock(@src());
+        defer self.mu.unlock();
+        return self.keys.count();
+    }
+};
+
 /// which every tree of it points at, and outliving them. A test opens
 /// trees on a Ground of its own, without a forest.
 pub const Ground = struct {
@@ -387,6 +427,8 @@ pub const Ground = struct {
     /// The trees with a compaction job, posted by each tree for the
     /// forest's pick.
     compact_queue: _compaction.CompactQueue,
+    /// The trees an install left with stale `stats`.
+    stale_stats: StaleStats,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -399,12 +441,14 @@ pub const Ground = struct {
             .manifest = _manifest.Manifest.init(allocator),
             .cache = TableCache.init(allocator, store),
             .compact_queue = _compaction.CompactQueue.init(allocator),
+            .stale_stats = StaleStats.init(allocator),
         };
     }
 
     /// Once every tree on it is released.
     pub fn deinit(self: *Ground) void {
         self.compact_queue.deinit();
+        self.stale_stats.deinit();
         self.manifest.deinit();
         self.cache.deinit();
     }
@@ -429,6 +473,11 @@ pub const Tree = struct {
     tree_id: u64,
     levels: []Level,
     compact_candidate: ?CompactCandidate = null,
+    /// What the installed tables add up to (`Stats`): zero until the
+    /// first refresh, then what the tables were at the last one. An
+    /// install posts the tree (`markStatsStale`) and a background
+    /// fiber recomputes (`refreshStats`); read with `getStats`.
+    stats: Stats = .{},
     /// Whether this tree posts to `ground.compact_queue` and withdraws
     /// from it: cleared by `leaveQueue` once a drop or split retires it.
     queued: bool = true,
@@ -606,6 +655,7 @@ pub const Tree = struct {
                     n.table.?,
                 );
             }
+            try self.markStatsStale(held);
         }
         try self.updateCompactCandidate();
         return self;
@@ -781,6 +831,196 @@ pub const Tree = struct {
         const merge = try MergeIterator.init(allocator, iters.items, dir);
         transferred = true;
         return merge;
+    }
+
+    /// What a planner reads of a tree without touching a table: the
+    /// sums of its tables' `TableStats`, and for a `rows` tree the live
+    /// row count, exact as of the newest flush: every table's egid
+    /// bitmap OR'd, less every table's tombstoned egids. Exact because
+    /// an egid is never reused, so a row deleted is in the second set
+    /// and a row rewritten is in the first once. Derived afresh from
+    /// the tables installed, never patched; rows still in a memtable
+    /// are not in it.
+    pub const Stats = struct {
+        rows_live: u64 = 0,
+        distinct_keys: u64 = 0,
+        state_keys: u64 = 0,
+        delta_keys: u64 = 0,
+        deleted_keys: u64 = 0,
+        value_bytes: u64 = 0,
+        /// The tables' bytes as stored: the price of reading them all.
+        tree_bytes: u64 = 0,
+        /// The newest version in any table: how stale the rest is.
+        as_of_ts: u64 = 0,
+        /// Tables written before `TableStats` existed. Their keys are
+        /// missing from the counters; `rows_live` still has their rows,
+        /// since the egid bitmap is older, but not their deletes.
+        tables_unknown: u32 = 0,
+        /// An index tree's distinct keys: its tables' sketches merged,
+        /// so a key with versions in several tables counts once. Exact
+        /// for a tree of few keys, within 1.6% past a few thousand.
+        ndistinct: u64 = 0,
+        /// A posting tree's rows, extent and fan-out, summed over its
+        /// tables (`buffers.TableStats`). The states folded at L1 and
+        /// below carry them; an L0 table's deltas add their net, which
+        /// is why the rows are signed.
+        posting_card: i64 = 0,
+        egid_span: u64 = 0,
+        fan_out_hist: [16]u64 = .{0} ** 16,
+        /// Tables past `table/stats_builder.zig`'s `min_keys`, whose
+        /// histograms and heavy keys `histogram` and `heavyKeys` merge;
+        /// the others have none to give.
+        tables_with_hist: u32 = 0,
+
+        /// How contiguous a value's rows are in egid order: 1.0 when
+        /// every value's rows are adjacent, near 0 when scattered; 0
+        /// before any state has been folded.
+        pub fn locality(self: Stats) f64 {
+            if (self.egid_span == 0 or self.posting_card <= 0) return 0;
+            return @as(f64, @floatFromInt(self.posting_card)) /
+                @as(f64, @floatFromInt(self.egid_span));
+        }
+
+        /// Bytes of a live row, the 8-byte egid key included; 0 before
+        /// any state has been counted.
+        pub fn bytesPerRow(self: Stats) u32 {
+            if (self.state_keys == 0) return 0;
+            return @intCast(self.value_bytes / self.state_keys + 8);
+        }
+    };
+
+    /// An install happened: `stats` are behind until
+    /// `Forest.refreshStaleStats` gets to this tree.
+    pub fn markStatsStale(self: *Tree, held: Lock.Exclusive) !void {
+        self.mu.assertHeld(held);
+        try self.ground.stale_stats.post(.{
+            .namespace = self.namespace,
+            .tree_id = self.tree_id,
+        });
+    }
+
+    /// Recompute `stats` from the levels as they are now, off the
+    /// install path. The tables are pinned under a shared hold and read
+    /// with none, so an install waits only for the pinning and a reader
+    /// only for the store; an install meanwhile posts the tree again.
+    /// O(tables) bitmap unions and no I/O: every figure is in the
+    /// tables' resident index.
+    pub fn refreshStats(self: *Tree) !void {
+        const allocator = self.ground.allocator;
+        var pinned: std.ArrayList(*Table) = .empty;
+        defer {
+            for (pinned.items) |t| t.decrRef();
+            pinned.deinit(allocator);
+        }
+        {
+            const held = self.mu.hold(.shared, @src());
+            defer held.release();
+            for (self.levels) |*lv| {
+                for (lv.entries(held)) |e| {
+                    try pinned.append(allocator, e.table);
+                    e.table.incrRef();
+                }
+            }
+        }
+
+        var stats: Stats = .{};
+        var egids = try zroar.Bitmap.init(allocator);
+        defer egids.deinit();
+        var tombstoned = try zroar.Bitmap.init(allocator);
+        defer tombstoned.deinit();
+        var hll = _sketch.Hll.init(allocator);
+        defer hll.deinit();
+
+        for (pinned.items) |t| {
+            stats.tree_bytes += t.fileSize();
+            stats.as_of_ts = @max(stats.as_of_ts, t.index.max_version);
+            if (t.egid_bm) |*bm| try egids.orInPlace(bm);
+            if (t.tombstoned_bm) |*bm| try tombstoned.orInPlace(bm);
+            const st = t.index.stats orelse {
+                stats.tables_unknown += 1;
+                continue;
+            };
+            stats.distinct_keys += st.distinct_keys;
+            stats.state_keys += st.state_keys;
+            stats.delta_keys += st.delta_keys;
+            stats.deleted_keys += st.deleted_keys;
+            stats.value_bytes += st.value_bytes;
+            stats.posting_card += st.posting_card;
+            stats.egid_span += st.egid_span;
+            for (st.fan_out_hist, 0..) |n, i| stats.fan_out_hist[i] += n;
+            if (st.key_hist.len > 0) stats.tables_with_hist += 1;
+            try hll.mergeBytes(st.key_hll);
+        }
+        stats.rows_live = egids.andNotCardinality(&tombstoned);
+        stats.ndistinct = try hll.estimate();
+
+        const held = self.mu.hold(.exclusive, @src());
+        defer held.release();
+        self.stats = stats;
+    }
+
+    pub const Distribution = enum { key_hist, key_card_hist };
+
+    /// The tree's histogram of keys, or of a posting tree's rows: its
+    /// tables' histograms merged (`sketch.mergeHistograms`), computed
+    /// when asked rather than cached, since it is a few hundred
+    /// boundaries summed and a planner asks per plan, not per row.
+    /// Empty when no table is past the gate. The caller frees it with
+    /// `sketch.freePoints`.
+    pub fn histogram(
+        self: *Tree,
+        allocator: std.mem.Allocator,
+        which: Distribution,
+    ) ![]_sketch.Point {
+        var hists: std.ArrayList([]const _sketch.Point) = .empty;
+        defer hists.deinit(allocator);
+        const held = self.mu.hold(.shared, @src());
+        defer held.release();
+        for (self.levels) |*lv| {
+            for (lv.entries(held)) |e| {
+                const st = e.table.index.stats orelse continue;
+                const h = switch (which) {
+                    .key_hist => st.key_hist,
+                    .key_card_hist => st.key_card_hist,
+                };
+                if (h.len > 0) try hists.append(allocator, h);
+            }
+        }
+        return _sketch.mergeHistograms(allocator, hists.items);
+    }
+
+    /// A posting tree's heaviest keys with their rows, heaviest first:
+    /// its tables' lists merged (`sketch.mergeHeavyKeys`), a key in
+    /// several tables summed. The caller frees it with
+    /// `sketch.freePoints`.
+    pub fn heavyKeys(
+        self: *Tree,
+        allocator: std.mem.Allocator,
+    ) ![]_sketch.Point {
+        var lists: std.ArrayList([]const _sketch.Point) = .empty;
+        defer lists.deinit(allocator);
+        const held = self.mu.hold(.shared, @src());
+        defer held.release();
+        for (self.levels) |*lv| {
+            for (lv.entries(held)) |e| {
+                const st = e.table.index.stats orelse continue;
+                if (st.heavy_keys.len > 0) {
+                    try lists.append(allocator, st.heavy_keys);
+                }
+            }
+        }
+        return _sketch.mergeHeavyKeys(
+            allocator,
+            lists.items,
+            _table.stats_builder.max_heavy,
+        );
+    }
+
+    /// A copy of `stats`, under a hold of its own.
+    pub fn getStats(self: *Tree) Stats {
+        const held = self.mu.hold(.shared, @src());
+        defer held.release();
+        return self.stats;
     }
 
     /// One level's table count, under a hold of its own — for stats and
@@ -1004,6 +1244,7 @@ pub const Tree = struct {
                     dest_level = @intCast(c.level);
                 }
             }
+            try self.markStatsStale(held);
         }
 
         // Metrics: one compaction run, plus bytes written to the dest level.

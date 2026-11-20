@@ -18,6 +18,8 @@ pub const Kind = enum {
     u16,
     u32,
     u64,
+    /// Two's complement, for a count that nets below zero.
+    i64,
     bytes,
     array,
     table,
@@ -85,7 +87,7 @@ pub const Type = struct {
 
     pub fn isScalar(self: Type) bool {
         return switch (self.kind) {
-            .u8, .u16, .u32, .u64 => true,
+            .u8, .u16, .u32, .u64, .i64 => true,
             else => false,
         };
     }
@@ -125,6 +127,7 @@ pub const U8: Type = .{ .kind = .u8 };
 pub const U16: Type = .{ .kind = .u16 };
 pub const U32: Type = .{ .kind = .u32 };
 pub const U64: Type = .{ .kind = .u64 };
+pub const I64: Type = .{ .kind = .i64 };
 pub const Bytes: Type = .{ .kind = .bytes };
 
 pub fn Bool(comptime cfg: struct { field_id: u32, bit: u16 }) Type {
@@ -176,7 +179,7 @@ pub fn slotSize(ty: Type) u16 {
         .u8 => 1,
         .u16 => 2,
         .u32 => 4,
-        .u64 => 8,
+        .u64, .i64 => 8,
         .bytes => 8,
         .array => 8,
         .table => 4,
@@ -195,7 +198,7 @@ pub fn packedFixedSize(ty: Type) ?u32 {
         .u8 => 1,
         .u16 => 2,
         .u32 => 4,
-        .u64 => 8,
+        .u64, .i64 => 8,
         .enum_ => 1,
         .packed_ => blk: {
             var total: u32 = 0;

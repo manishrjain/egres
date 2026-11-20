@@ -1097,6 +1097,7 @@ pub const Forest = struct {
                 // A flush output is a new file, so the applying entry's
                 // index is exactly what the manifest just stored for it.
                 try tree.levels[c.level].addEntry(held, n.id, index, n.table.?);
+                try tree.markStatsStale(held);
                 try tree.updateCompactCandidate_(held);
             }
             bytes += n.table.?.fileSize();
@@ -1390,6 +1391,41 @@ pub const Forest = struct {
         // A namespace exists iff its default table (table_id 0) has trees —
         // ns_create always installs it, drop_ns removes them.
         return self.hasTable(.{ .namespace = namespace_id, .table_id = 0 });
+    }
+
+    /// The tree's `Tree.Stats` as of its last install, or null for a
+    /// tree this node does not hold.
+    /// Recompute the stats of up to `limit` trees an install left
+    /// behind (`Tree.markStatsStale`), returning how many. The engine's
+    /// stats loop calls it until it returns 0; a test calls it before
+    /// reading figures a flush or compaction changed. A tree dropped
+    /// since it was posted is skipped; one whose refresh fails is
+    /// posted again.
+    pub fn refreshStaleStats(self: *Forest, limit: usize) !usize {
+        var done: usize = 0;
+        while (done < limit) {
+            const key = self.ground.stale_stats.take() orelse break;
+            const tree = self.getTree(key.namespace, key.tree_id) orelse
+                continue;
+            defer tree.release();
+            tree.refreshStats() catch |err| {
+                try self.ground.stale_stats.post(key);
+                return err;
+            };
+            done += 1;
+            try fiber.ctx().meter();
+        }
+        return done;
+    }
+
+    pub fn treeStats(
+        self: *Forest,
+        namespace_id: u64,
+        tree_id: u64,
+    ) ?Tree.Stats {
+        const tree = self.getTree(namespace_id, tree_id) orelse return null;
+        defer tree.release();
+        return tree.getStats();
     }
 
     /// Get a tree by its global identity (namespace + namespace-local

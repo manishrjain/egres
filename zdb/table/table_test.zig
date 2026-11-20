@@ -1988,3 +1988,211 @@ test "table: two tables packed in one file open at their offsets" {
         .index_offset = second.index_offset,
     }));
 }
+
+test "table stats count keys by their newest version" {
+    const alloc = std.testing.allocator;
+
+    // A rows table of egids 1..100: every tenth deleted over an older
+    // state, egid 55 a delta over a state, the rest a 10-byte state.
+    var b = Builder.init(alloc, .{ .block_bytes = 4096, .kind = .rows });
+    defer b.deinit();
+    const tombstone: Meta = .{ .kind = .deleted };
+    const delta: Meta = .{ .kind = .delta };
+    var key_buf: [8]u8 = undefined;
+    var egid: u64 = 1;
+    while (egid <= 100) : (egid += 1) {
+        std.mem.writeInt(u64, &key_buf, egid, .big);
+        const key: Key = .{ .primary = &key_buf };
+        if (egid % 10 == 0) {
+            try b.addItem(.{ .key = key, .versions = .{ .many = &.{
+                .{ .ts = 20, .meta = tombstone, .value = "" },
+                .{ .ts = 10, .meta = .{}, .value = "0123456789" },
+            } } });
+        } else if (egid == 55) {
+            try b.addItem(.{ .key = key, .versions = .{ .many = &.{
+                .{ .ts = 20, .meta = delta, .value = "d" },
+                .{ .ts = 10, .meta = .{}, .value = "0123456789" },
+            } } });
+        } else {
+            try b.add(key, 10, "0123456789");
+        }
+    }
+    var tb = try b.finish();
+    defer tb.deinit();
+
+    const t = try openBuffer(alloc, &tb);
+    defer destroyTable(t);
+    const st = t.index.stats orelse return error.TestExpectedStats;
+    try std.testing.expectEqual(@as(u32, 100), st.distinct_keys);
+    try std.testing.expectEqual(@as(u32, 89), st.state_keys);
+    try std.testing.expectEqual(@as(u32, 1), st.delta_keys);
+    try std.testing.expectEqual(@as(u32, 10), st.deleted_keys);
+    try std.testing.expectEqual(@as(u64, 890), st.value_bytes);
+    // `key_count` is versions, as before.
+    try std.testing.expectEqual(@as(u32, 111), t.index.key_count);
+
+    // The tombstoned egids live in the table's bitmap; the index's
+    // copy is released on open, as the egid filter's is.
+    try std.testing.expectEqual(@as(usize, 0), st.tombstoned_egids.len);
+    const tomb = t.tombstoned_bm orelse return error.TestExpectedBitmap;
+    try std.testing.expectEqual(@as(u64, 10), tomb.getCardinality());
+    try std.testing.expect(tomb.contains(10));
+    try std.testing.expect(!tomb.contains(11));
+    // A deleted key is still a key of the table: in the filter.
+    try std.testing.expect(t.egid_bm.?.contains(10));
+    try std.testing.expect(t.resident.egids > t.egid_bm.?.toBuffer().len);
+
+    // An index table counts a tombstone but keeps no egid bitmap of it:
+    // its keys are not egids.
+    var ib = Builder.init(alloc, .{ .block_bytes = 4096 });
+    defer ib.deinit();
+    try ib.add(.{ .primary = "a" }, 10, "v");
+    try ib.addItem(.{ .key = .{ .primary = "b" }, .versions = .{ .one = .{
+        .ts = 10,
+        .meta = tombstone,
+        .value = "",
+    } } });
+    var itb = try ib.finish();
+    defer itb.deinit();
+    const it = try openBuffer(alloc, &itb);
+    defer destroyTable(it);
+    const ist = it.index.stats orelse return error.TestExpectedStats;
+    try std.testing.expectEqual(@as(u32, 2), ist.distinct_keys);
+    try std.testing.expectEqual(@as(u32, 1), ist.deleted_keys);
+    try std.testing.expect(it.tombstoned_bm == null);
+}
+
+test "table stats of a posting table: rows, extent, fan-out, heavy keys" {
+    const alloc = std.testing.allocator;
+    const state_meta: Meta = .{ .kind = .state, .encoding = .roaring };
+    const delta_meta: Meta = .{ .kind = .delta, .encoding = .roaring };
+
+    // 5,000 keys past the gate: key i holds egids i*8 .. i*8+(i%4), so
+    // 1 to 4 contiguous rows, except key 777 with 3,000 rows and key
+    // 4000 a delta adding 5 and removing 2.
+    var b = Builder.init(alloc, .{ .block_bytes = 4096 });
+    defer b.deinit();
+    var expected_rows: u64 = 0;
+    var expected_span: u64 = 0;
+    var list: std.ArrayList(u64) = .empty;
+    defer list.deinit(alloc);
+    var key_buf: [8]u8 = undefined;
+    for (1..5001) |i| {
+        std.mem.writeInt(u64, &key_buf, @intCast(i), .big);
+        const key: Key = .{ .primary = &key_buf };
+        if (i == 4000) {
+            var bytes: std.ArrayList(u8) = .empty;
+            defer bytes.deinit(alloc);
+            var w = try zdb.buffers.RoaringDeltaWriter.initWithBuf(alloc, &bytes);
+            try w.setAdds(&.{ 1, 2, 3, 4, 5 });
+            try w.setRemoves(&.{ 6, 7 });
+            _ = try w.finish();
+            try b.addItem(.{ .key = key, .versions = .{ .one = .{
+                .ts = 10,
+                .meta = delta_meta,
+                .value = bytes.items,
+            } } });
+            expected_rows += 3;
+            continue;
+        }
+        list.clearRetainingCapacity();
+        const n: u64 = if (i == 777) 3000 else (i % 4) + 1;
+        for (0..n) |j| try list.append(alloc, i * 8 + j);
+        var bm = try zdb.zroar.Bitmap.fromSortedList(alloc, list.items);
+        defer bm.deinit();
+        try b.addItem(.{ .key = key, .versions = .{ .one = .{
+            .ts = 10,
+            .meta = state_meta,
+            .value = bm.toBuffer(),
+        } } });
+        expected_rows += n;
+        expected_span += n;
+    }
+    var tb = try b.finish();
+    defer tb.deinit();
+
+    const t = try openBuffer(alloc, &tb);
+    defer destroyTable(t);
+    const st = t.index.stats orelse return error.TestExpectedStats;
+    try std.testing.expectEqual(@as(u32, 5000), st.distinct_keys);
+    try std.testing.expectEqual(@as(u32, 4999), st.state_keys);
+    try std.testing.expectEqual(@as(u32, 1), st.delta_keys);
+    try std.testing.expectEqual(
+        @as(i64, @intCast(expected_rows)),
+        st.posting_card,
+    );
+    // Every value's rows are contiguous: the span is the rows.
+    try std.testing.expectEqual(expected_span, st.egid_span);
+    // Fan-out: 1 row in bucket 0 (key 4000 is the delta), 2-3 in
+    // bucket 1 (key 777 is heavy instead), 4 in bucket 2, the heavy key
+    // in bucket 11 (2048..4095).
+    try std.testing.expectEqual(@as(u32, 1249), st.fan_out_hist[0]);
+    try std.testing.expectEqual(@as(u32, 2499), st.fan_out_hist[1]);
+    try std.testing.expectEqual(@as(u32, 1250), st.fan_out_hist[2]);
+    try std.testing.expectEqual(@as(u32, 1), st.fan_out_hist[11]);
+    // The one key over 1/256 of the rows.
+    try std.testing.expectEqual(@as(usize, 1), st.heavy_keys.len);
+    std.mem.writeInt(u64, &key_buf, 777, .big);
+    try std.testing.expectEqualStrings(&key_buf, st.heavy_keys[0].key);
+    try std.testing.expectEqual(@as(u64, 3000), st.heavy_keys[0].count);
+    // Histograms close at their totals; the sketch is dense and close.
+    try std.testing.expectEqual(@as(usize, 64), st.key_hist.len);
+    try std.testing.expectEqual(@as(u64, 5000), st.key_hist[63].count);
+    const last_card = st.key_card_hist[st.key_card_hist.len - 1];
+    try std.testing.expectEqual(expected_rows, last_card.count);
+    var hll = zdb.sketch.Hll.init(alloc);
+    defer hll.deinit();
+    try hll.mergeBytes(st.key_hll);
+    const est = try hll.estimate();
+    try std.testing.expect(est > 4800 and est < 5200);
+
+    // Under the gate: the sketch and the row total, nothing else.
+    var small = Builder.init(alloc, .{ .block_bytes = 4096 });
+    defer small.deinit();
+    for (1..100) |i| {
+        std.mem.writeInt(u64, &key_buf, @intCast(i), .big);
+        var bm = try zdb.zroar.Bitmap.fromSortedList(alloc, &.{ i, i + 1 });
+        defer bm.deinit();
+        try small.addItem(.{ .key = .{ .primary = &key_buf }, .versions = .{ .one = .{
+            .ts = 10,
+            .meta = state_meta,
+            .value = bm.toBuffer(),
+        } } });
+    }
+    var stb = try small.finish();
+    defer stb.deinit();
+    const s = try openBuffer(alloc, &stb);
+    defer destroyTable(s);
+    const sst = s.index.stats orelse return error.TestExpectedStats;
+    try std.testing.expectEqual(@as(i64, 198), sst.posting_card);
+    try std.testing.expectEqual(@as(usize, 0), sst.key_hist.len);
+    try std.testing.expectEqual(@as(usize, 0), sst.heavy_keys.len);
+    try std.testing.expectEqual(@as(u64, 198), sst.egid_span);
+    var shll = zdb.sketch.Hll.init(alloc);
+    defer shll.deinit();
+    try shll.mergeBytes(sst.key_hll);
+    try std.testing.expectEqual(@as(u64, 99), try shll.estimate());
+}
+
+test "table stats: a rows table past the gate writes no key histogram" {
+    const alloc = std.testing.allocator;
+    var b = Builder.init(alloc, .{ .block_bytes = 4096, .kind = .rows });
+    defer b.deinit();
+    var key_buf: [8]u8 = undefined;
+    var egid: u64 = 1;
+    while (egid <= 5000) : (egid += 1) {
+        std.mem.writeInt(u64, &key_buf, egid, .big);
+        try b.add(.{ .primary = &key_buf }, 10, "0123456789");
+    }
+    var tb = try b.finish();
+    defer tb.deinit();
+    const t = try openBuffer(alloc, &tb);
+    defer destroyTable(t);
+    const st = t.index.stats orelse return error.TestExpectedStats;
+    try std.testing.expectEqual(@as(u32, 5000), st.distinct_keys);
+    // Rows are keyed by egid, whose distribution says nothing a
+    // planner asks; the key sketch and histogram are index tables'.
+    try std.testing.expectEqual(@as(usize, 0), st.key_hll.len);
+    try std.testing.expectEqual(@as(usize, 0), st.key_hist.len);
+    try std.testing.expectEqual(@as(usize, 0), st.key_card_hist.len);
+}

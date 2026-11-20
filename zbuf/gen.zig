@@ -198,6 +198,7 @@ fn scalar(k: schema.Kind) Scalar {
         .u16 => .{ .ty = "u16", .bytes = 2, .bits = 16 },
         .u32 => .{ .ty = "u32", .bytes = 4, .bits = 32 },
         .u64 => .{ .ty = "u64", .bytes = 8, .bits = 64 },
+        .i64 => .{ .ty = "i64", .bytes = 8, .bits = 64 },
         else => unreachable,
     };
 }
@@ -231,7 +232,7 @@ fn requireTableLayoutValid(infos: []const FieldInfo) !void {
         switch (info.ty.kind) {
             .packed_ => return fail("a Packed cannot be a Table's field"),
             .array => switch (info.ty.elem().kind) {
-                .u8, .u16, .u32, .u64, .table => {},
+                .u8, .u16, .u32, .u64, .i64, .table => {},
                 else => return fail("unsupported array child kind"),
             },
             else => {},
@@ -241,7 +242,7 @@ fn requireTableLayoutValid(infos: []const FieldInfo) !void {
         if (info.ty.kind != .bool) continue;
         const bits_field = findFieldInfoById(infos, info.ty.bool_field_id) orelse
             return fail("Bool field references unknown backing field id");
-        if (!bits_field.ty.isScalar())
+        if (!bits_field.ty.isScalar() or bits_field.ty.kind == .i64)
             return fail("bool backing field must be U8/U16/U32/U64");
         if (info.ty.bool_bit >= scalar(bits_field.ty.kind).bits)
             return fail("Bool field bit index exceeds backing field width");
@@ -259,14 +260,14 @@ fn requireTableLayoutValid(infos: []const FieldInfo) !void {
 fn requirePackedLayoutValid(infos: []const FieldInfo) !void {
     for (infos, 0..) |info, i| {
         switch (info.ty.kind) {
-            .u8, .u16, .u32, .u64, .enum_ => {},
+            .u8, .u16, .u32, .u64, .i64, .enum_ => {},
             .bytes => if (info.len == .rest and i + 1 != infos.len)
                 return fail("a `.rest` Bytes must be the last field of a Packed"),
             .array => {
                 if (info.len == .rest)
                     return fail("an Array's count cannot be `.rest`");
                 switch (info.ty.elem().kind) {
-                    .u8, .u16, .u32, .u64, .enum_, .packed_ => {},
+                    .u8, .u16, .u32, .u64, .i64, .enum_, .packed_ => {},
                     else => return fail("Array elements in a Packed must be scalars or a Packed"),
                 }
             },
@@ -438,7 +439,7 @@ fn emitTableReader(alloc: std.mem.Allocator, table_name: []const u8, table_id: u
         const getter = try schema.camelName(alloc, info.name);
         defer alloc.free(getter);
         switch (info.ty.kind) {
-            .u8, .u16, .u32, .u64 => {
+            .u8, .u16, .u32, .u64, .i64 => {
                 const s = scalar(info.ty.kind);
                 try emit(w,
                     \\    pub fn $getter(self: Self) $ty {
@@ -537,7 +538,7 @@ fn emitTableReader(alloc: std.mem.Allocator, table_name: []const u8, table_id: u
         defer alloc.free(getter);
         const args = .{ .setter = setter, .getter = getter };
         switch (info.ty.kind) {
-            .u8, .u16, .u32, .u64, .bytes, .bool, .enum_ => try emit(w,
+            .u8, .u16, .u32, .u64, .i64, .bytes, .bool, .enum_ => try emit(w,
                 \\        try writer.set$setter(self.$getter());
                 \\
             , args),
@@ -660,7 +661,7 @@ fn emitTableWriter(alloc: std.mem.Allocator, table_name: []const u8, table_id: u
         const getter = try schema.camelName(alloc, info.name);
         defer alloc.free(getter);
         switch (info.ty.kind) {
-            .u8, .u16, .u32, .u64 => {
+            .u8, .u16, .u32, .u64, .i64 => {
                 const s = scalar(info.ty.kind);
                 try emit(w,
                     \\    pub fn set$setter(self: *Self, v: $ty) Error!void {
@@ -779,12 +780,16 @@ fn emitTableWriter(alloc: std.mem.Allocator, table_name: []const u8, table_id: u
 /// The Zig type a field takes in its record's struct.
 fn structFieldType(alloc: std.mem.Allocator, ty: schema.Type) ![]const u8 {
     return switch (ty.kind) {
-        .u8, .u16, .u32, .u64 => try alloc.dupe(u8, scalar(ty.kind).ty),
+        .u8, .u16, .u32, .u64, .i64 => try alloc.dupe(u8, scalar(ty.kind).ty),
         .bool => try alloc.dupe(u8, "bool"),
         .enum_ => try std.fmt.allocPrint(alloc, "{s}Enum", .{try enumName(ty)}),
         .bytes => try alloc.dupe(u8, "[]const u8"),
         .array => switch (ty.elem().kind) {
-            .u8, .u16, .u32, .u64 => try std.fmt.allocPrint(alloc, "[]{s}", .{scalar(ty.elem().kind).ty}),
+            .u8, .u16, .u32, .u64, .i64 => try std.fmt.allocPrint(
+                alloc,
+                "[]{s}",
+                .{scalar(ty.elem().kind).ty},
+            ),
             else => try std.fmt.allocPrint(alloc, "[]{s}Struct", .{try recordName(ty.elem())}),
         },
         .table => try std.fmt.allocPrint(alloc, "?{s}Struct", .{try tableName(ty)}),
@@ -796,7 +801,7 @@ fn structFieldType(alloc: std.mem.Allocator, ty: schema.Type) ![]const u8 {
 /// nested record.
 fn structFieldDefault(ty: schema.Type) []const u8 {
     return switch (ty.kind) {
-        .u8, .u16, .u32, .u64 => "0",
+        .u8, .u16, .u32, .u64, .i64 => "0",
         .bool => "false",
         .enum_ => "@enumFromInt(0)",
         .bytes, .array => "&.{}",
@@ -912,7 +917,7 @@ fn emitStructType(alloc: std.mem.Allocator, table_name: []const u8, table_id: ?u
         defer alloc.free(setter);
         const args = .{ .setter = setter, .field = info.name };
         switch (info.ty.kind) {
-            .u8, .u16, .u32, .u64, .bytes, .enum_ => try emit(w,
+            .u8, .u16, .u32, .u64, .i64, .bytes, .enum_ => try emit(w,
                 \\        try writer.set$setter(self.$field);
                 \\
             , args),
@@ -993,7 +998,7 @@ fn emitCopy(alloc: std.mem.Allocator, table_name: []const u8, infos: []const Fie
         const getter = try schema.camelName(alloc, info.name);
         defer alloc.free(getter);
         switch (info.ty.kind) {
-            .u8, .u16, .u32, .u64, .bool, .enum_ => switch (mode) {
+            .u8, .u16, .u32, .u64, .i64, .bool, .enum_ => switch (mode) {
                 .decode => try emit(w, "            .$field = self.$getter(),\n", .{ .field = info.name, .getter = getter }),
                 .clone => try emit(w, "            .$field = self.$field,\n", .{ .field = info.name }),
             },
@@ -1246,7 +1251,7 @@ fn emitPackedReader(alloc: std.mem.Allocator, name: []const u8, ty: schema.Type,
         defer alloc.free(getter);
         const off = pos[i].expr;
         switch (info.ty.kind) {
-            .u8, .u16, .u32, .u64 => try emit(w,
+            .u8, .u16, .u32, .u64, .i64 => try emit(w,
                 \\    pub fn $getter(self: Self) $ty {
                 \\        return zbuf.load($ty, self.buf, $off);
                 \\    }
@@ -1363,7 +1368,7 @@ fn emitPackedWriter(alloc: std.mem.Allocator, name: []const u8, ty: schema.Type,
         const setter = try schema.camelNameCapitalized(alloc, info.name);
         defer alloc.free(setter);
         switch (info.ty.kind) {
-            .u8, .u16, .u32, .u64 => try emit(w,
+            .u8, .u16, .u32, .u64, .i64 => try emit(w,
                 \\    pub fn set$setter(self: *Self, v: $ty) Error!void {
                 \\        self.cursor.field($idx);
                 \\        try self.w.int($ty, v);

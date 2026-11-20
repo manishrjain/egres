@@ -12,6 +12,7 @@ const utils = @import("utils");
 const String = utils.String;
 const _compress = utils.compression;
 const _binaryfuse = @import("../binaryfusefilter.zig");
+const _stats_builder = @import("stats_builder.zig");
 const zroar = @import("zroar");
 const vfs = @import("vfs");
 const fiber = @import("zfiber");
@@ -293,6 +294,10 @@ pub const Builder = struct {
     /// filled; `egids` is created on the first egid key.
     bf_hashes: std.ArrayList(u64),
     egid_bm: ?zroar.Bitmap,
+    /// What the index records about the table's contents for a
+    /// planner (table/stats_builder.zig): fed every key, asked for its bytes
+    /// at `finish`, and nothing else here reads it.
+    stats: _stats_builder.StatsBuilder,
     key_count: u32,
     max_version: u64,
     uncompressed_size: u32,
@@ -329,6 +334,7 @@ pub const Builder = struct {
             .last_key = .empty,
             .bf_hashes = .empty,
             .egid_bm = null,
+            .stats = _stats_builder.StatsBuilder.init(allocator, cfg.kind),
             .key_count = 0,
             .max_version = 0,
             .uncompressed_size = 0,
@@ -345,6 +351,7 @@ pub const Builder = struct {
         self.last_key.deinit(self.allocator);
         self.bf_hashes.deinit(self.allocator);
         if (self.egid_bm) |*bm| bm.deinit();
+        self.stats.deinit();
         self.cur_base_key.deinit(self.allocator);
         self.entry_ends.deinit(self.allocator);
         self.entries_buf.deinit(self.allocator);
@@ -367,6 +374,7 @@ pub const Builder = struct {
         // a new one.
         if (self.egid_bm) |*bm| bm.deinit();
         self.egid_bm = null;
+        self.stats.reset();
         utils.clearRetainCap(&self.cur_base_key);
         utils.clearRetainCap(&self.entry_ends);
         utils.clearRetainCap(&self.entries_buf);
@@ -474,6 +482,7 @@ pub const Builder = struct {
             // enum is open): no filter it can write.
             .none, _ => return error.UnknownTreeKind,
         }
+        try self.stats.add(key.primary, vers);
 
         // The stored key is the primary alone: the namespace and table_id
         // are the tree's, and the iterator a tree opens stamps them back
@@ -659,6 +668,11 @@ pub const Builder = struct {
             try bm.compact();
             try index_writer.setEgidBitmap(bm.toBuffer());
         }
+
+        // The statistics, a child table after the index as the filter is.
+        try index_writer.setStats(
+            try self.stats.finish(self.last_key.items, &index_bytes),
+        );
 
         _ = try index_writer.finish();
 

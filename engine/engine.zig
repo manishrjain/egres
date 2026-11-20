@@ -967,7 +967,7 @@ pub const Engine = struct {
         // ample sleep windows, so co-scheduling on shared threads is fine.
         var g = fiber.Group(void).init(self.allocator);
         defer g.deinit();
-        g.ensureTotalCapacity(3 + n_compactors) catch |err| {
+        g.ensureTotalCapacity(4 + n_compactors) catch |err| {
             log.err("runCompactionLoop: ensureTotalCapacity failed: {s}", .{@errorName(err)});
             return;
         };
@@ -992,6 +992,12 @@ pub const Engine = struct {
         }
         g.spawn(.{ .name = "inflight-watchdog" }, runInFlightWatchdog, .{self}) catch |err| {
             log.err("runCompactionLoop: spawn runInFlightWatchdog failed: {s}", .{@errorName(err)});
+            return;
+        };
+        g.spawn(.{ .name = "stats-loop" }, runStatsLoop, .{self}) catch |err| {
+            log.err("runCompactionLoop: spawn runStatsLoop failed: {s}", .{
+                @errorName(err),
+            });
             return;
         };
 
@@ -1520,6 +1526,25 @@ pub const Engine = struct {
     // `num_compactors`. `Tree.reserveJob` hands each job out once and
     // marks its levels busy, so two fibers never run the same job or
     // overlapping levels of one tree.
+    /// Recomputes the stats of the trees an install left stale
+    /// (`Forest.refreshStaleStats`), a batch at a time, so neither the
+    /// apply path nor a plan pays for the O(tables) pass. Idles when
+    /// there is nothing to do.
+    fn runStatsLoop(self: *Engine) void {
+        const idle_ms: u64 = 100;
+        const batch: usize = 64;
+        while (!self.node.isShuttingDown()) {
+            if (self.forest.refreshStaleStats(batch)) |n| {
+                if (n == batch) continue;
+            } else |err| {
+                utils.logEvery(.warn, 30, "stats refresh failed: {s}", .{
+                    @errorName(err),
+                });
+            }
+            if (self.node.shutdown.waitForStart(.shutdown, idle_ms)) return;
+        }
+    }
+
     fn runLevelsLoop(self: *Engine) void {
         const interval: u64 = 500;
         var retry_ms: u64 = 0;

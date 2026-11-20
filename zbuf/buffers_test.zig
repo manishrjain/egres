@@ -276,6 +276,37 @@ test "array toSliceAlloc for u8/u16/u32/u64" {
     }
 }
 
+test "i64 scalar and array roundtrip, negatives included" {
+    const alloc = std.testing.allocator;
+    var writer = try gen.SignedWriter.init(alloc);
+    defer writer.deinit();
+
+    const nets = [_]i64{ 0, -1, std.math.minInt(i64), std.math.maxInt(i64) };
+    try writer.setNet(-42);
+    try writer.setNets(&nets);
+
+    var out = try writer.finishWithTail();
+    defer out.deinit();
+    const reader = try out.initReader();
+    try std.testing.expectEqual(@as(i64, -42), reader.net());
+    try std.testing.expectEqual(@as(u32, nets.len), reader.netsLen());
+    try std.testing.expectEqual(@as(i64, -1), try reader.netsAt(1));
+    try std.testing.expectEqual(std.math.minInt(i64), try reader.netsAt(2));
+    try std.testing.expectEqual(std.math.maxInt(i64), try reader.netsAt(3));
+
+    // Through the struct form and back.
+    var st = try reader.toStructValue(alloc);
+    defer st.deinit(alloc);
+    try std.testing.expectEqual(@as(i64, -42), st.net);
+    try std.testing.expectEqualSlices(i64, &nets, st.nets);
+    var again: std.ArrayList(u8) = .empty;
+    defer again.deinit(alloc);
+    const off = try st.marshalTo(alloc, &again);
+    const r2 = try gen.SignedReader.init(again.items, off);
+    try std.testing.expectEqual(@as(i64, -42), r2.net());
+    try std.testing.expectEqual(std.math.minInt(i64), try r2.netsAt(2));
+}
+
 test "direct table null" {
     var buf = try buildTable(std.testing.allocator, false);
     defer buf.deinit();
@@ -707,7 +738,7 @@ test "packed: records of varying size are indexed by their ends" {
     var block: std.ArrayList(u8) = .empty;
     defer block.deinit(alloc);
     var bw = gen.BlockWriter.initWithBuf(alloc, &block);
-    try bw.set(.{ .entries = &entries, .crc = 0xC0FFEE });
+    try bw.set(.{ .entries = &entries, .crc = 0xC0FFEE, .net = -7 });
     bw.finish();
 
     // The same block from entries encoded beforehand: byte for byte.
@@ -730,13 +761,17 @@ test "packed: records of varying size are indexed by their ends" {
         start = end;
     }
     try bw2.setCrc(0xC0FFEE);
+    try bw2.setNet(-7);
     bw2.finish();
     try std.testing.expectEqualSlices(u8, block.items, from_bytes.items);
 
-    // [u32 3][u32 end × 3][records][u64 crc]: each entry is 2 + 2 + key
-    // + 4 + 13 + values bytes, and the ends accumulate.
+    // [u32 3][u32 end × 3][records][u64 crc][i64 net]: each entry is 2
+    // + 2 + key + 4 + 13 + values bytes, and the ends accumulate.
     const lens = [_]u32{ 21 + 2 * 2, 21 + 2 * 4, 21 };
-    try std.testing.expectEqual(4 + 3 * 4 + lens[0] + lens[1] + lens[2] + 8, block.items.len);
+    try std.testing.expectEqual(
+        4 + 3 * 4 + lens[0] + lens[1] + lens[2] + 16,
+        block.items.len,
+    );
     try std.testing.expectEqual(lens[0], zbuf.readU32(block.items, 4) catch unreachable);
     try std.testing.expectEqual(lens[0] + lens[1] + lens[2], zbuf.readU32(block.items, 12) catch unreachable);
 
@@ -744,6 +779,7 @@ test "packed: records of varying size are indexed by their ends" {
     const es = br.entries();
     try std.testing.expectEqual(@as(u32, 3), es.len());
     try std.testing.expectEqual(@as(u64, 0xC0FFEE), br.crc());
+    try std.testing.expectEqual(@as(i64, -7), br.net());
     try std.testing.expectEqual(@as(u32, @intCast(block.items.len)), br.size());
     for (keys, 0..) |k, i| {
         const er = try es.at(@intCast(i));
