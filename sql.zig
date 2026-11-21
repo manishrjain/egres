@@ -34,6 +34,8 @@
 //!         BitmapNodes turning index reads into egid sets.
 //! plan:   the planner — a bound Pred to a tree of exec nodes; the one
 //!         place that chooses index vs. scan.
+//! stats:  ColumnSink — per-column statistics of a table's rows,
+//!         gathered as zdb builds its SSTs, and their merge for a plan.
 
 const std = @import("std");
 
@@ -57,6 +59,7 @@ pub const plan = @import("sql/plan.zig");
 pub const pred = @import("sql/pred.zig");
 pub const expr = @import("sql/expr.zig");
 pub const funcs = @import("sql/funcs.zig");
+pub const stats = @import("sql/stats.zig");
 
 pub const Server = server.Server;
 pub const default_database = server.default_database;

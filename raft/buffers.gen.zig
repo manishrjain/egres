@@ -120,7 +120,7 @@ pub const ConfChangeStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: ConfChangeStruct, alloc: std.mem.Allocator) Error!ConfChangeStruct {
+    pub fn cloneValue(self: ConfChangeStruct, alloc: std.mem.Allocator) Error!ConfChangeStruct {
         var s = ConfChangeStruct{
             .change_type = self.change_type,
             .node_id = self.node_id,
@@ -281,7 +281,7 @@ pub const LogEntryStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: LogEntryStruct, alloc: std.mem.Allocator) Error!LogEntryStruct {
+    pub fn cloneValue(self: LogEntryStruct, alloc: std.mem.Allocator) Error!LogEntryStruct {
         var s = LogEntryStruct{
             .index = self.index,
             .term = self.term,
@@ -503,7 +503,7 @@ pub const RequestVoteStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: RequestVoteStruct, alloc: std.mem.Allocator) Error!RequestVoteStruct {
+    pub fn cloneValue(self: RequestVoteStruct, alloc: std.mem.Allocator) Error!RequestVoteStruct {
         var s = RequestVoteStruct{
             .is_prevote = self.is_prevote,
             .term = self.term,
@@ -714,7 +714,7 @@ pub const RequestVoteReplyStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: RequestVoteReplyStruct, alloc: std.mem.Allocator) Error!RequestVoteReplyStruct {
+    pub fn cloneValue(self: RequestVoteReplyStruct, alloc: std.mem.Allocator) Error!RequestVoteReplyStruct {
         var s = RequestVoteReplyStruct{
             .is_prevote = self.is_prevote,
             .vote_granted = self.vote_granted,
@@ -914,7 +914,7 @@ pub const AppendEntriesStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: AppendEntriesStruct, alloc: std.mem.Allocator) Error!AppendEntriesStruct {
+    pub fn cloneValue(self: AppendEntriesStruct, alloc: std.mem.Allocator) Error!AppendEntriesStruct {
         var s = AppendEntriesStruct{
             .term = self.term,
             .leader_id = self.leader_id,
@@ -1151,7 +1151,7 @@ pub const AppendEntriesReplyStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: AppendEntriesReplyStruct, alloc: std.mem.Allocator) Error!AppendEntriesReplyStruct {
+    pub fn cloneValue(self: AppendEntriesReplyStruct, alloc: std.mem.Allocator) Error!AppendEntriesReplyStruct {
         var s = AppendEntriesReplyStruct{
             .success = self.success,
             .term = self.term,
@@ -1385,7 +1385,7 @@ pub const TransportHandshakeStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: TransportHandshakeStruct, alloc: std.mem.Allocator) Error!TransportHandshakeStruct {
+    pub fn cloneValue(self: TransportHandshakeStruct, alloc: std.mem.Allocator) Error!TransportHandshakeStruct {
         var s = TransportHandshakeStruct{
             .cluster_id = self.cluster_id,
             .node_id = self.node_id,
@@ -1526,7 +1526,7 @@ pub const JoinRequestStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: JoinRequestStruct, alloc: std.mem.Allocator) Error!JoinRequestStruct {
+    pub fn cloneValue(self: JoinRequestStruct, alloc: std.mem.Allocator) Error!JoinRequestStruct {
         var s = JoinRequestStruct{
             .cluster_id = self.cluster_id,
             .node_id = self.node_id,
@@ -1683,7 +1683,7 @@ pub const JoinResponseStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: JoinResponseStruct, alloc: std.mem.Allocator) Error!JoinResponseStruct {
+    pub fn cloneValue(self: JoinResponseStruct, alloc: std.mem.Allocator) Error!JoinResponseStruct {
         var s = JoinResponseStruct{
             .accepted = self.accepted,
             .status = self.status,
@@ -1880,7 +1880,7 @@ pub const ConfStatePeerStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: ConfStatePeerStruct, alloc: std.mem.Allocator) Error!ConfStatePeerStruct {
+    pub fn cloneValue(self: ConfStatePeerStruct, alloc: std.mem.Allocator) Error!ConfStatePeerStruct {
         var s = ConfStatePeerStruct{
             .id = self.id,
             .role = self.role,
@@ -2034,7 +2034,7 @@ pub const ConfStateStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: ConfStateStruct, alloc: std.mem.Allocator) Error!ConfStateStruct {
+    pub fn cloneValue(self: ConfStateStruct, alloc: std.mem.Allocator) Error!ConfStateStruct {
         var s = ConfStateStruct{};
         errdefer s.deinit(alloc);
         {
@@ -2202,7 +2202,7 @@ pub const HardStateStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: HardStateStruct, alloc: std.mem.Allocator) Error!HardStateStruct {
+    pub fn cloneValue(self: HardStateStruct, alloc: std.mem.Allocator) Error!HardStateStruct {
         var s = HardStateStruct{
             .seq = self.seq,
             .current_term = self.current_term,
@@ -2400,7 +2400,7 @@ pub const SnapshotStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: SnapshotStruct, alloc: std.mem.Allocator) Error!SnapshotStruct {
+    pub fn cloneValue(self: SnapshotStruct, alloc: std.mem.Allocator) Error!SnapshotStruct {
         var s = SnapshotStruct{
             .index = self.index,
             .term = self.term,
@@ -2610,7 +2610,7 @@ pub const WalSlotStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: WalSlotStruct, alloc: std.mem.Allocator) Error!WalSlotStruct {
+    pub fn cloneValue(self: WalSlotStruct, alloc: std.mem.Allocator) Error!WalSlotStruct {
         var s = WalSlotStruct{
             .term = self.term,
             .index = self.index,
@@ -2815,7 +2815,7 @@ pub const WalHeaderStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: WalHeaderStruct, alloc: std.mem.Allocator) Error!WalHeaderStruct {
+    pub fn cloneValue(self: WalHeaderStruct, alloc: std.mem.Allocator) Error!WalHeaderStruct {
         var s = WalHeaderStruct{};
         errdefer s.deinit(alloc);
         {
@@ -2981,7 +2981,7 @@ pub const AnnounceFilesStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: AnnounceFilesStruct, alloc: std.mem.Allocator) Error!AnnounceFilesStruct {
+    pub fn cloneValue(self: AnnounceFilesStruct, alloc: std.mem.Allocator) Error!AnnounceFilesStruct {
         var s = AnnounceFilesStruct{
             .announce_id = self.announce_id,
             .sender_id = self.sender_id,
@@ -3175,7 +3175,7 @@ pub const AnnounceFilesRespStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: AnnounceFilesRespStruct, alloc: std.mem.Allocator) Error!AnnounceFilesRespStruct {
+    pub fn cloneValue(self: AnnounceFilesRespStruct, alloc: std.mem.Allocator) Error!AnnounceFilesRespStruct {
         var s = AnnounceFilesRespStruct{
             .announce_id = self.announce_id,
             .node_id = self.node_id,
@@ -3344,7 +3344,7 @@ pub const FileRefStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: FileRefStruct, alloc: std.mem.Allocator) Error!FileRefStruct {
+    pub fn cloneValue(self: FileRefStruct, alloc: std.mem.Allocator) Error!FileRefStruct {
         var s = FileRefStruct{
             .id = self.id,
             .size = self.size,

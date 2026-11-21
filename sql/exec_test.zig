@@ -100,6 +100,10 @@ const Fixture = struct {
             .indexes = try a.alloc(sql.table.Index, 0),
             .ps = ps,
             .version = 1,
+            .logical = .{
+                .columns = try a.dupe(sql.schema.LogicalColumn, &logical),
+                .current_version = 1,
+            },
             .arena = std.heap.ArenaAllocator.init(testing.allocator),
         };
 

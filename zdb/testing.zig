@@ -104,3 +104,72 @@ pub fn probeExtent(
     if (index_len > trailer_offset) return error.CorruptTable;
     return .{ .size = size, .index_offset = trailer_offset - index_len };
 }
+
+/// A `table.stats_builder.Sink` that counts what it is handed. `finish`
+/// reports the state's row count as one column's `rows`, so a test
+/// reads it back out of `TableStats.column_stats`; `claim` false makes
+/// `begin` pass on every tree, as a layer without a schema would.
+pub const CountingSink = struct {
+    claim: bool = true,
+    begins: u32 = 0,
+    finishes: u32 = 0,
+    drops: u32 = 0,
+    /// Rows handed over, across every state.
+    rows: u64 = 0,
+
+    const State = struct {
+        owner: *CountingSink,
+        alloc: std.mem.Allocator,
+        rows: u64 = 0,
+    };
+
+    const vtable = zdb.table.stats_builder.Sink.VTable{
+        .begin = begin,
+        .row = row,
+        .finish = finish,
+        .drop = drop,
+    };
+
+    pub fn sink(self: *CountingSink) zdb.table.stats_builder.Sink {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn begin(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        _: u64,
+        _: u64,
+    ) ?*anyopaque {
+        const self: *CountingSink = @ptrCast(@alignCast(ptr));
+        if (!self.claim) return null;
+        const state = alloc.create(State) catch return null;
+        state.* = .{ .owner = self, .alloc = alloc };
+        self.begins += 1;
+        return state;
+    }
+
+    fn row(ptr: *anyopaque, _: String, _: String) anyerror!void {
+        const state: *State = @ptrCast(@alignCast(ptr));
+        state.rows += 1;
+        state.owner.rows += 1;
+    }
+
+    fn finish(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+    ) anyerror![]zdb.buffers.ColumnStatsStruct {
+        const state: *State = @ptrCast(@alignCast(ptr));
+        const self = state.owner;
+        defer state.alloc.destroy(state);
+        self.finishes += 1;
+        const columns = try alloc.alloc(zdb.buffers.ColumnStatsStruct, 1);
+        columns[0] = .{ .column_id = 0, .rows = state.rows };
+        return columns;
+    }
+
+    fn drop(ptr: *anyopaque) void {
+        const state: *State = @ptrCast(@alignCast(ptr));
+        state.owner.drops += 1;
+        state.alloc.destroy(state);
+    }
+};

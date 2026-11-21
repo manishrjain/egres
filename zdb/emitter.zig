@@ -376,6 +376,9 @@ pub const Emitter = struct {
             .block_bytes = opts.block_bytes,
             .codec = opts.codecFor(dest),
             .kind = tree.kind,
+            .namespace = tree.namespace,
+            .tree_id = tree.tree_id,
+            .stats_sink = tree.ground.stats_sink,
         };
         const allocator = fiber.allocator(.tenant);
         return .{

@@ -14,6 +14,7 @@ const _metrics = @import("metrics.zig");
 const _forest = @import("forest.zig");
 const zroar = @import("zroar");
 const _sketch = @import("sketch.zig");
+const _buffers = @import("buffers.gen.zig");
 const _compaction = @import("compaction.zig");
 const flags = @import("flags");
 
@@ -429,6 +430,11 @@ pub const Ground = struct {
     compact_queue: _compaction.CompactQueue,
     /// The trees an install left with stale `stats`.
     stale_stats: StaleStats,
+    /// The layer above's statistics over a rows table's rows
+    /// (table/stats_builder.zig `Sink`), set once before the first
+    /// flush or compaction and read by every emitter after; none by
+    /// default.
+    stats_sink: ?_table.stats_builder.Sink = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1014,6 +1020,32 @@ pub const Tree = struct {
             lists.items,
             _table.stats_builder.max_heavy,
         );
+    }
+
+    /// The `column_stats` of every table, one record per column per
+    /// table, copied for the caller to merge (zdb cannot: the layer
+    /// that wrote them can, sql/stats.zig); each on `allocator`, as is
+    /// the slice.
+    pub fn columnStats(
+        self: *Tree,
+        allocator: std.mem.Allocator,
+    ) ![]_buffers.ColumnStatsStruct {
+        var all: std.ArrayList(_buffers.ColumnStatsStruct) = .empty;
+        errdefer {
+            for (all.items) |*cs| cs.deinit(allocator);
+            all.deinit(allocator);
+        }
+        const held = self.mu.hold(.shared, @src());
+        defer held.release();
+        for (self.levels) |*lv| {
+            for (lv.entries(held)) |e| {
+                const st = e.table.index.stats orelse continue;
+                for (st.column_stats) |cs| {
+                    try all.append(allocator, try cs.cloneValue(allocator));
+                }
+            }
+        }
+        return all.toOwnedSlice(allocator);
     }
 
     /// A copy of `stats`, under a hold of its own.

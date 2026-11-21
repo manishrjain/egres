@@ -75,7 +75,7 @@ pub const CellStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: CellStruct, alloc: std.mem.Allocator) Error!CellStruct {
+    pub fn cloneValue(self: CellStruct, alloc: std.mem.Allocator) Error!CellStruct {
         var s = CellStruct{
             .cell_hot = self.cell_hot,
             .tag = self.tag,
@@ -275,7 +275,7 @@ pub const RowStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: RowStruct, alloc: std.mem.Allocator) Error!RowStruct {
+    pub fn cloneValue(self: RowStruct, alloc: std.mem.Allocator) Error!RowStruct {
         var s = RowStruct{
             .is_pinned = self.is_pinned,
             .is_deleted = self.is_deleted,
@@ -616,7 +616,7 @@ pub const TableStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: TableStruct, alloc: std.mem.Allocator) Error!TableStruct {
+    pub fn cloneValue(self: TableStruct, alloc: std.mem.Allocator) Error!TableStruct {
         var s = TableStruct{
             .count = self.count,
         };
@@ -833,7 +833,7 @@ pub const U32ArrayOnlyStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: U32ArrayOnlyStruct, alloc: std.mem.Allocator) Error!U32ArrayOnlyStruct {
+    pub fn cloneValue(self: U32ArrayOnlyStruct, alloc: std.mem.Allocator) Error!U32ArrayOnlyStruct {
         var s = U32ArrayOnlyStruct{};
         errdefer s.deinit(alloc);
         s.values = try alloc.dupe(u32, self.values);
@@ -968,7 +968,7 @@ pub const U64ArrayOnlyStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: U64ArrayOnlyStruct, alloc: std.mem.Allocator) Error!U64ArrayOnlyStruct {
+    pub fn cloneValue(self: U64ArrayOnlyStruct, alloc: std.mem.Allocator) Error!U64ArrayOnlyStruct {
         var s = U64ArrayOnlyStruct{};
         errdefer s.deinit(alloc);
         s.values = try alloc.dupe(u64, self.values);
@@ -1103,7 +1103,7 @@ pub const U16ArrayOnlyStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: U16ArrayOnlyStruct, alloc: std.mem.Allocator) Error!U16ArrayOnlyStruct {
+    pub fn cloneValue(self: U16ArrayOnlyStruct, alloc: std.mem.Allocator) Error!U16ArrayOnlyStruct {
         var s = U16ArrayOnlyStruct{};
         errdefer s.deinit(alloc);
         s.values = try alloc.dupe(u16, self.values);
@@ -1238,7 +1238,7 @@ pub const U8ArrayOnlyStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: U8ArrayOnlyStruct, alloc: std.mem.Allocator) Error!U8ArrayOnlyStruct {
+    pub fn cloneValue(self: U8ArrayOnlyStruct, alloc: std.mem.Allocator) Error!U8ArrayOnlyStruct {
         var s = U8ArrayOnlyStruct{};
         errdefer s.deinit(alloc);
         s.values = try alloc.dupe(u8, self.values);
@@ -1374,7 +1374,7 @@ pub const SignedStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: SignedStruct, alloc: std.mem.Allocator) Error!SignedStruct {
+    pub fn cloneValue(self: SignedStruct, alloc: std.mem.Allocator) Error!SignedStruct {
         var s = SignedStruct{
             .net = self.net,
         };
@@ -1525,7 +1525,7 @@ pub const VersionHdrStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: VersionHdrStruct, alloc: std.mem.Allocator) Error!VersionHdrStruct {
+    pub fn cloneValue(self: VersionHdrStruct, alloc: std.mem.Allocator) Error!VersionHdrStruct {
         var s = VersionHdrStruct{
             .ts = self.ts,
             .meta = self.meta,
@@ -1669,7 +1669,7 @@ pub const EntryStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: EntryStruct, alloc: std.mem.Allocator) Error!EntryStruct {
+    pub fn cloneValue(self: EntryStruct, alloc: std.mem.Allocator) Error!EntryStruct {
         var s = EntryStruct{
             .key_overlap = self.key_overlap,
         };
@@ -1848,7 +1848,7 @@ pub const BlockStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: BlockStruct, alloc: std.mem.Allocator) Error!BlockStruct {
+    pub fn cloneValue(self: BlockStruct, alloc: std.mem.Allocator) Error!BlockStruct {
         var s = BlockStruct{
             .crc = self.crc,
             .net = self.net,
@@ -2020,7 +2020,7 @@ pub const PointStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: PointStruct, alloc: std.mem.Allocator) Error!PointStruct {
+    pub fn cloneValue(self: PointStruct, alloc: std.mem.Allocator) Error!PointStruct {
         var s = PointStruct{
             .x = self.x,
             .y = self.y,
@@ -2155,7 +2155,7 @@ pub const ShapeStruct = struct {
         alloc.destroy(self);
     }
 
-    fn cloneValue(self: ShapeStruct, alloc: std.mem.Allocator) Error!ShapeStruct {
+    pub fn cloneValue(self: ShapeStruct, alloc: std.mem.Allocator) Error!ShapeStruct {
         var s = ShapeStruct{
             .lifecycle = self.lifecycle,
         };

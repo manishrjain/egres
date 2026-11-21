@@ -140,6 +140,12 @@ pub const Config = struct {
     /// tree in particular (tests, tools) gets the filter that holds
     /// for any key.
     kind: _buffers.TreeKindEnum = .posting_index,
+    /// Which tree, for the statistics sink that decodes a rows table's
+    /// rows (table/stats_builder.zig `Sink`); the forest sets all three, a
+    /// builder on its own has no sink.
+    namespace: u64 = 0,
+    tree_id: u64 = 0,
+    stats_sink: ?_stats_builder.Sink = null,
 };
 
 /// A table's block compression: the scratch it runs in, and whether
@@ -334,7 +340,7 @@ pub const Builder = struct {
             .last_key = .empty,
             .bf_hashes = .empty,
             .egid_bm = null,
-            .stats = _stats_builder.StatsBuilder.init(allocator, cfg.kind),
+            .stats = _stats_builder.StatsBuilder.init(allocator, cfg),
             .key_count = 0,
             .max_version = 0,
             .uncompressed_size = 0,

@@ -187,6 +187,10 @@ pub const Table = struct {
     indexes: []Index,
     ps: _schema.PhysicalSchema,
     version: u16,
+    /// Every column the table ever had, dropped ones included, with
+    /// their version lifetimes: what a row of an older version is
+    /// decoded with (schema.compile), as the stats sink does.
+    logical: _schema.LogicalSchema,
     arena: std.heap.ArenaAllocator,
     /// Next egid (row id) to hand out. Maintained on EVERY node by the apply
     /// observer as `max(next_egid, committed_egid + 1)`, so it self-heals
@@ -403,6 +407,8 @@ pub fn loadTableSchema(
         });
     }
     const columns = try cols.toOwnedSlice(a);
+    const history = try a.dupe(_schema.LogicalColumn, all);
+    for (history) |*lc| lc.name = try a.dupe(u8, lc.name);
 
     // Indexes (table 2), each resolved to the live column it keys on —
     // an index naming a column the table doesn't have is corrupt
@@ -432,6 +438,10 @@ pub fn loadTableSchema(
         .indexes = indexes,
         .ps = ps,
         .version = logical.current_version,
+        .logical = .{
+            .columns = history,
+            .current_version = logical.current_version,
+        },
         .arena = arena,
     };
 }

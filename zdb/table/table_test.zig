@@ -8,6 +8,7 @@ const compress = utils.compression;
 const String = utils.String;
 const zdb = @import("zdb");
 const openBuffer = @import("../testing.zig").openBuffer;
+const CountingSink = @import("../testing.zig").CountingSink;
 const zbuf = @import("zbuf").zbuf;
 const Key = zdb.kv.Key;
 const TableKey = zdb.kv.TableKey;
@@ -2060,6 +2061,91 @@ test "table stats count keys by their newest version" {
     try std.testing.expectEqual(@as(u32, 2), ist.distinct_keys);
     try std.testing.expectEqual(@as(u32, 1), ist.deleted_keys);
     try std.testing.expect(it.tombstoned_bm == null);
+}
+
+test "table stats hand a rows table's live rows to the sink" {
+    const alloc = std.testing.allocator;
+    const gate = zdb.table.stats_builder.min_keys;
+    var cs = CountingSink{};
+    const cfg: zdb.table.builder.Config = .{
+        .block_bytes = 4096,
+        .kind = .rows,
+        .namespace = 7,
+        .tree_id = 9,
+        .stats_sink = cs.sink(),
+    };
+
+    // Past the gate: every state row goes over, a tombstone does not,
+    // and the sink's bytes land in the index.
+    var b = Builder.init(alloc, cfg);
+    defer b.deinit();
+    var key_buf: [8]u8 = undefined;
+    var egid: u64 = 1;
+    while (egid <= gate + 10) : (egid += 1) {
+        std.mem.writeInt(u64, &key_buf, egid, .big);
+        const key: Key = .{ .primary = &key_buf };
+        if (egid <= 10) {
+            try b.addItem(.{ .key = key, .versions = .{ .one = .{
+                .ts = 20,
+                .meta = .{ .kind = .deleted },
+                .value = "",
+            } } });
+        } else {
+            try b.add(key, 10, "0123456789");
+        }
+    }
+    var tb = try b.finish();
+    defer tb.deinit();
+    const t = try openBuffer(alloc, &tb);
+    defer destroyTable(t);
+    const st = t.index.stats orelse return error.TestExpectedStats;
+    try std.testing.expectEqual(@as(u32, 1), cs.begins);
+    try std.testing.expectEqual(@as(u32, 1), cs.finishes);
+    try std.testing.expectEqual(@as(u32, 0), cs.drops);
+    try std.testing.expectEqual(@as(u64, gate), cs.rows);
+    try std.testing.expectEqual(@as(usize, 1), st.column_stats.len);
+    try std.testing.expectEqual(@as(u64, gate), st.column_stats[0].rows);
+
+    // Under the gate the rows still go over, since what the table
+    // weighs is known only at the end; nothing is written and the
+    // state is dropped.
+    var small = Builder.init(alloc, cfg);
+    defer small.deinit();
+    egid = 1;
+    while (egid <= 5) : (egid += 1) {
+        std.mem.writeInt(u64, &key_buf, egid, .big);
+        try small.add(.{ .primary = &key_buf }, 10, "0123456789");
+    }
+    var stb = try small.finish();
+    defer stb.deinit();
+    const s = try openBuffer(alloc, &stb);
+    defer destroyTable(s);
+    try std.testing.expectEqual(@as(u32, 2), cs.begins);
+    try std.testing.expectEqual(@as(u32, 1), cs.drops);
+    try std.testing.expectEqual(@as(u64, gate + 5), cs.rows);
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        s.index.stats.?.column_stats.len,
+    );
+
+    // A sink that passes on the tree is asked once per table and sees
+    // no rows; an index table never asks.
+    cs.claim = false;
+    var passed = Builder.init(alloc, cfg);
+    defer passed.deinit();
+    try passed.add(.{ .primary = &key_buf }, 10, "0123456789");
+    var ptb = try passed.finish();
+    defer ptb.deinit();
+    cs.claim = true;
+    var idx_cfg = cfg;
+    idx_cfg.kind = .posting_index;
+    var ib = Builder.init(alloc, idx_cfg);
+    defer ib.deinit();
+    try ib.add(.{ .primary = "a" }, 10, "v");
+    var itb = try ib.finish();
+    defer itb.deinit();
+    try std.testing.expectEqual(@as(u32, 2), cs.begins);
+    try std.testing.expectEqual(@as(u64, gate + 5), cs.rows);
 }
 
 test "table stats of a posting table: rows, extent, fan-out, heavy keys" {

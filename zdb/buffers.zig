@@ -90,13 +90,44 @@ pub const TableStats = schema.Table(&.{
     // The keys with the most rows, up to 32, each over 1/256 of
     // `posting_card`. Past the gate only.
     .{ .id = 13, .name = "heavy_keys", .ty = schema.Array(KeyCount) },
+    // What the layer above made of a `rows` table's live rows
+    // (`table/stats_builder.zig`'s `Sink`): one per column live when
+    // the table was built, by id so a column added or dropped since
+    // merges by id. Written and read by the SQL layer (sql/stats.zig);
+    // zdb only carries it. Past the gate only, and empty when no sink
+    // claimed the tree.
+    .{ .id = 14, .name = "column_stats", .ty = schema.Array(ColumnStats) },
 });
 
 // A key with a count: a histogram boundary with the total at or below
-// it, or a heavy key with its rows.
+// it, or a heavy key with its rows. A column's cell is a key too: its
+// memcomparable index encoding (sql/key.zig), so it compares with an
+// index key as is.
 pub const KeyCount = schema.Table(&.{
     .{ .id = 1, .name = "key", .ty = schema.Bytes },
     .{ .id = 2, .name = "count", .ty = schema.U64 },
+});
+
+// One column over the live rows of one SST, as the SQL layer's stats
+// sink gathered it while the table was built. The shape lives here so
+// one generated record serves both layers; zdb never reads it. The
+// counts and the sketch run over every row; the histogram and the
+// common values are drawn from a sample, their counts scaled to the
+// rows.
+pub const ColumnStats = schema.Table(&.{
+    .{ .id = 1, .name = "column_id", .ty = schema.U32 },
+    // Rows with a value, and rows with NULL.
+    .{ .id = 2, .name = "rows", .ty = schema.U64 },
+    .{ .id = 3, .name = "null_rows", .ty = schema.U64 },
+    // The distinct values (sketch.Hll), merged across tables.
+    .{ .id = 4, .name = "hll", .ty = schema.Bytes },
+    // The smallest and largest cell.
+    .{ .id = 5, .name = "min", .ty = schema.Bytes },
+    .{ .id = 6, .name = "max", .ty = schema.Bytes },
+    // `sketch.Histogram.bins` equi-depth boundaries, cumulative,
+    // closing at `rows`; the common values, heaviest first.
+    .{ .id = 7, .name = "hist", .ty = schema.Array(KeyCount) },
+    .{ .id = 8, .name = "common_values", .ty = schema.Array(KeyCount) },
 });
 
 pub const Op = schema.EnumDef(&.{
@@ -356,6 +387,7 @@ pub const records: []const schema.Named = &.{
     .{ .name = "SnapshotObject", .ty = SnapshotObject, .id = tableId(12) },
     .{ .name = "TableStats", .ty = TableStats, .id = tableId(13) },
     .{ .name = "KeyCount", .ty = KeyCount, .id = tableId(14) },
+    .{ .name = "ColumnStats", .ty = ColumnStats, .id = tableId(15) },
 
     // Packed records: no message id.
     .{ .name = "BlockVersion", .ty = BlockVersion },

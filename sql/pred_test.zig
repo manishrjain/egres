@@ -33,6 +33,10 @@ const Fixture = struct {
             .indexes = try a.alloc(sql.table.Index, 0),
             .ps = ps,
             .version = 1,
+            .logical = .{
+                .columns = try a.dupe(sql.schema.LogicalColumn, &logical),
+                .current_version = 1,
+            },
             .arena = std.heap.ArenaAllocator.init(a),
         } };
     }
@@ -260,6 +264,10 @@ test "sql.pred: a literal longer than its char(n) column binds to never" {
         .indexes = try a.alloc(sql.table.Index, 0),
         .ps = ps,
         .version = 1,
+        .logical = .{
+            .columns = try a.dupe(sql.schema.LogicalColumn, &logical),
+            .current_version = 1,
+        },
         .arena = std.heap.ArenaAllocator.init(a),
     };
     defer tbl.deinit();

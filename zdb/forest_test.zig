@@ -9,6 +9,7 @@ const zdb = @import("zdb");
 const createTree = @import("testing.zig").createTree;
 const buildCompaction = @import("testing.zig").buildCompaction;
 const probeExtent = @import("testing.zig").probeExtent;
+const CountingSink = @import("testing.zig").CountingSink;
 const flags = @import("flags");
 const vfs = zdb.vfs;
 
@@ -2243,6 +2244,74 @@ test "forest: tree stats count live rows across flushes and compaction" {
     defer reopened.release();
     try reopened.refreshStats();
     try std.testing.expectEqual(st, reopened.getStats());
+}
+
+test "forest: a tree's column stats come from the sink through flush" {
+    const alloc = std.testing.allocator;
+    var tmp = try vfs.TmpDir.init(alloc);
+    defer tmp.deinit();
+    const f_live = try flags.Live(Config).create(alloc, .{});
+    defer f_live.destroy();
+    var store = try vfs.Store.initFile(alloc, tmp.path, vfs.g());
+    defer store.deinit();
+    const f = try Forest.open(alloc, f_live, &store);
+    defer f.close();
+    var cs = CountingSink{};
+    f.setStatsSink(cs.sink());
+    const tree_id = try createTree(f, ns1_table0, .{}, .rows);
+    const gate = _table.stats_builder.min_keys;
+
+    // One flush past the gate: one record, holding every row.
+    var index: u64 = 1;
+    try f.newMemtable(index);
+    var egid: u64 = 1;
+    while (egid <= gate + 100) : (egid += 1) {
+        try putEgid(f, egid, 10, .{}, "0123456789ab");
+    }
+    index += 1;
+    try f.newMemtable(index);
+    {
+        var flush = (try f.buildFlush()) orelse return error.TestExpectedFlush;
+        defer flush.changes.deinit(alloc);
+        index += 1;
+        try f.applyFlush(index, flush.changes.items, flush.newest_memtable_id);
+    }
+    const written = (try f.treeColumnStats(alloc, 1, tree_id)) orelse
+        return error.TestExpectedTree;
+    defer {
+        for (written) |*t| t.deinit(alloc);
+        alloc.free(written);
+    }
+    try std.testing.expectEqual(@as(usize, 1), written.len);
+    try std.testing.expectEqual(
+        @as(u64, gate + 100),
+        written[0].rows,
+    );
+    try std.testing.expectEqual(@as(u32, 1), cs.begins);
+    try std.testing.expectEqual(@as(u32, 1), cs.finishes);
+
+    // A second flush under the gate: asked, dropped, nothing written.
+    while (egid <= gate + 150) : (egid += 1) {
+        try putEgid(f, egid, 20, .{}, "0123456789ab");
+    }
+    index += 1;
+    try f.newMemtable(index);
+    {
+        var flush = (try f.buildFlush()) orelse return error.TestExpectedFlush;
+        defer flush.changes.deinit(alloc);
+        index += 1;
+        try f.applyFlush(index, flush.changes.items, flush.newest_memtable_id);
+    }
+    const again = (try f.treeColumnStats(alloc, 1, tree_id)) orelse
+        return error.TestExpectedTree;
+    defer {
+        for (again) |*t| t.deinit(alloc);
+        alloc.free(again);
+    }
+    try std.testing.expectEqual(@as(usize, 1), again.len);
+    try std.testing.expectEqual(@as(u32, 2), cs.begins);
+    try std.testing.expectEqual(@as(u32, 1), cs.drops);
+    try std.testing.expectEqual(@as(u64, gate + 150), cs.rows);
 }
 
 test "forest: posting tree stats count rows through flush and fold" {

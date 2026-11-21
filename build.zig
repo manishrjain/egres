@@ -336,6 +336,7 @@ fn makeModules(
     sql.addImport("zdb", zdb);
     sql.addImport("zfiber", fiber);
     sql.addImport("utils", utils);
+    sql.addImport("zbuf", zbuf);
 
     return .{
         .zio = zio,

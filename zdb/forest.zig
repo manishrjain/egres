@@ -13,6 +13,7 @@ const _ddl = @import("forest_ddl.zig");
 const _read = @import("read.zig");
 pub const ReadMarks = @import("read_marks.zig").ReadMarks;
 const _stats = @import("stats.zig");
+const _buffers = @import("buffers.gen.zig");
 const _table = @import("table.zig");
 const _cache = @import("cache.zig");
 const vfs = @import("vfs");
@@ -1426,6 +1427,27 @@ pub const Forest = struct {
         const tree = self.getTree(namespace_id, tree_id) orelse return null;
         defer tree.release();
         return tree.getStats();
+    }
+
+    /// `Tree.columnStats` for a tree by identity; null for one this
+    /// node does not hold.
+    pub fn treeColumnStats(
+        self: *Forest,
+        allocator: std.mem.Allocator,
+        namespace_id: u64,
+        tree_id: u64,
+    ) !?[]_buffers.ColumnStatsStruct {
+        const tree = self.getTree(namespace_id, tree_id) orelse return null;
+        defer tree.release();
+        return try tree.columnStats(allocator);
+    }
+
+    /// Register the layer above's statistics sink (table/stats_builder.zig
+    /// `Sink`) for every table built from here on. Once, at startup,
+    /// before the first flush or compaction; the sink's owner outlives
+    /// the forest's jobs, so there is no unregister.
+    pub fn setStatsSink(self: *Forest, sink: _table.stats_builder.Sink) void {
+        self.ground.stats_sink = sink;
     }
 
     /// Get a tree by its global identity (namespace + namespace-local

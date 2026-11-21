@@ -14,6 +14,9 @@ const kv = @import("../kv.zig");
 const Version = kv.Version;
 const _buffers = @import("../buffers.gen.zig");
 const _sketch = @import("../sketch.zig");
+const _builder = @import("builder.zig");
+
+const log = std.log.scoped(.stats_builder);
 
 /// Keys a table needs before the statistics that carry keys are
 /// written: below this a 64-boundary histogram is noise and its bytes
@@ -24,9 +27,87 @@ pub const min_keys: u32 = 4096;
 pub const max_heavy = 32;
 pub const heavy_share = 256;
 
+/// What the layer above makes of a `rows` table's live rows while the
+/// table is built: zdb does not know a row's columns, the SQL layer
+/// does. A runtime interface, so a test has a counting fake. One
+/// state per table built; `finish` or `drop` ends it.
+pub const Sink = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        /// A state for a table of this tree, on `alloc` (the builder's,
+        /// so the memory is the job's), or null to pass on the tree (one
+        /// the layer has no schema for).
+        begin: *const fn (
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            namespace: u64,
+            tree_id: u64,
+        ) ?*anyopaque,
+        /// One live row: its key and the value of its newest version,
+        /// borrowed for the call.
+        row: *const fn (
+            state: *anyopaque,
+            primary: String,
+            value: String,
+        ) anyerror!void,
+        /// The state's statistics on `alloc` (the caller's, who frees
+        /// them), releasing the state whether or not it succeeded.
+        finish: *const fn (
+            state: *anyopaque,
+            alloc: std.mem.Allocator,
+        ) anyerror![]_buffers.ColumnStatsStruct,
+        /// Release the state without writing.
+        drop: *const fn (state: *anyopaque) void,
+    };
+
+    pub fn begin(
+        self: Sink,
+        alloc: std.mem.Allocator,
+        namespace: u64,
+        tree_id: u64,
+    ) ?*anyopaque {
+        return self.vtable.begin(self.ptr, alloc, namespace, tree_id);
+    }
+
+    pub fn row(
+        self: Sink,
+        state: *anyopaque,
+        primary: String,
+        value: String,
+    ) !void {
+        return self.vtable.row(state, primary, value);
+    }
+
+    pub fn finish(
+        self: Sink,
+        state: *anyopaque,
+        alloc: std.mem.Allocator,
+    ) ![]_buffers.ColumnStatsStruct {
+        return self.vtable.finish(state, alloc);
+    }
+
+    pub fn drop(self: Sink, state: *anyopaque) void {
+        self.vtable.drop(state);
+    }
+};
+
 pub const StatsBuilder = struct {
     alloc: std.mem.Allocator,
     kind: _buffers.TreeKindEnum,
+    /// The tree the table is for and the sink its rows go to, from the
+    /// builder's config; a builder on its own has no sink.
+    namespace: u64,
+    tree_id: u64,
+    sink: ?Sink,
+    /// The sink's state for this table, asked for on the first live
+    /// row; `sink_asked` keeps a pass from being asked again.
+    sink_state: ?*anyopaque = null,
+    sink_asked: bool = false,
+    /// The sink's records from `finish`, on `alloc`; `out.column_stats`
+    /// points at them.
+    column_stats: []_buffers.ColumnStatsStruct = &.{},
     /// The record as the index stores it: the counters filled as keys
     /// arrive, the slices pointed at the buffers below at `finish` and
     /// never freed through it.
@@ -49,11 +130,14 @@ pub const StatsBuilder = struct {
 
     pub fn init(
         alloc: std.mem.Allocator,
-        kind: _buffers.TreeKindEnum,
+        cfg: _builder.Config,
     ) StatsBuilder {
         return .{
             .alloc = alloc,
-            .kind = kind,
+            .kind = cfg.kind,
+            .namespace = cfg.namespace,
+            .tree_id = cfg.tree_id,
+            .sink = cfg.stats_sink,
             .key_hll = _sketch.Hll.init(alloc),
             .key_hist = _sketch.Histogram.init(alloc),
             .key_card_hist = _sketch.Histogram.init(alloc),
@@ -76,6 +160,8 @@ pub const StatsBuilder = struct {
         for (self.heavy.items) |p| self.alloc.free(p.key);
         self.heavy.deinit(self.alloc);
         self.hll_bytes.deinit(self.alloc);
+        self.dropSink();
+        self.freeColumnStats();
     }
 
     /// Back to empty for the next table, keeping capacity.
@@ -92,6 +178,14 @@ pub const StatsBuilder = struct {
         for (self.heavy.items) |p| self.alloc.free(p.key);
         utils.clearRetainCap(&self.heavy);
         utils.clearRetainCap(&self.hll_bytes);
+        self.dropSink();
+        self.freeColumnStats();
+    }
+
+    fn freeColumnStats(self: *StatsBuilder) void {
+        for (self.column_stats) |*cs| cs.deinit(self.alloc);
+        self.alloc.free(self.column_stats);
+        self.column_stats = &.{};
     }
 
     /// Count one key of the table with the versions written for it,
@@ -110,6 +204,7 @@ pub const StatsBuilder = struct {
             .state => {
                 self.out.state_keys += 1;
                 self.out.value_bytes += newest.value.len;
+                if (self.kind == .rows) self.sinkRow(primary, newest.value);
             },
             .delta => self.out.delta_keys += 1,
             .deleted => {
@@ -133,6 +228,45 @@ pub const StatsBuilder = struct {
                 try self.addPosting(primary, vers);
             }
         }
+    }
+
+    /// A live row to the sink. Every row goes, whatever the table turns
+    /// out to weigh: how many keys it ends with is known only at
+    /// `finish`, which is where the gate applies to what is written.
+    /// A sink that fails costs the table its column statistics, not
+    /// the flush or compaction building it: they are a hint.
+    fn sinkRow(self: *StatsBuilder, primary: String, value: String) void {
+        const sink = self.sink orelse return;
+        if (!self.sink_asked) {
+            self.sink_asked = true;
+            self.sink_state = sink.begin(
+                self.alloc,
+                self.namespace,
+                self.tree_id,
+            );
+        }
+        const state = self.sink_state orelse return;
+        sink.row(state, primary, value) catch |err| {
+            self.sinkFailed("row", err);
+            sink.drop(state);
+            self.sink_state = null;
+        };
+    }
+
+    fn sinkFailed(self: *StatsBuilder, what: String, err: anyerror) void {
+        log.warn(
+            "stats sink {s} failed for tree {d}/{d}: {t}; " ++
+                "the table gets no column stats",
+            .{ what, self.namespace, self.tree_id, err },
+        );
+    }
+
+    /// End the sink's state without writing, for a table abandoned or
+    /// reset.
+    fn dropSink(self: *StatsBuilder) void {
+        if (self.sink_state) |state| self.sink.?.drop(state);
+        self.sink_state = null;
+        self.sink_asked = false;
     }
 
     /// The rows a posting's versions in this table cover: the deltas'
@@ -223,7 +357,8 @@ pub const StatsBuilder = struct {
     /// `last_key` closes the histograms. The sketch, the row total,
     /// extent and fan-out are always written; the histograms and heavy
     /// keys past `min_keys`, and only for an index table: a rows
-    /// table's keys are egids, whose spread no plan asks about.
+    /// table's keys are egids, whose spread no plan asks about. A rows
+    /// table past the gate writes the sink's column statistics instead.
     pub fn finish(
         self: *StatsBuilder,
         last_key: String,
@@ -238,7 +373,8 @@ pub const StatsBuilder = struct {
             self.out.tombstoned_egids = bm.toBuffer();
         }
         self.out.fan_out_hist = &self.fan_out;
-        if (self.isIndex() and self.out.distinct_keys >= min_keys) {
+        const past_gate = self.out.distinct_keys >= min_keys;
+        if (self.isIndex() and past_gate) {
             try self.key_hist.finish(last_key);
             self.out.key_hist = self.key_hist.points.items;
             if (self.kind == .posting_index) {
@@ -246,6 +382,23 @@ pub const StatsBuilder = struct {
                 self.out.key_card_hist = self.key_card_hist.points.items;
                 self.keepHeavy();
                 self.out.heavy_keys = self.heavy.items;
+            }
+        }
+        if (self.sink_state) |state| {
+            // `finish` releases the state either way; only `drop` is
+            // ours to call when the table stays under the gate.
+            self.sink_state = null;
+            if (past_gate) {
+                self.column_stats = self.sink.?.finish(
+                    state,
+                    self.alloc,
+                ) catch |err| blk: {
+                    self.sinkFailed("finish", err);
+                    break :blk &.{};
+                };
+                self.out.column_stats = self.column_stats;
+            } else {
+                self.sink.?.drop(state);
             }
         }
         return self.out.marshalTo(self.alloc, index_bytes);

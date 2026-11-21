@@ -20,6 +20,7 @@ const zdb = @import("zdb");
 const zen = zdb.buffers;
 
 const _catalog = @import("catalog.zig");
+const _stats = @import("stats.zig");
 const _parse = @import("parse.zig");
 const _ddl = @import("ddl.zig");
 const _index_ddl = @import("index_ddl.zig");
@@ -75,6 +76,9 @@ pub const Server = struct {
     /// there is one). Each Database holds its address.
     oracle: Oracle,
     next_txn_id: std.atomic.Value(u64) = .init(1),
+    /// The per-column statistics zdb's builder hands a table's rows to
+    /// (stats.ColumnSink), registered on the forest at `create`.
+    column_sink: _stats.ColumnSink,
 
     /// Before `eng.start`: this hands the engine the commit-stream
     /// hook, and no applied entry may be missed. The hook holds the
@@ -95,8 +99,14 @@ pub const Server = struct {
             .catalogs = catalogs,
             .databases = std.AutoHashMap(u64, *Database).init(alloc),
             .oracle = oracle,
+            .column_sink = .{
+                .forest = eng.forest,
+                .catalogs = &self.catalogs,
+                .server = self,
+            },
         };
         eng.setApplyObserver(.{ .ctx = self, .onData = onDataApplied });
+        eng.forest.setStatsSink(self.column_sink.sink());
         return self;
     }
 
@@ -145,6 +155,15 @@ pub const Server = struct {
             gop.value_ptr.* = d;
         }
         return gop.value_ptr.*;
+    }
+
+    /// The Database for `ns` if a txn has made it, else null, without
+    /// making one: a background reader (the stats sink) must not start
+    /// a namespace's commits being recorded in the oracle.
+    pub fn cachedDatabase(self: *Server, ns: u64) ?*Database {
+        self.databases_mu.lock(@src());
+        defer self.databases_mu.unlock();
+        return self.databases.get(ns);
     }
 
     /// Age the conflict oracle (see Oracle.rotate) on a fixed cadence:

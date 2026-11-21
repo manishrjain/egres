@@ -874,7 +874,7 @@ fn emitStructType(alloc: std.mem.Allocator, table_name: []const u8, table_id: ?u
         \\        alloc.destroy(self);
         \\    }
         \\
-        \\    fn cloneValue(self: ${name}Struct, alloc: std.mem.Allocator) Error!${name}Struct {
+        \\    pub fn cloneValue(self: ${name}Struct, alloc: std.mem.Allocator) Error!${name}Struct {
         \\
     , .{ .name = table_name });
     try emitCopy(alloc, table_name, infos, .clone, w);
