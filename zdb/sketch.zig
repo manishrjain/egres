@@ -1,7 +1,7 @@
 // Copyright 2026 Manish R Jain
 // SPDX-License-Identifier: Apache-2.0
 
-//! The sketches a table's statistics are made of (`buffers.TableStats`):
+//! The sketches a table's statistics are made of (`buffers.SstStats`):
 //! a HyperLogLog of an index table's keys, for a tree's distinct count,
 //! and an equi-depth histogram of keys built in one pass, by key or by
 //! rows. The table builder fills them; a tree merges its tables'
@@ -323,17 +323,25 @@ pub const Histogram = struct {
 };
 
 /// A key's place on a number line, for interpolating inside a bucket:
-/// its first eight bytes big-endian, which orders as the key does.
-fn keyNum(key: String) u64 {
+/// the eight bytes from `from` on, big-endian, which order as the key
+/// does among keys alike up to there. The caller passes the prefix the
+/// bucket's boundaries share, as Postgres's convert_to_scalar strips
+/// it: keys of one type share their tag and high bytes, and read from
+/// the start a bucket of small integers would be one number.
+fn keyNum(key: String, from: usize) u64 {
+    const rest = if (from < key.len) key[from..] else "";
+    const n = @min(rest.len, 8);
     var buf: [8]u8 = .{0} ** 8;
-    @memcpy(buf[0..@min(key.len, 8)], key[0..@min(key.len, 8)]);
+    @memcpy(buf[0..n], rest[0..n]);
     return std.mem.readInt(u64, &buf, .big);
 }
 
 /// The total at or below `key` in one histogram, interpolating
-/// linearly inside the bucket `key` falls in; the first bucket starts
-/// at zero.
-fn countBelow(hist: []const Point, key: String) u64 {
+/// linearly inside the bucket `key` falls in. The first bucket starts
+/// at `floor`, the smallest key there is when the caller knows it, else
+/// empty for zero: keys of one type share their leading bytes, so from
+/// zero a key just above the smallest would read as most of the bucket.
+pub fn countBelow(hist: []const Point, key: String, floor: String) u64 {
     if (hist.len == 0) return 0;
     // First boundary at or past the key.
     const lo = utils.search(Point, hist, key, struct {
@@ -347,11 +355,14 @@ fn countBelow(hist: []const Point, key: String) u64 {
     if (std.mem.eql(u8, upper.key, key)) return upper.count;
 
     const lower_count: u64 = if (lo == 0) 0 else hist[lo - 1].count;
-    const lower_num: u64 = if (lo == 0) 0 else keyNum(hist[lo - 1].key);
-    const upper_num = keyNum(upper.key);
+    const lower_key = if (lo == 0) floor else hist[lo - 1].key;
+    const shared = std.mem.indexOfDiff(u8, lower_key, upper.key) orelse
+        lower_key.len;
+    const lower_num = keyNum(lower_key, shared);
+    const upper_num = keyNum(upper.key, shared);
     if (upper_num <= lower_num) return lower_count;
 
-    const frac = @as(f64, @floatFromInt(keyNum(key) -| lower_num)) /
+    const frac = @as(f64, @floatFromInt(keyNum(key, shared) -| lower_num)) /
         @as(f64, @floatFromInt(upper_num - lower_num));
     const span: f64 = @floatFromInt(upper.count - lower_count);
     return lower_count + @as(u64, @intFromFloat(span * @min(frac, 1.0)));
@@ -389,7 +400,7 @@ pub fn mergeHistograms(
         if (i > 0 and std.mem.eql(u8, cands.items[i - 1], key)) continue;
 
         var below: u64 = 0;
-        for (hists) |h| below += countBelow(h, key);
+        for (hists) |h| below += countBelow(h, key, "");
         var cut_at = Histogram.target(total, k);
         if (below < cut_at and i + 1 < cands.items.len) continue;
 

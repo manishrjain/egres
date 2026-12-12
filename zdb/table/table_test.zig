@@ -2034,7 +2034,8 @@ test "table stats count keys by their newest version" {
 
     // The tombstoned egids live in the table's bitmap; the index's
     // copy is released on open, as the egid filter's is.
-    try std.testing.expectEqual(@as(usize, 0), st.tombstoned_egids.len);
+    const rows = st.rows orelse return error.TestExpectedStats;
+    try std.testing.expectEqual(@as(usize, 0), rows.tombstoned_egids.len);
     const tomb = t.tombstoned_bm orelse return error.TestExpectedBitmap;
     try std.testing.expectEqual(@as(u64, 10), tomb.getCardinality());
     try std.testing.expect(tomb.contains(10));
@@ -2065,7 +2066,7 @@ test "table stats count keys by their newest version" {
 
 test "table stats hand a rows table's live rows to the sink" {
     const alloc = std.testing.allocator;
-    const gate = zdb.table.stats_builder.min_keys;
+    const gate = zdb.table.stats.min_keys;
     var cs = CountingSink{};
     const cfg: zdb.table.builder.Config = .{
         .block_bytes = 4096,
@@ -2103,8 +2104,9 @@ test "table stats hand a rows table's live rows to the sink" {
     try std.testing.expectEqual(@as(u32, 1), cs.finishes);
     try std.testing.expectEqual(@as(u32, 0), cs.drops);
     try std.testing.expectEqual(@as(u64, gate), cs.rows);
-    try std.testing.expectEqual(@as(usize, 1), st.column_stats.len);
-    try std.testing.expectEqual(@as(u64, gate), st.column_stats[0].rows);
+    const column_stats = st.rows.?.column_stats;
+    try std.testing.expectEqual(@as(usize, 1), column_stats.len);
+    try std.testing.expectEqual(@as(u64, gate), column_stats[0].rows);
 
     // Under the gate the rows still go over, since what the table
     // weighs is known only at the end; nothing is written and the
@@ -2125,7 +2127,7 @@ test "table stats hand a rows table's live rows to the sink" {
     try std.testing.expectEqual(@as(u64, gate + 5), cs.rows);
     try std.testing.expectEqual(
         @as(usize, 0),
-        s.index.stats.?.column_stats.len,
+        s.index.stats.?.rows.?.column_stats.len,
     );
 
     // A sink that passes on the tree is asked once per table and sees
@@ -2203,32 +2205,35 @@ test "table stats of a posting table: rows, extent, fan-out, heavy keys" {
     try std.testing.expectEqual(@as(u32, 5000), st.distinct_keys);
     try std.testing.expectEqual(@as(u32, 4999), st.state_keys);
     try std.testing.expectEqual(@as(u32, 1), st.delta_keys);
+    // An index table writes `index` and no `rows`.
+    try std.testing.expect(st.rows == null);
+    const ix = st.index orelse return error.TestExpectedStats;
     try std.testing.expectEqual(
         @as(i64, @intCast(expected_rows)),
-        st.posting_card,
+        ix.posting_card,
     );
     // Every value's rows are contiguous: the span is the rows.
-    try std.testing.expectEqual(expected_span, st.egid_span);
+    try std.testing.expectEqual(expected_span, ix.egid_span);
     // Fan-out: 1 row in bucket 0 (key 4000 is the delta), 2-3 in
     // bucket 1 (key 777 is heavy instead), 4 in bucket 2, the heavy key
     // in bucket 11 (2048..4095).
-    try std.testing.expectEqual(@as(u32, 1249), st.fan_out_hist[0]);
-    try std.testing.expectEqual(@as(u32, 2499), st.fan_out_hist[1]);
-    try std.testing.expectEqual(@as(u32, 1250), st.fan_out_hist[2]);
-    try std.testing.expectEqual(@as(u32, 1), st.fan_out_hist[11]);
+    try std.testing.expectEqual(@as(u32, 1249), ix.fan_out_hist[0]);
+    try std.testing.expectEqual(@as(u32, 2499), ix.fan_out_hist[1]);
+    try std.testing.expectEqual(@as(u32, 1250), ix.fan_out_hist[2]);
+    try std.testing.expectEqual(@as(u32, 1), ix.fan_out_hist[11]);
     // The one key over 1/256 of the rows.
-    try std.testing.expectEqual(@as(usize, 1), st.heavy_keys.len);
+    try std.testing.expectEqual(@as(usize, 1), ix.heavy_keys.len);
     std.mem.writeInt(u64, &key_buf, 777, .big);
-    try std.testing.expectEqualStrings(&key_buf, st.heavy_keys[0].key);
-    try std.testing.expectEqual(@as(u64, 3000), st.heavy_keys[0].count);
+    try std.testing.expectEqualStrings(&key_buf, ix.heavy_keys[0].key);
+    try std.testing.expectEqual(@as(u64, 3000), ix.heavy_keys[0].count);
     // Histograms close at their totals; the sketch is dense and close.
-    try std.testing.expectEqual(@as(usize, 64), st.key_hist.len);
-    try std.testing.expectEqual(@as(u64, 5000), st.key_hist[63].count);
-    const last_card = st.key_card_hist[st.key_card_hist.len - 1];
+    try std.testing.expectEqual(@as(usize, 64), ix.key_hist.len);
+    try std.testing.expectEqual(@as(u64, 5000), ix.key_hist[63].count);
+    const last_card = ix.key_card_hist[ix.key_card_hist.len - 1];
     try std.testing.expectEqual(expected_rows, last_card.count);
     var hll = zdb.sketch.Hll.init(alloc);
     defer hll.deinit();
-    try hll.mergeBytes(st.key_hll);
+    try hll.mergeBytes(ix.key_hll);
     const est = try hll.estimate();
     try std.testing.expect(est > 4800 and est < 5200);
 
@@ -2250,17 +2255,18 @@ test "table stats of a posting table: rows, extent, fan-out, heavy keys" {
     const s = try openBuffer(alloc, &stb);
     defer destroyTable(s);
     const sst = s.index.stats orelse return error.TestExpectedStats;
-    try std.testing.expectEqual(@as(i64, 198), sst.posting_card);
-    try std.testing.expectEqual(@as(usize, 0), sst.key_hist.len);
-    try std.testing.expectEqual(@as(usize, 0), sst.heavy_keys.len);
-    try std.testing.expectEqual(@as(u64, 198), sst.egid_span);
+    const six = sst.index orelse return error.TestExpectedStats;
+    try std.testing.expectEqual(@as(i64, 198), six.posting_card);
+    try std.testing.expectEqual(@as(usize, 0), six.key_hist.len);
+    try std.testing.expectEqual(@as(usize, 0), six.heavy_keys.len);
+    try std.testing.expectEqual(@as(u64, 198), six.egid_span);
     var shll = zdb.sketch.Hll.init(alloc);
     defer shll.deinit();
-    try shll.mergeBytes(sst.key_hll);
+    try shll.mergeBytes(six.key_hll);
     try std.testing.expectEqual(@as(u64, 99), try shll.estimate());
 }
 
-test "table stats: a rows table past the gate writes no key histogram" {
+test "table stats: a rows table past the gate writes no index record" {
     const alloc = std.testing.allocator;
     var b = Builder.init(alloc, .{ .block_bytes = 4096, .kind = .rows });
     defer b.deinit();
@@ -2277,8 +2283,7 @@ test "table stats: a rows table past the gate writes no key histogram" {
     const st = t.index.stats orelse return error.TestExpectedStats;
     try std.testing.expectEqual(@as(u32, 5000), st.distinct_keys);
     // Rows are keyed by egid, whose distribution says nothing a
-    // planner asks; the key sketch and histogram are index tables'.
-    try std.testing.expectEqual(@as(usize, 0), st.key_hll.len);
-    try std.testing.expectEqual(@as(usize, 0), st.key_hist.len);
-    try std.testing.expectEqual(@as(usize, 0), st.key_card_hist.len);
+    // planner asks; the key sketch and histograms are index tables'.
+    try std.testing.expect(st.index == null);
+    try std.testing.expect(st.rows != null);
 }

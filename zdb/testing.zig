@@ -105,9 +105,9 @@ pub fn probeExtent(
     return .{ .size = size, .index_offset = trailer_offset - index_len };
 }
 
-/// A `table.stats_builder.Sink` that counts what it is handed. `finish`
+/// A `table.stats.Sink` that counts what it is handed. `finish`
 /// reports the state's row count as one column's `rows`, so a test
-/// reads it back out of `TableStats.column_stats`; `claim` false makes
+/// reads it back out of `RowsStats.column_stats`; `claim` false makes
 /// `begin` pass on every tree, as a layer without a schema would.
 pub const CountingSink = struct {
     claim: bool = true,
@@ -123,14 +123,14 @@ pub const CountingSink = struct {
         rows: u64 = 0,
     };
 
-    const vtable = zdb.table.stats_builder.Sink.VTable{
+    const vtable = zdb.table.stats.Sink.VTable{
         .begin = begin,
         .row = row,
         .finish = finish,
         .drop = drop,
     };
 
-    pub fn sink(self: *CountingSink) zdb.table.stats_builder.Sink {
+    pub fn sink(self: *CountingSink) zdb.table.stats.Sink {
         return .{ .ptr = self, .vtable = &vtable };
     }
 

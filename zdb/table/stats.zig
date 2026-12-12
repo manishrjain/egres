@@ -1,10 +1,18 @@
 // Copyright 2026 Manish R Jain
 // SPDX-License-Identifier: Apache-2.0
 
-//! A table's statistics as the builder gathers them (`buffers.TableStats`):
-//! what a planner reads of the table without opening a block. Nothing
-//! here is consulted by a flush, a compaction or a read; the builder
-//! hands every key to `add` and the index takes `finish`'s bytes.
+//! A table's statistics (`buffers.SstStats`): what a planner reads of
+//! the table without opening a block. `StatsBuilder` gathers one SST's
+//! record as the table is built; the builder hands it every key through
+//! `add` and the index takes `finish`'s bytes. `mergeSsts` folds the
+//! records up a level, SSTs' into a tree's (`Tree.refreshStats`) and
+//! `mergeTrees` trees' into a table's (`Forest.refreshTableStats`). One
+//! fold for both, so a field is merged here or not at all: counters
+//! add, sketches union, bounds take the extremes, histograms and heavy
+//! keys merge as the sketches do, column records by id. A merge's
+//! result is on the caller's arena: the records read may belong to a
+//! table about to be retired. Nothing here is consulted by a flush, a
+//! compaction or a read.
 
 const std = @import("std");
 const utils = @import("utils");
@@ -16,7 +24,12 @@ const _buffers = @import("../buffers.gen.zig");
 const _sketch = @import("../sketch.zig");
 const _builder = @import("builder.zig");
 
-const log = std.log.scoped(.stats_builder);
+const ColumnStatsStruct = _buffers.ColumnStatsStruct;
+const IndexStatsStruct = _buffers.IndexStatsStruct;
+const SstStatsStruct = _buffers.SstStatsStruct;
+const MergedStatsStruct = _buffers.MergedStatsStruct;
+
+const log = std.log.scoped(.table_stats);
 
 /// Keys a table needs before the statistics that carry keys are
 /// written: below this a 64-boundary histogram is noise and its bytes
@@ -26,6 +39,10 @@ pub const min_keys: u32 = 4096;
 /// needs to be one.
 pub const max_heavy = 32;
 pub const heavy_share = 256;
+/// Common values a column record keeps (`buffers.ColumnStats`), the
+/// layer above's Postgres-style most-common-values list, merged to the
+/// same cap.
+pub const max_common_values = 16;
 
 /// What the layer above makes of a `rows` table's live rows while the
 /// table is built: zdb does not know a row's columns, the SQL layer
@@ -105,15 +122,13 @@ pub const StatsBuilder = struct {
     /// row; `sink_asked` keeps a pass from being asked again.
     sink_state: ?*anyopaque = null,
     sink_asked: bool = false,
-    /// The sink's records from `finish`, on `alloc`; `out.column_stats`
-    /// points at them.
+    /// The sink's records from `finish`, on `alloc`; the record's
+    /// `rows.column_stats` points at them.
     column_stats: []_buffers.ColumnStatsStruct = &.{},
     /// The record as the index stores it: the counters filled as keys
-    /// arrive, the slices pointed at the buffers below at `finish` and
-    /// never freed through it.
-    out: _buffers.TableStatsStruct = .{},
-    /// What `out.fan_out_hist` points at.
-    fan_out: [16]u32 = .{0} ** 16,
+    /// arrive, `rows` or `index` assembled at `finish` from the buffers
+    /// below, which it points at and never frees.
+    out: _buffers.SstStatsStruct = .{},
     /// A `rows` table's egids whose newest version is a tombstone;
     /// created on the first one.
     tombstoned_bm: ?zroar.Bitmap = null,
@@ -122,10 +137,16 @@ pub const StatsBuilder = struct {
     /// whose count the egid bitmap has exactly, so both stay empty.
     key_hll: _sketch.Hll,
     key_hist: _sketch.Histogram,
-    /// A posting table's histogram by rows and its heaviest keys.
+    /// An index table's postings: the rows they name, their extent,
+    /// how many states have 1 row, 2-3, 4-7, ... A unique index's are
+    /// one row each; a posting table also keeps the histogram by rows
+    /// and the heaviest keys.
+    posting_card: i64 = 0,
+    egid_span: u64 = 0,
+    fan_out: [16]u32 = .{0} ** 16,
     key_card_hist: _sketch.Histogram,
     heavy: std.ArrayList(_sketch.Point) = .empty,
-    /// Where `finish` serializes the sketch; `out.key_hll` points in.
+    /// Where `finish` serializes the sketch; `index.key_hll` points in.
     hll_bytes: std.ArrayList(u8) = .empty,
 
     pub fn init(
@@ -167,6 +188,8 @@ pub const StatsBuilder = struct {
     /// Back to empty for the next table, keeping capacity.
     pub fn reset(self: *StatsBuilder) void {
         self.out = .{};
+        self.posting_card = 0;
+        self.egid_span = 0;
         self.fan_out = .{0} ** 16;
         // A bitmap cannot be emptied in place; the next tombstone
         // makes a new one.
@@ -192,7 +215,8 @@ pub const StatsBuilder = struct {
     /// newest first. The key counts by its newest version, what a read
     /// at the table's own time sees of it; a tombstoned row's egid also
     /// goes into the bitmap the tree's live count subtracts; a posting
-    /// key's rows are its versions' net (`addPosting`).
+    /// key's rows are its versions' net (`addPosting`), and a unique
+    /// key's state is the one row it names.
     pub fn add(
         self: *StatsBuilder,
         primary: String,
@@ -224,8 +248,17 @@ pub const StatsBuilder = struct {
         if (self.isIndex()) {
             try self.key_hll.add(kv.bloomHash(primary));
             try self.key_hist.add(primary, 1);
-            if (self.kind == .posting_index and newest.meta.isRoaring()) {
-                try self.addPosting(primary, vers);
+            switch (self.kind) {
+                .posting_index => if (newest.meta.isRoaring()) {
+                    try self.addPosting(primary, vers);
+                },
+                // One state is one row: cardinality 1, span 1, bucket 0.
+                .unique_index => if (newest.meta.isState()) {
+                    self.posting_card += 1;
+                    self.egid_span += 1;
+                    self.fan_out[0] += 1;
+                },
+                else => {},
             }
         }
     }
@@ -296,7 +329,7 @@ pub const StatsBuilder = struct {
             }
             break;
         }
-        self.out.posting_card += @as(i64, @intCast(rows)) + net;
+        self.posting_card += @as(i64, @intCast(rows)) + net;
         const weight: u64 = @intCast(@max(@as(i64, @intCast(rows)) + net, 0));
         try self.key_card_hist.add(primary, weight);
     }
@@ -322,7 +355,7 @@ pub const StatsBuilder = struct {
 
         const lo = bm.minimum() orelse return 0;
         const hi = bm.maximum() orelse return 0;
-        self.out.egid_span += hi - lo + 1;
+        self.egid_span += hi - lo + 1;
 
         const bucket: usize = @min(15, std.math.log2_int(u64, rows));
         self.fan_out[bucket] += 1;
@@ -354,60 +387,74 @@ pub const StatsBuilder = struct {
 
     /// The record serialized into `index_bytes` as a child of the
     /// index, returning its offset for `TableIndexWriter.setStats`.
-    /// `last_key` closes the histograms. The sketch, the row total,
-    /// extent and fan-out are always written; the histograms and heavy
-    /// keys past `min_keys`, and only for an index table: a rows
-    /// table's keys are egids, whose spread no plan asks about. A rows
-    /// table past the gate writes the sink's column statistics instead.
+    /// `last_key` closes the histograms. An index table writes `index`:
+    /// the sketch, the row total, extent and fan-out always, the
+    /// histograms and heavy keys past `min_keys`. A rows table writes
+    /// `rows`: its tombstoned egids, and past the gate the sink's column
+    /// statistics.
     pub fn finish(
         self: *StatsBuilder,
         last_key: String,
         index_bytes: *std.ArrayList(u8),
     ) !u32 {
+        const past_gate = self.out.distinct_keys >= min_keys;
         if (self.isIndex()) {
             try self.key_hll.toBytes(&self.hll_bytes);
-            self.out.key_hll = self.hll_bytes.items;
-        }
-        if (self.tombstoned_bm) |*bm| {
-            try bm.compact();
-            self.out.tombstoned_egids = bm.toBuffer();
-        }
-        self.out.fan_out_hist = &self.fan_out;
-        const past_gate = self.out.distinct_keys >= min_keys;
-        if (self.isIndex() and past_gate) {
-            try self.key_hist.finish(last_key);
-            self.out.key_hist = self.key_hist.points.items;
-            if (self.kind == .posting_index) {
-                try self.key_card_hist.finish(last_key);
-                self.out.key_card_hist = self.key_card_hist.points.items;
-                self.keepHeavy();
-                self.out.heavy_keys = self.heavy.items;
-            }
-        }
-        if (self.sink_state) |state| {
-            // `finish` releases the state either way; only `drop` is
-            // ours to call when the table stays under the gate.
-            self.sink_state = null;
+            var index: _buffers.IndexStatsStruct = .{
+                .key_hll = self.hll_bytes.items,
+                .ndistinct = try self.key_hll.estimate(),
+                .posting_card = self.posting_card,
+                .egid_span = self.egid_span,
+                .fan_out_hist = &self.fan_out,
+            };
             if (past_gate) {
-                self.column_stats = self.sink.?.finish(
-                    state,
-                    self.alloc,
-                ) catch |err| blk: {
-                    self.sinkFailed("finish", err);
-                    break :blk &.{};
-                };
-                self.out.column_stats = self.column_stats;
-            } else {
-                self.sink.?.drop(state);
+                try self.key_hist.finish(last_key);
+                index.key_hist = self.key_hist.points.items;
+                if (self.kind == .posting_index) {
+                    try self.key_card_hist.finish(last_key);
+                    index.key_card_hist = self.key_card_hist.points.items;
+                    self.keepHeavy();
+                    index.heavy_keys = self.heavy.items;
+                }
             }
+            self.out.index = index;
+        } else {
+            var rows: _buffers.RowsStatsStruct = .{};
+            if (self.tombstoned_bm) |*bm| {
+                try bm.compact();
+                rows.tombstoned_egids = bm.toBuffer();
+            }
+            rows.column_stats = self.finishSink(past_gate);
+            self.out.rows = rows;
         }
         return self.out.marshalTo(self.alloc, index_bytes);
+    }
+
+    /// The sink's column statistics for the table, empty when there is
+    /// no state or the table stays under the gate. `finish` releases the
+    /// state either way; only `drop` is ours to call under the gate.
+    fn finishSink(
+        self: *StatsBuilder,
+        past_gate: bool,
+    ) []_buffers.ColumnStatsStruct {
+        const state = self.sink_state orelse return &.{};
+        self.sink_state = null;
+        if (!past_gate) {
+            self.sink.?.drop(state);
+            return &.{};
+        }
+
+        self.column_stats = self.sink.?.finish(state, self.alloc) catch |err| {
+            self.sinkFailed("finish", err);
+            return &.{};
+        };
+        return self.column_stats;
     }
 
     /// Drop the candidates that are not heavy: a heavy key holds a
     /// `heavy_share`th of the table's rows.
     fn keepHeavy(self: *StatsBuilder) void {
-        const rows: u64 = @intCast(@max(self.out.posting_card, 0));
+        const rows: u64 = @intCast(@max(self.posting_card, 0));
         var kept: usize = 0;
         for (self.heavy.items) |p| {
             if (p.count > rows / heavy_share) {
@@ -418,5 +465,200 @@ pub const StatsBuilder = struct {
             }
         }
         self.heavy.items.len = kept;
+    }
+};
+
+/// `records` as one, on `arloc`. A `rows` record's tombstoned egids
+/// are not merged: the live count that reads them is the tree's
+/// (`MergedStats.rows_live`), off the bitmaps themselves.
+pub fn mergeSsts(
+    arloc: std.mem.Allocator,
+    records: []const SstStatsStruct,
+) !SstStatsStruct {
+    var out: SstStatsStruct = .{};
+    var index: ?IndexMerge = null;
+    // A rows table's record has `rows` even with no column to show, so
+    // the merge does too.
+    var has_rows = false;
+    var columns: std.AutoArrayHashMapUnmanaged(u32, ColumnMerge) = .empty;
+    for (records) |rec| {
+        out.distinct_keys += rec.distinct_keys;
+        out.state_keys += rec.state_keys;
+        out.delta_keys += rec.delta_keys;
+        out.deleted_keys += rec.deleted_keys;
+        out.value_bytes += rec.value_bytes;
+        if (rec.index) |ix| {
+            if (index == null) index = IndexMerge.init(arloc);
+            try index.?.add(ix);
+        }
+        const rows = rec.rows orelse continue;
+        has_rows = true;
+        for (rows.column_stats) |cs| {
+            const slot = try columns.getOrPut(arloc, cs.column_id);
+            if (!slot.found_existing) {
+                slot.value_ptr.* = ColumnMerge.init(arloc);
+            }
+            try slot.value_ptr.add(cs);
+        }
+    }
+    if (index) |*ix| out.index = try ix.finish();
+    if (has_rows) {
+        const merged = try arloc.alloc(ColumnStatsStruct, columns.count());
+        for (merged, columns.keys(), columns.values()) |*m, id, *cm| {
+            m.* = try cm.finish(id);
+        }
+        out.rows = .{ .column_stats = merged };
+    }
+    return out;
+}
+
+/// The trees' aggregates as a table's, on `arloc`: the live rows and
+/// bytes add, since the trees partition the table, the newest version
+/// wins, and the records merge.
+pub fn mergeTrees(
+    arloc: std.mem.Allocator,
+    trees: []const MergedStatsStruct,
+) !MergedStatsStruct {
+    var out: MergedStatsStruct = .{};
+    var records: std.ArrayList(SstStatsStruct) = .empty;
+    for (trees) |tree| {
+        out.rows_live += tree.rows_live;
+        out.tree_bytes += tree.tree_bytes;
+        out.as_of_ts = @max(out.as_of_ts, tree.as_of_ts);
+        if (tree.sst) |rec| try records.append(arloc, rec);
+    }
+    if (records.items.len > 0) {
+        out.sst = try mergeSsts(arloc, records.items);
+    }
+    return out;
+}
+
+/// Bytes of a live row, the 8-byte egid key included; 0 before any
+/// state has been counted.
+pub fn bytesPerRow(rec: SstStatsStruct) u32 {
+    if (rec.state_keys == 0) return 0;
+    return @intCast(rec.value_bytes / rec.state_keys + 8);
+}
+
+/// How contiguous a value's rows are in egid order: 1.0 when every
+/// value's rows are adjacent, near 0 when scattered; 0 before any state
+/// has been folded.
+pub fn locality(ix: IndexStatsStruct) f64 {
+    if (ix.egid_span == 0 or ix.posting_card <= 0) return 0;
+    return @as(f64, @floatFromInt(ix.posting_card)) /
+        @as(f64, @floatFromInt(ix.egid_span));
+}
+
+/// An index record summed over the records seen so far: the counts and
+/// the sketch add as they go, the point lists wait for the merges at
+/// `finish`.
+const IndexMerge = struct {
+    arloc: std.mem.Allocator,
+    hll: _sketch.Hll,
+    posting_card: i64 = 0,
+    egid_span: u64 = 0,
+    fan_out: [16]u32 = .{0} ** 16,
+    key_hists: std.ArrayList([]const _sketch.Point) = .empty,
+    card_hists: std.ArrayList([]const _sketch.Point) = .empty,
+    heavy: std.ArrayList([]const _sketch.Point) = .empty,
+
+    fn init(arloc: std.mem.Allocator) IndexMerge {
+        return .{ .arloc = arloc, .hll = _sketch.Hll.init(arloc) };
+    }
+
+    fn add(self: *IndexMerge, ix: IndexStatsStruct) !void {
+        try self.hll.mergeBytes(ix.key_hll);
+        self.posting_card += ix.posting_card;
+        self.egid_span += ix.egid_span;
+        for (ix.fan_out_hist, 0..) |n, i| {
+            if (i < self.fan_out.len) self.fan_out[i] += n;
+        }
+        if (ix.key_hist.len > 0) {
+            try self.key_hists.append(self.arloc, ix.key_hist);
+        }
+        if (ix.key_card_hist.len > 0) {
+            try self.card_hists.append(self.arloc, ix.key_card_hist);
+        }
+        if (ix.heavy_keys.len > 0) {
+            try self.heavy.append(self.arloc, ix.heavy_keys);
+        }
+    }
+
+    fn finish(self: *IndexMerge) !IndexStatsStruct {
+        var hll_bytes: std.ArrayList(u8) = .empty;
+        try self.hll.toBytes(&hll_bytes);
+        return .{
+            .key_hll = hll_bytes.items,
+            .ndistinct = try self.hll.estimate(),
+            .key_hist = try _sketch.mergeHistograms(
+                self.arloc,
+                self.key_hists.items,
+            ),
+            .key_card_hist = try _sketch.mergeHistograms(
+                self.arloc,
+                self.card_hists.items,
+            ),
+            .posting_card = self.posting_card,
+            .egid_span = self.egid_span,
+            .fan_out_hist = try self.arloc.dupe(u32, &self.fan_out),
+            .heavy_keys = try _sketch.mergeHeavyKeys(
+                self.arloc,
+                self.heavy.items,
+                max_heavy,
+            ),
+        };
+    }
+};
+
+/// One column's record summed over the records seen so far, as
+/// `IndexMerge`. A column in some records only is reported over those.
+const ColumnMerge = struct {
+    arloc: std.mem.Allocator,
+    hll: _sketch.Hll,
+    rows: u64 = 0,
+    null_rows: u64 = 0,
+    min: String = &.{},
+    max: String = &.{},
+    hists: std.ArrayList([]const _sketch.Point) = .empty,
+    common: std.ArrayList([]const _sketch.Point) = .empty,
+
+    fn init(arloc: std.mem.Allocator) ColumnMerge {
+        return .{ .arloc = arloc, .hll = _sketch.Hll.init(arloc) };
+    }
+
+    fn add(self: *ColumnMerge, cs: ColumnStatsStruct) !void {
+        self.rows += cs.rows;
+        self.null_rows += cs.null_rows;
+        try self.hll.mergeBytes(cs.hll);
+        // A record of NULLs only has no bounds to offer.
+        if (cs.rows > 0) {
+            const below = std.mem.order(u8, cs.min, self.min) == .lt;
+            if (self.min.len == 0 or below) self.min = cs.min;
+            if (std.mem.order(u8, cs.max, self.max) == .gt) self.max = cs.max;
+        }
+        if (cs.hist.len > 0) try self.hists.append(self.arloc, cs.hist);
+        if (cs.common_values.len > 0) {
+            try self.common.append(self.arloc, cs.common_values);
+        }
+    }
+
+    fn finish(self: *ColumnMerge, column_id: u32) !ColumnStatsStruct {
+        var hll_bytes: std.ArrayList(u8) = .empty;
+        try self.hll.toBytes(&hll_bytes);
+        return .{
+            .column_id = column_id,
+            .rows = self.rows,
+            .null_rows = self.null_rows,
+            .hll = hll_bytes.items,
+            .ndistinct = try self.hll.estimate(),
+            .min = try self.arloc.dupe(u8, self.min),
+            .max = try self.arloc.dupe(u8, self.max),
+            .hist = try _sketch.mergeHistograms(self.arloc, self.hists.items),
+            .common_values = try _sketch.mergeHeavyKeys(
+                self.arloc,
+                self.common.items,
+                max_common_values,
+            ),
+        };
     }
 };

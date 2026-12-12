@@ -97,7 +97,7 @@ pub const Table = struct {
     /// or neither for a table written without one.
     binary_fuse: ?_binaryfuse.BinaryFuse(u16),
     egid_bm: ?zroar.Bitmap,
-    /// A `rows` table's tombstoned egids (`TableStats.tombstoned_egids`),
+    /// A `rows` table's tombstoned egids (`RowsStats.tombstoned_egids`),
     /// or null when it has none: what `Tree.refreshStats` subtracts.
     tombstoned_bm: ?zroar.Bitmap,
     ref: std.atomic.Value(i32),
@@ -314,7 +314,7 @@ pub const Table = struct {
 
         // The tombstoned egids, copied out and released the same way.
         const tombstoned_raw: String = if (table_index.stats) |st|
-            st.tombstoned_egids
+            if (st.rows) |rows| rows.tombstoned_egids else &.{}
         else
             &.{};
         const tombstoned_bm: ?zroar.Bitmap = if (tombstoned_raw.len > 0)
@@ -340,10 +340,10 @@ pub const Table = struct {
 
         allocator.free(table_index.egid_bitmap);
         table_index.egid_bitmap = &.{};
-        if (table_index.stats) |*st| {
-            allocator.free(st.tombstoned_egids);
-            st.tombstoned_egids = &.{};
-        }
+        if (table_index.stats) |*st| if (st.rows) |*rows| {
+            allocator.free(rows.tombstoned_egids);
+            rows.tombstoned_egids = &.{};
+        };
 
         const smallest_raw = if (table_index.blocks.len > 0) table_index.blocks[0].key else &.{};
         t.* = .{

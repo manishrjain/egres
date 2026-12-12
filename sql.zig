@@ -35,7 +35,11 @@
 //! plan:   the planner — a bound Pred to a tree of exec nodes; the one
 //!         place that chooses index vs. scan.
 //! stats:  ColumnSink — per-column statistics of a table's rows,
-//!         gathered as zdb builds its SSTs, and their merge for a plan.
+//!         gathered as zdb builds its SSTs; tableStats and the readers
+//!         beside it — what a plan reads of a table or an index, off
+//!         zdb's cached MergedStats record.
+//! estimate: rows / selectivity — how many rows a WHERE keeps, from
+//!         the table's statistics.
 
 const std = @import("std");
 
@@ -60,6 +64,7 @@ pub const pred = @import("sql/pred.zig");
 pub const expr = @import("sql/expr.zig");
 pub const funcs = @import("sql/funcs.zig");
 pub const stats = @import("sql/stats.zig");
+pub const estimate = @import("sql/estimate.zig");
 
 pub const Server = server.Server;
 pub const default_database = server.default_database;

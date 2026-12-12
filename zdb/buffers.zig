@@ -39,17 +39,18 @@ pub const TableIndex = schema.Table(&.{
     // certain and a hit is certain. Absent on a `bytes` tree's table,
     // which carries `binary_fuse` instead.
     .{ .id = 10, .name = "egid_bitmap", .ty = schema.Bytes },
-    // What the table holds, counted as it was built (`TableStats`).
+    // What the table holds, counted as it was built (`SstStats`).
     // Absent on a table written before the field existed, which a
     // reader treats as unknown.
-    .{ .id = 11, .name = "stats", .ty = TableStats },
+    .{ .id = 11, .name = "stats", .ty = SstStats },
 });
 
-// Counts over a table's keys, by each key's newest version in the
-// table, so a tree's totals are sums over its tables and a tree's live
-// rows are one bitmap difference (Tree.computeStats). `key_count` on
-// the TableIndex counts versions; `distinct_keys` counts keys.
-pub const TableStats = schema.Table(&.{
+// One SST's statistics, counted as it was built (`table/stats.zig`
+// `StatsBuilder`) over its keys by each key's newest version, so a
+// tree's totals are sums over its SSTs and a tree's live rows are one
+// bitmap difference (`Tree.refreshStats`). `key_count` on the
+// TableIndex counts versions; `distinct_keys` counts keys.
+pub const SstStats = schema.Table(&.{
     .{ .id = 1, .name = "distinct_keys", .ty = schema.U32 },
     // Keys whose newest version here is a state, a delta, a tombstone.
     .{ .id = 2, .name = "state_keys", .ty = schema.U32 },
@@ -58,45 +59,86 @@ pub const TableStats = schema.Table(&.{
     // Bytes of the values that are newest states: over `state_keys`,
     // the bytes of a live row.
     .{ .id = 5, .name = "value_bytes", .ty = schema.U64 },
-    // A `rows` table's egids whose newest version here is a tombstone,
-    // as a roaring bitmap (zroar buffer); empty when none. With
-    // `egid_bitmap` over every table of a tree: live = OR(egid_bitmap)
-    // ANDNOT OR(tombstoned_egids), exact, since an egid is never reused.
-    .{ .id = 6, .name = "tombstoned_egids", .ty = schema.Bytes },
-    // An index table's sketch of its keys (sketch.Hll), for the tree's
-    // distinct count: merged across tables, a key in many of them
-    // counts once. Always written for an index table.
-    .{ .id = 7, .name = "key_hll", .ty = schema.Bytes },
-    // The distribution of an index table's keys, written once the
-    // table has `table/stats_builder.zig`'s `min_keys`: equi-depth
-    // boundaries, each with the keys at or below it (`key_hist`) and,
-    // for a posting table, the keys' cardinality at or below it
-    // (`key_card_hist`, `posting_card` along the key axis; by key, not
-    // by cardinality, which is `fan_out_hist`). The keys are cut to
-    // `sketch.Histogram.key_cut` bytes, which keeps their order.
-    .{ .id = 8, .name = "key_hist", .ty = schema.Array(KeyCount) },
-    .{ .id = 9, .name = "key_card_hist", .ty = schema.Array(KeyCount) },
-    // A posting table's rows: the cardinality of every newest state
-    // plus the net of every newest delta. Signed, since a table that
-    // holds a key's deltas but not its state can net below zero, and
-    // a tree's tables must sum to the folded rows. Always written.
-    .{ .id = 10, .name = "posting_card", .ty = schema.I64 },
-    // Over the states: the sum of `max egid - min egid + 1`, so
-    // `posting_card / egid_span` is how contiguous a value's rows are,
-    // and how many states have 1 row, 2-3, 4-7, ... (16 buckets by
-    // power of two). Always written, as they are a few words.
-    .{ .id = 11, .name = "egid_span", .ty = schema.U64 },
-    .{ .id = 12, .name = "fan_out_hist", .ty = schema.Array(schema.U32) },
-    // The keys with the most rows, up to 32, each over 1/256 of
-    // `posting_card`. Past the gate only.
-    .{ .id = 13, .name = "heavy_keys", .ty = schema.Array(KeyCount) },
-    // What the layer above made of a `rows` table's live rows
-    // (`table/stats_builder.zig`'s `Sink`): one per column live when
+    // What only one kind of table has: a `rows` table writes `rows`, an
+    // index table `index`, and each leaves the other absent, so a
+    // reader names the kind it assumes.
+    .{ .id = 6, .name = "rows", .ty = RowsStats },
+    .{ .id = 7, .name = "index", .ty = IndexStats },
+});
+
+// A `rows` table's statistics beyond the counts: its keys are egids,
+// whose spread no plan asks about, so what it has to say is about its
+// rows.
+pub const RowsStats = schema.Table(&.{
+    // The egids whose newest version here is a tombstone, as a roaring
+    // bitmap (zroar buffer); empty when none. With `egid_bitmap` over
+    // every table of a tree: live = OR(egid_bitmap) ANDNOT
+    // OR(tombstoned_egids), exact, since an egid is never reused.
+    .{ .id = 1, .name = "tombstoned_egids", .ty = schema.Bytes },
+    // What the layer above made of the live rows
+    // (`table/stats.zig`'s `Sink`): one per column live when
     // the table was built, by id so a column added or dropped since
     // merges by id. Written and read by the SQL layer (sql/stats.zig);
     // zdb only carries it. Past the gate only, and empty when no sink
     // claimed the tree.
-    .{ .id = 14, .name = "column_stats", .ty = schema.Array(ColumnStats) },
+    .{ .id = 2, .name = "column_stats", .ty = schema.Array(ColumnStats) },
+});
+
+// An index table's statistics beyond the counts: its keys are the
+// indexed values and its values their postings. A unique index is a
+// posting index whose every posting is one row, and is written as one:
+// `posting_card` is its keys, every state is in the first fan-out
+// bucket, and `key_card_hist` is left out since it would repeat
+// `key_hist`.
+pub const IndexStats = schema.Table(&.{
+    // The sketch of the keys (sketch.Hll), for the tree's distinct
+    // count: merged across tables, a key in many of them counts once.
+    // Always written.
+    .{ .id = 1, .name = "key_hll", .ty = schema.Bytes },
+    // The distribution of the keys, written once the table has
+    // `table/stats.zig`'s `min_keys`: equi-depth boundaries,
+    // each with the keys at or below it (`key_hist`) and, for a posting
+    // table, the keys' cardinality at or below it (`key_card_hist`,
+    // `posting_card` along the key axis; by key, not by cardinality,
+    // which is `fan_out_hist`). The keys are cut to
+    // `sketch.Histogram.key_cut` bytes, which keeps their order.
+    .{ .id = 2, .name = "key_hist", .ty = schema.Array(KeyCount) },
+    .{ .id = 3, .name = "key_card_hist", .ty = schema.Array(KeyCount) },
+    // The rows the postings name: the cardinality of every newest state
+    // plus the net of every newest delta. Signed, since a table that
+    // holds a key's deltas but not its state can net below zero, and
+    // a tree's tables must sum to the folded rows. Always written.
+    .{ .id = 4, .name = "posting_card", .ty = schema.I64 },
+    // Over the states: the sum of `max egid - min egid + 1`, so
+    // `posting_card / egid_span` is how contiguous a value's rows are,
+    // and how many states have 1 row, 2-3, 4-7, ... (16 buckets by
+    // power of two). Always written, as they are a few words.
+    .{ .id = 5, .name = "egid_span", .ty = schema.U64 },
+    .{ .id = 6, .name = "fan_out_hist", .ty = schema.Array(schema.U32) },
+    // The keys with the most rows, up to 32, each over 1/256 of
+    // `posting_card`. Past the gate only.
+    .{ .id = 7, .name = "heavy_keys", .ty = schema.Array(KeyCount) },
+    // `key_hll`'s estimate, so a reader needs no sketch to know the
+    // distinct keys. Always written.
+    .{ .id = 8, .name = "ndistinct", .ty = schema.U64 },
+});
+
+// A tree's statistics, and a table's: its SSTs' records merged
+// (`table/stats.zig` `mergeSsts`), with what only a tree knows. Cached
+// on the tree by `Tree.refreshStats` and on the table's tree list by
+// `Forest.refreshTableStats`, the same shape at both levels since a
+// table is its trees merged; what a plan reads of a table or an index.
+pub const MergedStats = schema.Table(&.{
+    // Live rows: every SST's egid bitmap OR'd, less every SST's
+    // tombstoned egids. Exact, since an egid is never reused; rows
+    // still in a memtable are not in it.
+    .{ .id = 1, .name = "rows_live", .ty = schema.U64 },
+    // The SSTs' bytes as stored: the price of reading them all.
+    .{ .id = 2, .name = "tree_bytes", .ty = schema.U64 },
+    // The newest version in any SST: how stale the rest is.
+    .{ .id = 3, .name = "as_of_ts", .ty = schema.U64 },
+    // The SSTs' records merged; absent while no SST has one.
+    .{ .id = 4, .name = "sst", .ty = SstStats },
 });
 
 // A key with a count: a histogram boundary with the total at or below
@@ -128,6 +170,8 @@ pub const ColumnStats = schema.Table(&.{
     // closing at `rows`; the common values, heaviest first.
     .{ .id = 7, .name = "hist", .ty = schema.Array(KeyCount) },
     .{ .id = 8, .name = "common_values", .ty = schema.Array(KeyCount) },
+    // `hll`'s estimate, so a reader needs no sketch for it.
+    .{ .id = 9, .name = "ndistinct", .ty = schema.U64 },
 });
 
 pub const Op = schema.EnumDef(&.{
@@ -385,9 +429,12 @@ pub const records: []const schema.Named = &.{
     .{ .name = "RoaringDelta", .ty = RoaringDelta, .id = tableId(10) },
     .{ .name = "TableChange", .ty = TableChange, .id = tableId(11) },
     .{ .name = "SnapshotObject", .ty = SnapshotObject, .id = tableId(12) },
-    .{ .name = "TableStats", .ty = TableStats, .id = tableId(13) },
+    .{ .name = "SstStats", .ty = SstStats, .id = tableId(13) },
     .{ .name = "KeyCount", .ty = KeyCount, .id = tableId(14) },
     .{ .name = "ColumnStats", .ty = ColumnStats, .id = tableId(15) },
+    .{ .name = "RowsStats", .ty = RowsStats, .id = tableId(16) },
+    .{ .name = "IndexStats", .ty = IndexStats, .id = tableId(17) },
+    .{ .name = "MergedStats", .ty = MergedStats, .id = tableId(18) },
 
     // Packed records: no message id.
     .{ .name = "BlockVersion", .ty = BlockVersion },

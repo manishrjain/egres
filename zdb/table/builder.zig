@@ -12,7 +12,7 @@ const utils = @import("utils");
 const String = utils.String;
 const _compress = utils.compression;
 const _binaryfuse = @import("../binaryfusefilter.zig");
-const _stats_builder = @import("stats_builder.zig");
+const _stats = @import("stats.zig");
 const zroar = @import("zroar");
 const vfs = @import("vfs");
 const fiber = @import("zfiber");
@@ -141,11 +141,11 @@ pub const Config = struct {
     /// for any key.
     kind: _buffers.TreeKindEnum = .posting_index,
     /// Which tree, for the statistics sink that decodes a rows table's
-    /// rows (table/stats_builder.zig `Sink`); the forest sets all three, a
+    /// rows (table/stats.zig `Sink`); the forest sets all three, a
     /// builder on its own has no sink.
     namespace: u64 = 0,
     tree_id: u64 = 0,
-    stats_sink: ?_stats_builder.Sink = null,
+    stats_sink: ?_stats.Sink = null,
 };
 
 /// A table's block compression: the scratch it runs in, and whether
@@ -301,9 +301,9 @@ pub const Builder = struct {
     bf_hashes: std.ArrayList(u64),
     egid_bm: ?zroar.Bitmap,
     /// What the index records about the table's contents for a
-    /// planner (table/stats_builder.zig): fed every key, asked for its bytes
+    /// planner (table/stats.zig): fed every key, asked for its bytes
     /// at `finish`, and nothing else here reads it.
-    stats: _stats_builder.StatsBuilder,
+    stats: _stats.StatsBuilder,
     key_count: u32,
     max_version: u64,
     uncompressed_size: u32,
@@ -340,7 +340,7 @@ pub const Builder = struct {
             .last_key = .empty,
             .bf_hashes = .empty,
             .egid_bm = null,
-            .stats = _stats_builder.StatsBuilder.init(allocator, cfg),
+            .stats = _stats.StatsBuilder.init(allocator, cfg),
             .key_count = 0,
             .max_version = 0,
             .uncompressed_size = 0,

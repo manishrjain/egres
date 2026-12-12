@@ -3,11 +3,12 @@
 
 //! Per-column statistics of a table's rows, for a plan's row estimate
 //! on a column without an index. zdb builds the SSTs and hands every
-//! live row of a `rows` table to `ColumnSink` (zdb.table.stats_builder.Sink);
+//! live row of a `rows` table to `ColumnSink` (zdb.table.stats.Sink);
 //! the sink decodes the columns, and what it gathers rides in the SST's
-//! index as zdb's `TableStats.column_stats`. `merge` folds the records
-//! of a tree's SSTs into the SQL table's `TableStats`. Compaction keeps
-//! them current; there is no ANALYZE.
+//! index as zdb's `RowsStats.column_stats`. zdb merges the records up
+//! to the table (`Forest.refreshTableStats`); `tableStats` reads the
+//! result for a plan (estimate.zig), and the functions beside it read
+//! rows off it. Compaction keeps them current; there is no ANALYZE.
 
 const std = @import("std");
 const utils = @import("utils");
@@ -34,7 +35,7 @@ pub const cell_cut = 32;
 /// which `finish` draws the histogram and the common values. The
 /// counts, the bounds and the sketch run over every row.
 pub const max_sample = 256;
-pub const max_common_values = 16;
+pub const max_common_values = zdb.table.stats.max_common_values;
 
 /// The sink zdb's builder calls, one for the server. A build asks it
 /// for a state per table (`begin`), hands it the rows, and ends it
@@ -46,14 +47,14 @@ pub const ColumnSink = struct {
     /// test has none and reads the catalog for every table.
     server: ?*_server.Server = null,
 
-    const vtable = zdb.table.stats_builder.Sink.VTable{
+    const vtable = zdb.table.stats.Sink.VTable{
         .begin = begin,
         .row = row,
         .finish = finish,
         .drop = drop,
     };
 
-    pub fn sink(self: *ColumnSink) zdb.table.stats_builder.Sink {
+    pub fn sink(self: *ColumnSink) zdb.table.stats.Sink {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
@@ -340,6 +341,7 @@ const Column = struct {
         defer hll_bytes.deinit(self.hll.alloc);
         try self.hll.toBytes(&hll_bytes);
         out.hll = try arloc.dupe(u8, hll_bytes.items);
+        out.ndistinct = try self.hll.estimate();
 
         const sorted = self.sample.items;
         std.mem.sort([]u8, sorted, {}, lessBytes);
@@ -388,111 +390,133 @@ const Column = struct {
     }
 };
 
-/// A SQL table's statistics for a plan: its columns over every SST of
-/// its tree (zdb's `TableStats` is one SST's). Freed as one with
-/// `deinit`.
-pub const TableStats = struct {
-    arena: std.heap.ArenaAllocator,
-    /// By column id, in the order the SSTs first showed each column.
-    columns: std.AutoArrayHashMapUnmanaged(u32, ColumnStats),
+/// What a plan reads of a table or an index: zdb's `MergedStats`
+/// aggregate over every tree the table has, as `Forest.refreshTableStats`
+/// last merged it, a flush behind by design (the note's 4.4). The
+/// readers below turn it into rows; the record is zdb's, so they are
+/// functions over it.
+pub const TableStats = zdb.buffers.MergedStatsStruct;
+pub const ColumnStats = zdb.buffers.ColumnStatsStruct;
+pub const IndexStats = zdb.buffers.IndexStatsStruct;
 
-    pub const ColumnStats = struct {
-        rows: u64,
-        null_rows: u64,
-        ndistinct: u64,
-        min: String,
-        max: String,
-        /// Cumulative, closing at `rows`; empty when no table was past
-        /// the gate.
-        hist: []sketch.Point,
-        /// Heaviest first.
-        common_values: []sketch.Point,
+/// The statistics of the table or index `key` names, on `arloc`. Null
+/// for one this node holds no tree of.
+pub fn tableStats(
+    arloc: std.mem.Allocator,
+    forest: *Forest,
+    key: zdb.kv.TableKey,
+) !?TableStats {
+    return forest.tableStats(arloc, key);
+}
 
-        /// The share of rows that are NULL, 0 for a column with none.
-        pub fn nullFrac(self: ColumnStats) f64 {
-            const all = self.rows + self.null_rows;
-            if (all == 0) return 0;
-            return @as(f64, @floatFromInt(self.null_rows)) /
-                @as(f64, @floatFromInt(all));
-        }
-    };
+/// False for a table with no SST yet: everything it has is in the
+/// memtable, so nothing here says how big it is. A planner takes its
+/// shape-only rules then.
+pub fn known(tstats: TableStats) bool {
+    return tstats.tree_bytes > 0;
+}
 
-    pub fn deinit(self: *TableStats) void {
-        self.arena.deinit();
+/// Bytes of a stored row, the key included; 0 before any SST.
+pub fn bytesPerRow(tstats: TableStats) u32 {
+    const rec = tstats.sst orelse return 0;
+    return zdb.table.stats.bytesPerRow(rec);
+}
+
+/// One column's record, or null while no SST past the gate has shown
+/// the column.
+pub fn column(tstats: TableStats, column_id: u32) ?ColumnStats {
+    const rec = tstats.sst orelse return null;
+    const rows = rec.rows orelse return null;
+    for (rows.column_stats) |cs| {
+        if (cs.column_id == column_id) return cs;
     }
-};
+    return null;
+}
 
-/// One view over the `column_stats` of a tree's tables
-/// (Forest.treeColumnStats), owning its copy of them: counts add,
-/// sketches union, bounds take the extremes, histograms and common
-/// values merge as zdb's do (sketch.mergeHistograms,
-/// sketch.mergeHeavyKeys). A column in some tables only is reported
-/// over those.
-pub fn merge(
-    alloc: std.mem.Allocator,
-    cstats: []const zdb.buffers.ColumnStatsStruct,
-) !TableStats {
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    errdefer arena.deinit();
-    const arloc = arena.allocator();
+/// An index's record, or null for a table's statistics or an index
+/// with no SST yet.
+pub fn index(tstats: TableStats) ?IndexStats {
+    const rec = tstats.sst orelse return null;
+    return rec.index;
+}
 
-    // One column, summed over the tables seen so far: the counts and
-    // sketches add as they go, the point lists wait for the merges
-    // at the end.
-    const Accumulator = struct {
-        rows: u64 = 0,
-        null_rows: u64 = 0,
-        hll: sketch.Hll,
-        min: String = &.{},
-        max: String = &.{},
-        hists: std.ArrayList([]const sketch.Point) = .empty,
-        common_lists: std.ArrayList([]const sketch.Point) = .empty,
-    };
-    var by_column: std.AutoArrayHashMapUnmanaged(u32, Accumulator) = .empty;
-    for (cstats) |src| {
-        const cstat = try src.cloneValue(arloc);
-        const slot = try by_column.getOrPut(arloc, cstat.column_id);
-        if (!slot.found_existing) {
-            slot.value_ptr.* = .{ .hll = sketch.Hll.init(arloc) };
-        }
-        const acc = slot.value_ptr;
-        acc.rows += cstat.rows;
-        acc.null_rows += cstat.null_rows;
-        try acc.hll.mergeBytes(cstat.hll);
-        if (cstat.rows > 0) {
-            if (acc.min.len == 0 or
-                std.mem.order(u8, cstat.min, acc.min) == .lt)
-            {
-                acc.min = cstat.min;
-            }
-            if (std.mem.order(u8, cstat.max, acc.max) == .gt) {
-                acc.max = cstat.max;
-            }
-        }
-        if (cstat.hist.len > 0) try acc.hists.append(arloc, cstat.hist);
-        if (cstat.common_values.len > 0) {
-            try acc.common_lists.append(arloc, cstat.common_values);
-        }
+/// Rows an index names: a posting index's postings' rows summed, a
+/// unique index's keys.
+pub fn indexRows(ix: IndexStats) u64 {
+    return @intCast(@max(ix.posting_card, 0));
+}
+
+/// How contiguous one key's rows are in egid order, 1 when every
+/// key's rows are adjacent, near 0 when scattered.
+pub const locality = zdb.table.stats.locality;
+
+/// The share of rows that are NULL, 0 for a column with none.
+pub fn nullFrac(cs: ColumnStats) f64 {
+    const all = cs.rows + cs.null_rows;
+    if (all == 0) return 0;
+    return @as(f64, @floatFromInt(cs.null_rows)) /
+        @as(f64, @floatFromInt(all));
+}
+
+/// Rows whose cell is `cut`: none outside the bounds; a common value's
+/// count; else an even share of the rows the common values leave among
+/// the distinct values they leave, and no more than the lightest common
+/// value's count, as Postgres cross-checks. A column of common values
+/// only has none left. Null without a distinct count.
+pub fn rowsAt(cs: ColumnStats, cut: String) ?f64 {
+    if (place(cs, cut) != .eq) return 0;
+
+    var common_rows: u64 = 0;
+    for (cs.common_values) |p| {
+        if (std.mem.eql(u8, p.key, cut)) return @floatFromInt(p.count);
+
+        common_rows += p.count;
     }
+    if (cs.ndistinct == 0) return null;
 
-    var columns: std.AutoArrayHashMapUnmanaged(u32, TableStats.ColumnStats) =
-        .empty;
-    try columns.ensureTotalCapacity(arloc, by_column.count());
+    const rest_rows = cs.rows -| common_rows;
+    const rest_distinct = cs.ndistinct -| cs.common_values.len;
+    if (rest_distinct == 0) return 0;
 
-    for (by_column.keys(), by_column.values()) |column_id, *acc| {
-        columns.putAssumeCapacityNoClobber(column_id, .{
-            .rows = acc.rows,
-            .null_rows = acc.null_rows,
-            .ndistinct = try acc.hll.estimate(),
-            .min = acc.min,
-            .max = acc.max,
-            .hist = try sketch.mergeHistograms(arloc, acc.hists.items),
-            .common_values = try sketch.mergeHeavyKeys(
-                arloc,
-                acc.common_lists.items,
-                max_common_values,
-            ),
-        });
+    const share = @as(f64, @floatFromInt(rest_rows)) /
+        @as(f64, @floatFromInt(rest_distinct));
+    if (cs.common_values.len == 0) return share;
+
+    const last = cs.common_values.len - 1;
+    const lightest: f64 = @floatFromInt(cs.common_values[last].count);
+    return @min(share, lightest);
+}
+
+/// Rows whose cell is below `cut`, at it too when `inclusive`: none
+/// below the minimum, all from the maximum up; between them the
+/// histogram's count at or below the cut, a boundary carrying the rows
+/// at or below it and a cut inside a bucket its share by distance from
+/// the minimum up (sketch.countBelow), less the rows at the cut for a
+/// strict bound, as Postgres takes its equality estimate off `<` and
+/// `>=`. Null without a histogram, unless the bounds alone decide.
+pub fn rowsBelow(cs: ColumnStats, cut: String, inclusive: bool) ?f64 {
+    const rows_f: f64 = @floatFromInt(cs.rows);
+    switch (place(cs, cut)) {
+        .lt => return 0,
+        .gt => return rows_f,
+        .eq => {},
     }
-    return .{ .arena = arena, .columns = columns };
+    const at_or_below: f64 = if (cs.hist.len > 0)
+        @floatFromInt(sketch.countBelow(cs.hist, cut, cs.min))
+    else if (std.mem.eql(u8, cut, cs.max))
+        rows_f
+    else
+        return null;
+
+    if (inclusive) return at_or_below;
+    return @max(0, at_or_below - (rowsAt(cs, cut) orelse 0));
+}
+
+/// Where `cut` falls against the bounds: `.lt` below `min`, `.gt`
+/// above `max`, `.eq` within them or when there are no bounds to say.
+fn place(cs: ColumnStats, cut: String) std.math.Order {
+    if (cs.min.len == 0 or cs.max.len == 0) return .eq;
+    if (std.mem.order(u8, cut, cs.min) == .lt) return .lt;
+    if (std.mem.order(u8, cut, cs.max) == .gt) return .gt;
+    return .eq;
 }

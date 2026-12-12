@@ -12,7 +12,7 @@ const _snapshot = @import("snapshot.zig");
 const _ddl = @import("forest_ddl.zig");
 const _read = @import("read.zig");
 pub const ReadMarks = @import("read_marks.zig").ReadMarks;
-const _stats = @import("stats.zig");
+const _dump = @import("dump.zig");
 const _buffers = @import("buffers.gen.zig");
 const _table = @import("table.zig");
 const _cache = @import("cache.zig");
@@ -70,18 +70,54 @@ pub const TableTrees = struct {
     /// id and range live on the Tree itself (tree.tree_id / tree.key_range), so
     /// TableTrees owns the *Tree directly — no separate entry record.
     entries: std.ArrayList(*Tree),
+    /// The trees' statistics merged (`buffers.MergedStats`): what a plan
+    /// reads of the table. Empty until `Forest.refreshTableStats` has
+    /// run once for it, then what the trees' caches were at the last
+    /// refresh. On `stats_arena`, replaced whole under `mu`.
+    stats: _buffers.MergedStatsStruct = .{},
+    stats_arena: std.heap.ArenaAllocator,
 
     pub fn init(allocator: std.mem.Allocator) TableTrees {
         return .{
             .allocator = allocator,
             .mu = .{},
             .entries = .empty,
+            .stats_arena = std.heap.ArenaAllocator.init(allocator),
         };
     }
 
     pub fn deinit(self: *TableTrees) void {
         self.entries.deinit(self.allocator);
+        self.stats_arena.deinit();
         self.mu.deinit();
+    }
+
+    /// A copy of `stats` on `arloc`, under a hold of its own, or null
+    /// for a table with no trees (dropped, or never created here).
+    pub fn getStats(
+        self: *TableTrees,
+        arloc: std.mem.Allocator,
+    ) !?_buffers.MergedStatsStruct {
+        const held = self.mu.hold(.shared, @src());
+        defer held.release();
+        if (self.entries.items.len == 0) return null;
+        return try self.stats.cloneValue(arloc);
+    }
+
+    /// Replace `stats` with `fresh`, which lives on `arena`; the old
+    /// arena goes once no reader can be inside it, which is after the
+    /// swap since readers copy under the hold.
+    fn setStats(
+        self: *TableTrees,
+        arena: std.heap.ArenaAllocator,
+        fresh: _buffers.MergedStatsStruct,
+    ) void {
+        const held = self.mu.hold(.exclusive, @src());
+        defer held.release();
+        const old = self.stats_arena;
+        self.stats = fresh;
+        self.stats_arena = arena;
+        old.deinit();
     }
 
     fn lessByLeft(_: void, a: *Tree, b: *Tree) bool {
@@ -619,14 +655,14 @@ pub const Forest = struct {
     pub const MultiGet = _read.MultiGet;
     pub const multiGet = _read.multiGet;
 
-    // The stats dump, from stats.zig.
-    pub const StatsScope = _stats.StatsScope;
-    pub const StatsOpts = _stats.StatsOpts;
-    pub const writeStats = _stats.writeStats;
-    pub const writeForestStats = _stats.writeForestStats;
-    pub const writeTreeStats = _stats.writeTreeStats;
-    pub const writeNamespaceStats = _stats.writeNamespaceStats;
-    pub const writeBytes = _stats.writeBytes;
+    // The stats dump, from dump.zig.
+    pub const StatsScope = _dump.StatsScope;
+    pub const StatsOpts = _dump.StatsOpts;
+    pub const writeStats = _dump.writeStats;
+    pub const writeForestStats = _dump.writeForestStats;
+    pub const writeTreeStats = _dump.writeTreeStats;
+    pub const writeNamespaceStats = _dump.writeNamespaceStats;
+    pub const writeBytes = _dump.writeBytes;
 
     // Building and applying manifest changes, from forest_ddl.zig.
     pub const installTree = _ddl.installTree;
@@ -1394,14 +1430,13 @@ pub const Forest = struct {
         return self.hasTable(.{ .namespace = namespace_id, .table_id = 0 });
     }
 
-    /// The tree's `Tree.Stats` as of its last install, or null for a
-    /// tree this node does not hold.
     /// Recompute the stats of up to `limit` trees an install left
-    /// behind (`Tree.markStatsStale`), returning how many. The engine's
-    /// stats loop calls it until it returns 0; a test calls it before
-    /// reading figures a flush or compaction changed. A tree dropped
-    /// since it was posted is skipped; one whose refresh fails is
-    /// posted again.
+    /// behind (`Tree.markStatsStale`), returning how many, and after
+    /// each tree the stats of its table, which are its trees' merged.
+    /// The engine's stats loop calls it until it returns 0; a test
+    /// calls it before reading figures a flush or compaction changed. A
+    /// tree dropped since it was posted is skipped; one whose refresh
+    /// fails is posted again.
     pub fn refreshStaleStats(self: *Forest, limit: usize) !usize {
         var done: usize = 0;
         while (done < limit) {
@@ -1413,40 +1448,76 @@ pub const Forest = struct {
                 try self.ground.stale_stats.post(key);
                 return err;
             };
+            self.refreshTableStats(.{
+                .namespace = tree.namespace,
+                .table_id = tree.tableId(),
+            }) catch |err| {
+                try self.ground.stale_stats.post(key);
+                return err;
+            };
             done += 1;
-            try fiber.ctx().meter();
+            // A tree is a block of work, every SST's record merged, not
+            // a unit of one.
+            try fiber.ctx().maybeYield();
         }
         return done;
     }
 
-    pub fn treeStats(
-        self: *Forest,
-        namespace_id: u64,
-        tree_id: u64,
-    ) ?Tree.Stats {
-        const tree = self.getTree(namespace_id, tree_id) orelse return null;
-        defer tree.release();
-        return tree.getStats();
+    /// Re-derive a table's statistics from its trees' caches, after one
+    /// of them changed: one tree until the table splits, so a copy most
+    /// of the time. The trees are read with refs and no table hold, as
+    /// `tableTrees` reads them.
+    fn refreshTableStats(self: *Forest, table_key: TableKey) !void {
+        const table = self.getTable(table_key) orelse return;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        errdefer arena.deinit();
+        const arloc = arena.allocator();
+
+        const trees = try self.tableTrees(arloc, table_key);
+        defer for (trees) |tree| tree.release();
+
+        var parts: std.ArrayList(_buffers.MergedStatsStruct) = .empty;
+        for (trees) |tree| try parts.append(arloc, try tree.getStats(arloc));
+        const merged = try _table.stats.mergeTrees(arloc, parts.items);
+        table.setStats(arena, merged);
     }
 
-    /// `Tree.columnStats` for a tree by identity; null for one this
-    /// node does not hold.
-    pub fn treeColumnStats(
+    /// The table's statistics (`buffers.MergedStats`) as of the last
+    /// refresh of any of its trees, on `arloc`; null for a table this
+    /// node holds no tree of. Empty, with no `sst` record, until the
+    /// first refresh.
+    pub fn tableStats(
+        self: *Forest,
+        arloc: std.mem.Allocator,
+        table_key: TableKey,
+    ) !?_buffers.MergedStatsStruct {
+        const table = self.getTable(table_key) orelse return null;
+        return table.getStats(arloc);
+    }
+
+    /// Every tree of `table_key` (one until it splits), each with a ref
+    /// the caller releases, in a slice on `allocator`: the list is read
+    /// under the table's hold and the trees after it, so no tree is
+    /// read under the table's lock. Empty for a table this node does
+    /// not hold or has dropped.
+    fn tableTrees(
         self: *Forest,
         allocator: std.mem.Allocator,
-        namespace_id: u64,
-        tree_id: u64,
-    ) !?[]_buffers.ColumnStatsStruct {
-        const tree = self.getTree(namespace_id, tree_id) orelse return null;
-        defer tree.release();
-        return try tree.columnStats(allocator);
+        table_key: TableKey,
+    ) ![]*Tree {
+        const trees = self.getTable(table_key) orelse return &.{};
+        const held = trees.mu.hold(.shared, @src());
+        defer held.release();
+        const out = try allocator.dupe(*Tree, trees.list(held));
+        for (out) |tree| tree.acquire();
+        return out;
     }
 
-    /// Register the layer above's statistics sink (table/stats_builder.zig
+    /// Register the layer above's statistics sink (table/stats.zig
     /// `Sink`) for every table built from here on. Once, at startup,
     /// before the first flush or compaction; the sink's owner outlives
     /// the forest's jobs, so there is no unregister.
-    pub fn setStatsSink(self: *Forest, sink: _table.stats_builder.Sink) void {
+    pub fn setStatsSink(self: *Forest, sink: _table.stats.Sink) void {
         self.ground.stats_sink = sink;
     }
 

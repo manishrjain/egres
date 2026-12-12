@@ -1526,7 +1526,7 @@ pub const AdminServer = struct {
         var pad: usize = 14 -| (name.len + 1);
         while (pad > 0) : (pad -= 1) try w.writeByte(' ');
         if (bytes) |b|
-            try zdb.stats.writeBytes(w, b)
+            try zdb.dump.writeBytes(w, b)
         else
             try w.print("unknown", .{});
         if (note.len > 0) try w.print("   ({s})", .{note});

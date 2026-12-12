@@ -7,7 +7,9 @@
 //! callers keep using method syntax.
 
 const std = @import("std");
+const _buffers = @import("buffers.gen.zig");
 const _table = @import("table.zig");
+const _table_stats = _table.stats;
 const _tree = @import("tree.zig");
 
 const Forest = @import("forest.zig").Forest;
@@ -247,7 +249,9 @@ pub fn writeTreeStats(self: *Forest, w: *std.Io.Writer, tk: TreeKey) !void {
     const per_level = try self.allocator.alloc(LevelStat, tree.levels.len);
     defer self.allocator.free(per_level);
     var pinned: _table.table.Resident = .{};
-    var stats: _tree.Tree.Stats = undefined;
+    // The cached record's integers; its arrays stay behind, since the
+    // arena they are on may be swapped once the hold is released.
+    var stats: _buffers.MergedStatsStruct = undefined;
     const total: i64, const candidate: ?_tree.CompactCandidate = blk: {
         const held = tree.mu.hold(.shared, @src());
         defer held.release();
@@ -295,27 +299,24 @@ pub fn writeTreeStats(self: *Forest, w: *std.Io.Writer, tk: TreeKey) !void {
     try w.print(", egid bitmaps ", .{});
     try writeBytes(w, pinned.egids);
     try w.print(")\n", .{});
+    const rec: _buffers.SstStatsStruct = stats.sst orelse .{};
     try w.print(
         "  stats: rows_live={d} bytes_per_row={d} keys={d} " ++
-            "(state {d}, delta {d}, deleted {d}) as_of_ts={d}",
+            "(state {d}, delta {d}, deleted {d}) as_of_ts={d}\n",
         .{
-            stats.rows_live,     stats.bytesPerRow(),
-            stats.distinct_keys, stats.state_keys,
-            stats.delta_keys,    stats.deleted_keys,
+            stats.rows_live,   _table_stats.bytesPerRow(rec),
+            rec.distinct_keys, rec.state_keys,
+            rec.delta_keys,    rec.deleted_keys,
             stats.as_of_ts,
         },
     );
-    if (stats.tables_unknown > 0) {
-        try w.print(" tables_unknown={d}", .{stats.tables_unknown});
-    }
-    try w.print("\n", .{});
-    if (stats.ndistinct > 0) {
+    if (rec.index) |ix| {
         try w.print(
             "  index: ndistinct={d} posting_card={d} locality={d:.2} " ++
-                "tables_with_hist={d}\n",
+                "hist_boundaries={d}\n",
             .{
-                stats.ndistinct,  stats.posting_card,
-                stats.locality(), stats.tables_with_hist,
+                ix.ndistinct,              ix.posting_card,
+                _table_stats.locality(ix), ix.key_hist.len,
             },
         );
     }
