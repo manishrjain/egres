@@ -27,6 +27,7 @@ const _plan = @import("plan.zig");
 const _pred = @import("pred.zig");
 const _row = @import("row.zig");
 const _schema = @import("schema.zig");
+const _scope = @import("scope.zig");
 const _stats = @import("stats.zig");
 const _table = @import("table.zig");
 const _txn = @import("txn.zig");
@@ -38,6 +39,7 @@ const Handler = _server.Handler;
 const PostingOp = _txn.Txn.PostingOp;
 const Pred = _pred.Pred;
 const Node = _expr.Node;
+const Scope = _scope.Scope;
 const String = _value.String;
 const litToValue = _parse.litToValue;
 const log = std.log.scoped(.sql);
@@ -65,6 +67,8 @@ pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !voi
         return replyError(state, "failed to load table schema");
     };
     if (!try bumpToIndexes(state, arloc, tx, tbl)) return;
+    const sources = oneSource(ins.alias orelse ins.table, tbl);
+    const scope = Scope{ .sources = &sources };
     fiber.ctx().record("txn begun, table open", .{});
 
     // RETURNING id, name: bound before any row is parsed or locked, so
@@ -75,7 +79,7 @@ pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !voi
             self,
             state,
             arloc,
-            tbl,
+            scope,
             projection,
         )) orelse return;
     }
@@ -140,6 +144,7 @@ pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !voi
         .tx = tx,
         .tbl = tbl,
         .table_id = table_key.table_id,
+        .scope = scope,
         .lock = true,
     };
     defer ctx.deinit();
@@ -151,6 +156,7 @@ pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !voi
             state,
             &ctx,
             ins.table,
+            ins.alias orelse ins.table,
             oc,
             uniques,
             changes,
@@ -176,7 +182,7 @@ pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !voi
         suspended = (try sendReturning(
             self,
             state,
-            tbl,
+            scope,
             tx,
             proj,
             changes,
@@ -201,28 +207,34 @@ pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !voi
 pub fn explain(self: *Handler, state: *pgwire.ConnState, ex: _parse.Explain) !void {
     const sel = ex.select;
     const ns = try self.sessionNamespace(state) orelse return;
+    const src = (try soleSource(state, sel)) orelse return;
 
     var arena = fiber.ctx().newArena();
     defer arena.deinit();
     const arloc = arena.allocator();
 
-    const dml = (try self.dmlTxn(state, ns, sel.table)) orelse return;
+    const dml = (try self.dmlTxn(state, ns, src.table)) orelse return;
     const tx = dml.tx;
     const table_key = dml.table_key;
     const tbl = self.openTable(table_key) catch |err| {
-        log.err("explain '{s}': load schema: {s}", .{ sel.table, @errorName(err) });
+        log.err("explain '{s}': load schema: {s}", .{
+            src.table,
+            @errorName(err),
+        });
         return replyError(state, "failed to load table schema");
     };
+    const sources = oneSource(src.name(), tbl);
+    const scope = Scope{ .sources = &sources };
 
     const is_count = sel.projection == .count_star;
     const keys = (try sortKeysOrReply(
         state,
         arloc,
-        tbl,
+        scope,
         sel.order_by,
         self.portal.params,
     )) orelse return;
-    var plan = (try planFor(state, arloc, tbl, sel.where, self.portal.params, .{
+    var plan = (try planFor(self, state, arloc, scope, sel.where, .{
         .read_ts = tx.read_ts,
         .keep_value = !is_count,
         .limit = if (is_count) null else sel.limit,
@@ -236,7 +248,7 @@ pub fn explain(self: *Handler, state: *pgwire.ConnState, ex: _parse.Explain) !vo
     const lines = try _explain.render(
         arloc,
         tbl,
-        sel.table,
+        src.table,
         &plan,
         if (tstats) |*ts| ts else null,
     );
@@ -258,32 +270,38 @@ pub fn describeExplain(state: *pgwire.ConnState) !void {
 
 pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !void {
     const ns = try self.sessionNamespace(state) orelse return;
+    const src = (try soleSource(state, sel)) orelse return;
 
     var arena = fiber.ctx().newArena();
     defer arena.deinit();
     const arloc = arena.allocator();
 
-    const dml = (try self.dmlTxn(state, ns, sel.table)) orelse return;
+    const dml = (try self.dmlTxn(state, ns, src.table)) orelse return;
     const tx = dml.tx;
     const table_key = dml.table_key;
 
     // Open AFTER the table lock — see insert's comment.
     const tbl = self.openTable(table_key) catch |err| {
-        log.err("select from '{s}': load schema: {s}", .{ sel.table, @errorName(err) });
+        log.err("select from '{s}': load schema: {s}", .{
+            src.table,
+            @errorName(err),
+        });
         return replyError(state, "failed to load table schema");
     };
+    const sources = oneSource(src.name(), tbl);
+    const scope = Scope{ .sources = &sources };
 
     const is_count = sel.projection == .count_star;
     const proj = (try projectionOrReply(
         self,
         state,
         arloc,
-        tbl,
+        scope,
         sel.projection,
     )) orelse return;
     var emitter = RowEmitter{
         .state = state,
-        .tbl = tbl,
+        .scope = scope,
         .proj = proj,
         .scratch = .init(tx.allocator),
         .limit = self.portal.max_rows,
@@ -301,11 +319,11 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
     const keys = (try sortKeysOrReply(
         state,
         arloc,
-        tbl,
+        scope,
         sel.order_by,
         self.portal.params,
     )) orelse return;
-    var plan = (try planFor(state, arloc, tbl, sel.where, self.portal.params, .{
+    var plan = (try planFor(self, state, arloc, scope, sel.where, .{
         .read_ts = tx.read_ts,
         .keep_value = !is_count,
         .limit = if (is_count) null else sel.limit,
@@ -321,6 +339,7 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
         .tx = tx,
         .tbl = tbl,
         .table_id = table_key.table_id,
+        .scope = scope,
         .lock = sel.for_update,
     };
     defer ctx.deinit();
@@ -345,7 +364,7 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
         // An executor error is a read failure — replied; an emit
         // error is a wire error — surfaced to the serve loop.
         const valid = plan.root.next(&ctx, batch) catch |err|
-            return replyRunErr(state, "select from", sel.table, err);
+            return replyRunErr(state, "select from", src.table, err);
         if (first) {
             if (self.mode == .simple) try state.sendRowDescription(proj.fields);
             first = false;
@@ -392,6 +411,8 @@ pub fn delete(self: *Handler, state: *pgwire.ConnState, del: _parse.Delete) !voi
         return replyError(state, "failed to load table schema");
     };
     if (!try bumpToIndexes(state, arloc, tx, tbl)) return;
+    const sources = oneSource(del.alias orelse del.table, tbl);
+    const scope = Scope{ .sources = &sources };
 
     // RETURNING *: the rows as they were, bound before any lock.
     var ret: ?Outputs = null;
@@ -400,7 +421,7 @@ pub fn delete(self: *Handler, state: *pgwire.ConnState, del: _parse.Delete) !voi
             self,
             state,
             arloc,
-            tbl,
+            scope,
             projection,
         )) orelse return;
     }
@@ -409,7 +430,7 @@ pub fn delete(self: *Handler, state: *pgwire.ConnState, del: _parse.Delete) !voi
     // anything else scans; no WHERE → tombstone every live row.
     // Materialize gathers the matches and locks every one; then they
     // are tombstoned from the gathered rows.
-    var plan = (try planFor(state, arloc, tbl, del.where, self.portal.params, .{
+    var plan = (try planFor(self, state, arloc, scope, del.where, .{
         .read_ts = tx.read_ts,
         // Indexed tables keep the old bytes so every index entry —
         // a unique key's tombstone, a posting's remove — can be
@@ -424,6 +445,7 @@ pub fn delete(self: *Handler, state: *pgwire.ConnState, del: _parse.Delete) !voi
         .tx = tx,
         .tbl = tbl,
         .table_id = table_key.table_id,
+        .scope = scope,
         .lock = true,
     };
     defer ctx.deinit();
@@ -453,7 +475,7 @@ pub fn delete(self: *Handler, state: *pgwire.ConnState, del: _parse.Delete) !voi
         suspended = (try sendReturning(
             self,
             state,
-            tbl,
+            scope,
             tx,
             proj,
             changes,
@@ -483,6 +505,8 @@ pub fn update(self: *Handler, state: *pgwire.ConnState, up: _parse.Update) !void
         return replyError(state, "failed to load table schema");
     };
     if (!try bumpToIndexes(state, arloc, tx, tbl)) return;
+    const sources = oneSource(up.alias orelse up.table, tbl);
+    const scope = Scope{ .sources = &sources };
 
     // RETURNING id, n: the rows as rewritten, bound before any lock.
     var ret: ?Outputs = null;
@@ -491,20 +515,20 @@ pub fn update(self: *Handler, state: *pgwire.ConnState, up: _parse.Update) !void
             self,
             state,
             arloc,
-            tbl,
+            scope,
             projection,
         )) orelse return;
     }
 
     // UPDATE t SET a = expr, ...: bound once, before any lock.
-    const sets = (try bindSets(self, state, arloc, tbl, up.sets, null)) orelse
+    const sets = (try bindSets(self, state, arloc, scope, up.sets, null)) orelse
         return;
 
     // Plan the WHERE: an egid or indexed term drives point reads,
     // anything else scans; no WHERE → rewrite every live row.
     // Materialize gathers each match's PRE-image and locks every
     // one; the rewrite happens post-lock.
-    var plan = (try planFor(state, arloc, tbl, up.where, self.portal.params, .{
+    var plan = (try planFor(self, state, arloc, scope, up.where, .{
         .read_ts = tx.read_ts,
     })) orelse return;
     defer plan.deinit();
@@ -515,6 +539,7 @@ pub fn update(self: *Handler, state: *pgwire.ConnState, up: _parse.Update) !void
         .tx = tx,
         .tbl = tbl,
         .table_id = table_key.table_id,
+        .scope = scope,
         .lock = true,
     };
     defer ctx.deinit();
@@ -559,7 +584,7 @@ pub fn update(self: *Handler, state: *pgwire.ConnState, up: _parse.Update) !void
         suspended = (try sendReturning(
             self,
             state,
-            tbl,
+            scope,
             tx,
             proj,
             changes,
@@ -764,12 +789,15 @@ fn resolveConflicts(
     state: *pgwire.ConnState,
     ctx: *ExecCtx,
     table_name: String,
+    alias: String,
     oc: _parse.OnConflict,
     uniques: []Unique,
     changes: []Change,
 ) !bool {
     const arloc = ctx.arloc;
     const tbl = ctx.tbl;
+    const sources = oneSource(alias, tbl);
+    const scope = Scope{ .sources = &sources };
 
     // The keys the proposed rows would add: for VALUES (1, 5), (2, 6)
     // ON CONFLICT (id) the predicate id = 1 OR id = 2, each key noted
@@ -787,7 +815,7 @@ fn resolveConflicts(
         where = (try _pred.bindOrReply(
             state,
             arloc,
-            tbl,
+            scope,
             cond,
             self.portal.params,
         )) orelse return false;
@@ -831,7 +859,7 @@ fn resolveConflicts(
         const keep = switch (oc.action) {
             .nothing => false,
             .update => if (where) |cond|
-                cond.matches(ctx.row(&item)) catch |err| {
+                cond.matches(ctx.row((&item)[0..1])) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     try replyExprErr(state, err);
                     return false;
@@ -848,7 +876,7 @@ fn resolveConflicts(
             self,
             state,
             arloc,
-            tbl,
+            scope,
             up.sets,
             change.post,
         )) orelse return false;
@@ -954,10 +982,11 @@ fn bindSets(
     self: *Handler,
     state: *pgwire.ConnState,
     arloc: std.mem.Allocator,
-    tbl: *const _table.Table,
+    scope: Scope,
     clauses: []const _parse.SetClause,
     excluded: ?[]const _value.Value,
 ) !?[]Set {
+    const tbl = scope.sources[0].tbl;
     const sets = try arloc.alloc(Set, clauses.len);
     for (clauses, sets) |clause, *set| {
         const col = tbl.column(clause.column) orelse {
@@ -975,7 +1004,7 @@ fn bindSets(
         const node = (try _expr.bindOrReply(
             state,
             arloc,
-            tbl,
+            scope,
             col,
             clause.value,
             self.portal.params,
@@ -1003,7 +1032,8 @@ fn evalSets(
 ) !?[]const _value.Value {
     try _row.unmarshalRow(arloc, &tbl.ps, item.newest().value, &.{}, row);
     // The SET values outlive the row, so they compute into the arena.
-    const pre: _expr.Row = .{ .scratch = arloc, .tbl = tbl, .item = item };
+    const slots = [_]_expr.Row.Slot{.{ .tbl = tbl, .item = item }};
+    const pre: _expr.Row = .{ .scratch = arloc, .slots = &slots };
     for (sets) |set| {
         const col = set.col;
         const val = set.node.eval(pre, col) catch |err| {
@@ -1033,12 +1063,13 @@ fn evalSets(
 pub fn describeRows(
     self: *Handler,
     state: *pgwire.ConnState,
-    table: String,
+    src: _parse.Source,
     projection: _parse.Projection,
 ) !void {
     const eng = self.srv.engine;
     const ns = try self.sessionNamespace(state) orelse return;
-    const table_id = eng.forest.ground.manifest.lookupTable(ns, table) orelse
+    const manifest = &eng.forest.ground.manifest;
+    const table_id = manifest.lookupTable(ns, src.table) orelse
         return replyErrorCode(
             state,
             pgwire.sqlstate.undefined_table,
@@ -1051,12 +1082,14 @@ pub fn describeRows(
 
     const db = try self.sessionDb(ns);
     const hold = db.holdTable(table_id) orelse
-        return describeRowsLoad(self, state, arloc, ns, table, projection);
+        return describeRowsLoad(self, state, arloc, ns, src, projection);
 
     const resolved = blk: {
         // state.send* can block below. Release the table hold here itself.
         defer hold.release();
-        const r = projectionOf(arloc, hold.tbl, projection, self.portal.params);
+        const sources = oneSource(src.name(), hold.tbl);
+        const scope = Scope{ .sources = &sources };
+        const r = projectionOf(arloc, scope, projection, self.portal.params);
         if (r) |proj| {
             for (proj.fields) |*fd| fd.name = try arloc.dupe(u8, fd.name);
         } else |_| {}
@@ -1080,23 +1113,24 @@ fn describeRowsLoad(
     state: *pgwire.ConnState,
     arloc: std.mem.Allocator,
     ns: u64,
-    table: String,
+    src: _parse.Source,
     projection: _parse.Projection,
 ) !void {
     defer self.endImplicit();
-    const dml = (try self.dmlTxn(state, ns, table)) orelse return;
+    const dml = (try self.dmlTxn(state, ns, src.table)) orelse return;
     const tbl = self.openTable(dml.table_key) catch |err| {
         log.err(
             "describe '{s}': load schema: {s}",
-            .{ table, @errorName(err) },
+            .{ src.table, @errorName(err) },
         );
         return replyError(state, "failed to load table schema");
     };
+    const sources = oneSource(src.name(), tbl);
     const proj = (try projectionOrReply(
         self,
         state,
         arloc,
-        tbl,
+        .{ .sources = &sources },
         projection,
     )) orelse return;
     try state.sendRowDescription(proj.fields);
@@ -1120,7 +1154,7 @@ pub fn selectRow(
         self,
         state,
         arloc,
-        null,
+        .{},
         .{ .targets = sr.targets },
     ) orelse return;
     if (self.mode == .simple) try state.sendRowDescription(proj.fields);
@@ -1128,7 +1162,7 @@ pub fn selectRow(
     if (emit) {
         // Every cell first, then the frame: a target that fails to
         // compute (1/0) ends the result with the error and no row.
-        const row: _expr.Row = .{ .scratch = arloc, .tbl = null, .item = null };
+        const row: _expr.Row = .{ .scratch = arloc };
         const cells = try arloc.alloc(_value.Value, proj.outs.len);
         for (proj.outs, cells) |node, *cell| {
             cell.* = node.cell(row) catch |err| {
@@ -1157,7 +1191,7 @@ pub fn describeSelectRow(
         self,
         state,
         arena.allocator(),
-        null,
+        .{},
         .{ .targets = sr.targets },
     ) orelse return;
     try state.sendRowDescription(proj.fields);
@@ -1181,23 +1215,24 @@ const Outputs = struct {
 /// or the statement.
 fn projectionOf(
     arloc: std.mem.Allocator,
-    tbl: ?*const _table.Table,
+    scope: Scope,
     projection: _parse.Projection,
     params: pgwire.Params,
 ) _expr.BindError!Outputs {
     var outs: std.ArrayList(*const Node) = .empty;
     var names: std.ArrayList(String) = .empty;
     switch (projection) {
-        .star => for (tbl.?.columns) |*c| {
+        // `*`: every source's columns, in FROM order.
+        .star => for (scope.sources) |src| for (src.tbl.columns) |*c| {
             const node = try arloc.create(Node);
-            node.* = .{ .column = c };
+            node.* = .{ .column = .{ .slot = src.slot, .col = c } };
             try outs.append(arloc, node);
             try names.append(arloc, c.name);
         },
         .targets => |targets| for (targets) |t| {
             try outs.append(
                 arloc,
-                try _expr.bind(arloc, tbl, t.expr, null, params, null),
+                try _expr.bind(arloc, scope, t.expr, null, params, null),
             );
             try names.append(arloc, t.name);
         },
@@ -1234,11 +1269,11 @@ fn projectionOrReply(
     self: *Handler,
     state: *pgwire.ConnState,
     arloc: std.mem.Allocator,
-    tbl: ?*const _table.Table,
+    scope: Scope,
     projection: _parse.Projection,
 ) !?Outputs {
     const params = self.portal.params;
-    const proj = projectionOf(arloc, tbl, projection, params) catch |err| {
+    const proj = projectionOf(arloc, scope, projection, params) catch |err| {
         if (err == error.OutOfMemory) return err;
         try _expr.replyBindErr(state, arloc, err, null);
         return null;
@@ -1294,7 +1329,7 @@ fn replyUndefinedColumn(state: *pgwire.ConnState) !void {
 fn sendReturning(
     self: *Handler,
     state: *pgwire.ConnState,
-    tbl: *const _table.Table,
+    scope: Scope,
     tx: *_txn.Txn,
     proj: Outputs,
     changes: []const Change,
@@ -1302,7 +1337,7 @@ fn sendReturning(
     if (self.mode == .simple) try state.sendRowDescription(proj.fields);
     var emitter = RowEmitter{
         .state = state,
-        .tbl = tbl,
+        .scope = scope,
         .proj = proj,
         .scratch = .init(tx.allocator),
         .limit = self.portal.max_rows,
@@ -1312,7 +1347,7 @@ fn sendReturning(
     for (changes) |change| {
         const item = change.returned orelse continue;
         if (emitter.full()) return true;
-        emitter.emit(&item) catch |err| {
+        emitter.emit((&item)[0..1]) catch |err| {
             try replyEmitErr(state, err);
             return null;
         };
@@ -1347,7 +1382,8 @@ fn replyEmitErr(state: *pgwire.ConnState, err: anyerror) !void {
 /// the socket.
 pub const RowEmitter = struct {
     state: *pgwire.ConnState,
-    tbl: *const _table.Table,
+    /// The sources whose items a row holds, slot by slot.
+    scope: Scope,
     /// The projection, each output with the format it goes out in;
     /// egid is a column too (table.egid_column).
     proj: Outputs,
@@ -1366,19 +1402,18 @@ pub const RowEmitter = struct {
     /// (O(1), Table.read, no full-row decode) and printed with its
     /// column's padding; any other target is computed into `scratch`.
     /// Each cell goes out in its field's format, text or binary.
-    pub fn emit(self: *RowEmitter, item: zdb.kv.ItemRef) !void {
+    pub fn emit(self: *RowEmitter, items: []const zdb.kv.Item) !void {
         _ = self.scratch.reset(.retain_capacity);
-        const row: _expr.Row = .{
-            .scratch = self.scratch.allocator(),
-            .tbl = self.tbl,
-            .item = item,
-        };
+        var slots: [_exec.max_width]_expr.Row.Slot = undefined;
+        const row = _expr.Row.init(
+            self.scratch.allocator(),
+            self.scope,
+            items,
+            &slots,
+        );
         var dw = try self.state.beginDataRow(@intCast(self.proj.outs.len));
         for (self.proj.outs, self.proj.fields) |node, fd| {
-            const v = switch (node.*) {
-                .column => |c| self.tbl.parseCol(item, c),
-                else => try node.cell(row),
-            };
+            const v = try node.cell(row);
             try writeCell(&dw, fd.wirefmt, node.formatColumn(), v);
         }
         try dw.finish();
@@ -1440,19 +1475,48 @@ fn bumpToIndexes(
 /// Bind the WHERE (null: every row) and plan it. null = bind already
 /// sent the error reply (the pred.bindOrReply convention).
 fn planFor(
+    self: *Handler,
     state: *pgwire.ConnState,
     arloc: std.mem.Allocator,
-    tbl: *const _table.Table,
+    scope: Scope,
     where: ?_parse.Where,
-    params: pgwire.Params,
     opts: _plan.Options,
 ) !?_plan.Plan {
+    // The planner reads one table: a join's plan is not built yet.
+    const tbl = scope.sources[0].tbl;
     var pred: ?*const Pred = null;
     if (where) |tree| {
-        pred = (try _pred.bindOrReply(state, arloc, tbl, tree, params)) orelse
-            return null;
+        pred = (try _pred.bindOrReply(
+            state,
+            arloc,
+            scope,
+            tree,
+            self.portal.params,
+        )) orelse return null;
     }
     return try _plan.plan(arloc, tbl, pred, opts);
+}
+
+/// A statement's one source as its scope's array, slot 0 under the
+/// name a qualifier matches; the caller holds the array.
+fn oneSource(alias: String, tbl: *const _table.Table) [1]_scope.Source {
+    return .{.{ .alias = alias, .tbl = tbl, .slot = 0 }};
+}
+
+/// The one table of a SELECT, or the 0A000 reply for a FROM with a
+/// join, which nothing here runs yet.
+fn soleSource(
+    state: *pgwire.ConnState,
+    sel: _parse.Select,
+) !?_parse.Source {
+    return sel.from.sole() orelse {
+        try replyErrorCode(
+            state,
+            pgwire.sqlstate.feature_not_supported,
+            "joins are not supported yet",
+        );
+        return null;
+    };
 }
 
 /// `SELECT * FROM t ORDER BY n DESC, name`: each key bound over the row
@@ -1461,7 +1525,7 @@ fn planFor(
 fn sortKeysOrReply(
     state: *pgwire.ConnState,
     arloc: std.mem.Allocator,
-    tbl: *const _table.Table,
+    scope: Scope,
     order_by: []const _parse.OrderBy,
     params: pgwire.Params,
 ) !?[]const _exec.SortKey {
@@ -1469,7 +1533,7 @@ fn sortKeysOrReply(
     for (order_by, keys) |ob, *key| {
         const node = _expr.bind(
             arloc,
-            tbl,
+            scope,
             ob.expr,
             null,
             params,

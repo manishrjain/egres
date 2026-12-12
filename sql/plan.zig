@@ -151,7 +151,7 @@ fn walkFor(
     const dir: zdb.kv.Direction = if (key.desc) .reverse else .forward;
 
     const col = switch (key.node.*) {
-        .column => |col| col,
+        .column => |at| at.col,
         else => return null,
     };
     const idx = validIndex(tbl, col, read_ts) orelse return null;
@@ -168,7 +168,7 @@ fn walkFor(
             .cmp => |cmp| cmp,
             else => return null,
         };
-        if (cmp.lhs.* != .column or cmp.lhs.column != col) return null;
+        if (cmp.lhs.* != .column or cmp.lhs.column.col != col) return null;
         const val = switch (cmp.rhs.*) {
             .value => |val| val,
             else => return null,
@@ -204,7 +204,7 @@ fn bitmapFor(
     switch (p.*) {
         .cmp => |cmp| {
             const col = switch (cmp.lhs.*) {
-                .column => |col| col,
+                .column => |at| at.col,
                 else => return null,
             };
             const val = switch (cmp.rhs.*) {
@@ -234,7 +234,7 @@ fn bitmapFor(
         .is_null => |nt| {
             if (nt.negate) return null;
             const col = switch (nt.expr.*) {
-                .column => |col| col,
+                .column => |at| at.col,
                 else => return null,
             };
             return try nullLookup(arloc, tbl, col, read_ts);
@@ -244,7 +244,7 @@ fn bitmapFor(
         .bool_test => |bt| {
             if (bt.negate) return null;
             const col = switch (bt.node.*) {
-                .column => |col| col,
+                .column => |at| at.col,
                 else => return null,
             };
             if (bt.is == .unknown)

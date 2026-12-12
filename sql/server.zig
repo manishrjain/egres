@@ -955,23 +955,41 @@ pub const Handler = struct {
         if (self.txn) |t| if (t.failed and !allowedWhenFailed(stmt))
             return replyFailedBlock(state);
         switch (stmt) {
-            .select => |sel| try _dml.describeRows(
-                self,
-                state,
-                sel.table,
-                sel.projection,
-            ),
+            .select => |sel| if (sel.from.sole()) |src|
+                try _dml.describeRows(self, state, src, sel.projection)
+            else
+                try replyErrorCode(
+                    state,
+                    pgwire.sqlstate.feature_not_supported,
+                    "joins are not supported yet",
+                ),
             // DML sends rows only with RETURNING.
+            // RETURNING binds under the statement's alias, as it runs.
             .insert => |ins| if (ins.returning) |p|
-                try _dml.describeRows(self, state, ins.table, p)
+                try _dml.describeRows(
+                    self,
+                    state,
+                    .{ .table = ins.table, .alias = ins.alias },
+                    p,
+                )
             else
                 try state.sendNoData(),
             .update => |up| if (up.returning) |p|
-                try _dml.describeRows(self, state, up.table, p)
+                try _dml.describeRows(
+                    self,
+                    state,
+                    .{ .table = up.table, .alias = up.alias },
+                    p,
+                )
             else
                 try state.sendNoData(),
             .delete => |del| if (del.returning) |p|
-                try _dml.describeRows(self, state, del.table, p)
+                try _dml.describeRows(
+                    self,
+                    state,
+                    .{ .table = del.table, .alias = del.alias },
+                    p,
+                )
             else
                 try state.sendNoData(),
             .select_row => |sr| try _dml.describeSelectRow(self, state, sr),

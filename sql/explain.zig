@@ -312,7 +312,7 @@ fn cmpSymbol(op: _parse.CmpOp) String {
 pub fn writeNode(w: *std.Io.Writer, n: *const Node) anyerror!void {
     switch (n.*) {
         .value => |v| try writeValue(w, v),
-        .column => |col| try w.writeAll(col.name),
+        .column => |at| try w.writeAll(at.col.name),
         .param => try w.writeAll("$param"),
         .binop => |b| {
             try w.writeAll("(");

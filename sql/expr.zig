@@ -14,6 +14,7 @@ const zdb = @import("zdb");
 
 const _funcs = @import("funcs.zig");
 const _parse = @import("parse.zig");
+const _scope = @import("scope.zig");
 const _table = @import("table.zig");
 const _value = @import("value.zig");
 const String = _value.String;
@@ -21,6 +22,8 @@ const _server = @import("server.zig");
 
 const replyErrorCode = _server.replyErrorCode;
 const Column = _table.Column;
+pub const ColumnAt = _scope.ColumnAt;
+pub const Scope = _scope.Scope;
 const Table = _table.Table;
 const Value = _value.Value;
 const Numeric = _value.Numeric;
@@ -39,22 +42,69 @@ const Func = _funcs.Func;
 /// cell of its own type, unless the root is a leaf: then it IS the
 /// cell (any type; Scalar never sees a date or a uuid). Children are
 /// pointers only because a union cannot hold itself by value.
-/// One stored row an expression is evaluated against: its table, the
-/// item, and where a computed value lives. The executor passes its
-/// per-row scratch, reset after the row; a SET passes the statement
-/// arena, since the value outlives the row. Text a leaf yields
-/// borrows `item.value` either way. A SELECT without FROM evaluates
-/// against no row at all: `tbl` and `item` are null, and no leaf
-/// reads them, since a tree bound without a table has no columns.
+/// One row an expression is evaluated against: a slot per FROM source
+/// (scope.zig), each its table and its stored item, and where a
+/// computed value lives. The executor passes its per-row scratch,
+/// reset after the row; a SET passes the statement arena, since the
+/// value outlives the row. Text a leaf yields borrows the item's value
+/// either way. A slot with no item is the side an outer join extended
+/// with no match: every column of it reads NULL. A SELECT without
+/// FROM evaluates against no slots at all, and no leaf reads them,
+/// since a tree bound without a source has no columns.
 pub const Row = struct {
     scratch: std.mem.Allocator,
-    tbl: ?*const Table,
-    item: ?zdb.kv.ItemRef,
+    slots: []const Slot = &.{},
+
+    pub const Slot = struct {
+        tbl: *const Table,
+        item: ?zdb.kv.ItemRef,
+    };
+
+    /// What a batch holds in the slot of an outer join's unmatched
+    /// side: an item with no key. No stored row lacks one, every
+    /// primary starts with the 8-byte egid, so `present` is one length
+    /// test.
+    pub const absent: zdb.kv.Item = .{
+        .key = .{},
+        .versions = .{ .one = .{ .ts = 0, .meta = .raw, .value = "" } },
+    };
+
+    pub fn present(item: zdb.kv.ItemRef) bool {
+        return item.key.primary.len > 0;
+    }
+
+    /// `items`, one per slot in slot order, as the row they make: slot
+    /// i's table is the scope's source i. `slots` is the caller's
+    /// storage for `items.len` slots, since the row borrows it.
+    pub fn init(
+        scratch: std.mem.Allocator,
+        scope: Scope,
+        items: []const zdb.kv.Item,
+        slots: []Slot,
+    ) Row {
+        for (items, slots[0..items.len], 0..) |*item, *slot, i| {
+            const src = scope.sources[i];
+            std.debug.assert(src.slot == i);
+            slot.* = .{
+                .tbl = src.tbl,
+                .item = if (present(item)) item else null,
+            };
+        }
+        return .{ .scratch = scratch, .slots = slots[0..items.len] };
+    }
+
+    /// The cell `at` names: the egid from the key, any other column
+    /// by a null-bit test plus one O(1) read (Table.parseCol).
+    pub fn cell(self: Row, at: ColumnAt) Value {
+        const slot = self.slots[at.slot];
+        const item = slot.item orelse return .null_value;
+        return slot.tbl.parseCol(item, at.col);
+    }
 };
 
 pub const Node = union(enum) {
     value: Value,
-    column: *const Column,
+    column: ColumnAt,
     /// A `$n` bound before Bind, `SELECT n + $1 FROM t` under a
     /// statement's Describe: the type Parse declared, null when it
     /// declared none (resolved by its context, as a NULL leaf is).
@@ -94,7 +144,7 @@ pub const Node = union(enum) {
     pub fn ty(self: *const Node) ?Type {
         return switch (self.*) {
             .value => |v| v.ty(),
-            .column => |col| col.ty,
+            .column => |at| at.col.ty,
             .param => |t| t,
             .binop => |b| b.ty,
             .call => |call| call.ty,
@@ -107,7 +157,7 @@ pub const Node = union(enum) {
     /// (`'a'::char(3)` pads to 3). null for a computed cell.
     pub fn formatColumn(self: *const Node) ?*const Column {
         return switch (self.*) {
-            .column => |col| col,
+            .column => |at| at.col,
             .cast => |cast| cast.col,
             else => null,
         };
@@ -126,7 +176,7 @@ pub const Node = union(enum) {
     pub fn cell(self: *const Node, row: Row) EvalError!Value {
         switch (self.*) {
             .value => |v| return v,
-            .column => |col| return row.tbl.?.parseCol(row.item.?, col),
+            .column => |at| return row.cell(at),
             .param => unreachable, // Describe's tree is never evaluated
             .cast => |cast| return castCell(row.scratch, cast, row),
             .binop, .call => {},
@@ -156,8 +206,8 @@ pub const Node = union(enum) {
         // target's type: its cell must go through the length check.)
         switch (self.*) {
             .value => |v| if (v == .null_value or v.ty() == col.ty) return v,
-            .column => |scol| if (scol.ty == col.ty and scol.type_mod == col.type_mod)
-                return row.tbl.?.parseCol(row.item.?, scol),
+            .column => |at| if (at.col.ty == col.ty and
+                at.col.type_mod == col.type_mod) return row.cell(at),
             .param => unreachable, // Describe's tree is never evaluated
             // A cast's cell is already of its type, which fits the
             // target (bind checked): the same type is the cell itself,
@@ -181,7 +231,7 @@ pub const Node = union(enum) {
     fn scalar(self: *const Node, row: Row) EvalError!?Scalar {
         switch (self.*) {
             .value => |v| return scalarOf(v),
-            .column => |col| return scalarOf(row.tbl.?.parseCol(row.item.?, col)),
+            .column => |at| return scalarOf(row.cell(at)),
             .param => unreachable, // Describe's tree is never evaluated
             // Under an operator or a call a cast is to a number or a
             // string (bind), so its cell is a scalar or NULL.
@@ -216,6 +266,8 @@ pub const Node = union(enum) {
 
 pub const BindError = error{
     UndefinedColumn,
+    AmbiguousColumn,
+    UndefinedTable,
     InvalidValue,
     NumericOutOfRange,
     UnsupportedValue,
@@ -229,18 +281,19 @@ pub const BindError = error{
 
 /// Bind one node and, recursively, its children, pure: names →
 /// columns, literals and `$n` values → typed cells, operators
-/// type-checked against their operands. `tbl` is what a column name
-/// resolves against; null for a SELECT without FROM, where every
-/// column is undefined. `target` is the column being assigned — set
-/// at the root, null under an operator. A literal takes its type (as
-/// PG resolves an "unknown" literal from where it stands: `'7'` into
-/// an int, `'t'` into a bool), and the root's result must fit it.
+/// type-checked against their operands. `scope` is what a column name
+/// resolves against (scope.zig); empty for a SELECT without FROM,
+/// where every column is undefined. `target` is the column being
+/// assigned — set at the root, null under an operator. A literal
+/// takes its type (as PG resolves an "unknown" literal from where it
+/// stands: `'7'` into an int, `'t'` into a bool), and the root's
+/// result must fit it.
 /// `arloc` (the statement arena) backs the tree. `bindOrReply` adds
 /// the wire; pub for the unit tests, which have no connection to
 /// reply on.
 pub fn bind(
     arloc: std.mem.Allocator,
-    tbl: ?*const Table,
+    scope: Scope,
     expr: _parse.Expr,
     target: ?*const Column,
     params: pgwire.Params,
@@ -255,24 +308,22 @@ pub fn bind(
             .{ .param = _parse.paramDeclared(params, lit.param) }
         else
             .{ .value = try literalValue(arloc, lit, target, params) },
-        .column => |name| {
-            const t = tbl orelse return error.UndefinedColumn;
-            node.* = .{
-                .column = t.column(name) orelse return error.UndefinedColumn,
-            };
-        },
+        .column => |ref| node.* = .{ .column = try scope.resolve(ref) },
         // EXCLUDED.col in ON CONFLICT DO UPDATE SET: the proposed
         // row's cell, already of its column's type, bound as a
-        // constant. A SET with no proposed row (UPDATE) has no EXCLUDED.
+        // constant. A SET with no proposed row (UPDATE) has no
+        // EXCLUDED's columns are the INSERT's table's, the scope's
+        // one source: an INSERT never has a FROM list to search.
         .excluded => |name| {
             const cells = excluded orelse return error.UndefinedColumn;
-            const t = tbl orelse return error.UndefinedColumn;
+            if (scope.sources.len == 0) return error.UndefinedColumn;
+            const t = scope.sources[0].tbl;
             const col = t.column(name) orelse return error.UndefinedColumn;
             node.* = .{ .value = cells[col.pos] };
         },
         .binop => |b| {
-            const lhs = try bind(arloc, tbl, b.lhs.*, null, params, excluded);
-            const rhs = try bind(arloc, tbl, b.rhs.*, null, params, excluded);
+            const lhs = try bind(arloc, scope, b.lhs.*, null, params, excluded);
+            const rhs = try bind(arloc, scope, b.rhs.*, null, params, excluded);
             node.* = .{ .binop = .{
                 .op = b.op,
                 .lhs = lhs,
@@ -283,7 +334,7 @@ pub fn bind(
         .call => |call| {
             const args = try arloc.alloc(*const Node, call.args.len);
             for (call.args, args) |arg, *slot|
-                slot.* = try bind(arloc, tbl, arg, null, params, excluded);
+                slot.* = try bind(arloc, scope, arg, null, params, excluded);
             const tys = try arloc.alloc(?Type, args.len);
             for (args, tys) |arg, *t| t.* = arg.ty();
             node.* = .{ .call = .{
@@ -292,7 +343,13 @@ pub fn bind(
                 .ty = try call.func.resultType(tys),
             } };
         },
-        .cast => |cast| node.* = try bindCast(arloc, tbl, cast, params, excluded),
+        .cast => |cast| node.* = try bindCast(
+            arloc,
+            scope,
+            cast,
+            params,
+            excluded,
+        ),
     }
     if (target) |col| {
         if (!node.fits(col)) return error.TypeMismatch;
@@ -310,7 +367,7 @@ pub fn bind(
 /// CannotCast, PG's 42846.
 fn bindCast(
     arloc: std.mem.Allocator,
-    tbl: ?*const Table,
+    scope: Scope,
     cast: _parse.Expr.Cast,
     params: pgwire.Params,
     excluded: ?[]const Value,
@@ -337,7 +394,7 @@ fn bindCast(
         if (lit == .float and cast.ty.isInteger()) {
             const inner = try arloc.create(Node);
             inner.* = .{ .value = try literalValue(arloc, lit, null, params) };
-            const none: Row = .{ .scratch = arloc, .tbl = null, .item = null };
+            const none: Row = .{ .scratch = arloc };
             const v = castCell(arloc, .{ .expr = inner, .col = col }, none) catch |err|
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
@@ -359,7 +416,7 @@ fn bindCast(
         inner.* = .{ .value = v };
         return .{ .cast = .{ .expr = inner, .col = col } };
     }
-    const inner = try bind(arloc, tbl, cast.expr.*, null, params, excluded);
+    const inner = try bind(arloc, scope, cast.expr.*, null, params, excluded);
     if (inner.ty()) |from| {
         const ok = from.isString() or
             (from.isNumeric() and (cast.ty.isNumeric() or cast.ty.isString()));
@@ -510,13 +567,13 @@ fn resultType(op: Op, lhs: ?Type, rhs: ?Type) BindError!?Type {
 pub fn bindOrReply(
     state: *pgwire.ConnState,
     arloc: std.mem.Allocator,
-    tbl: *const Table,
+    scope: Scope,
     target: *const Column,
     expr: _parse.Expr,
     params: pgwire.Params,
     excluded: ?[]const Value,
 ) !?*const Node {
-    return bind(arloc, tbl, expr, target, params, excluded) catch |err| {
+    return bind(arloc, scope, expr, target, params, excluded) catch |err| {
         if (err == error.OutOfMemory) return err;
         try replyBindErr(state, arloc, err, target);
         return null;
@@ -538,6 +595,16 @@ pub fn replyBindErr(
             state,
             code.undefined_column,
             "column does not exist",
+        ),
+        error.AmbiguousColumn => try replyErrorCode(
+            state,
+            code.ambiguous_column,
+            "column reference is ambiguous",
+        ),
+        error.UndefinedTable => try replyErrorCode(
+            state,
+            code.undefined_table,
+            "missing FROM-clause entry for table",
         ),
         error.NumericOutOfRange => try replyErrorCode(
             state,

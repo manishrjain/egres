@@ -55,6 +55,9 @@ const Fixture = struct {
     db: sql.database.Database,
     arena: std.heap.ArenaAllocator,
     tbl: Table,
+    /// The scope's one source, over `tbl`; set by `ctx`, once the
+    /// fixture has its final address.
+    sources: [1]sql.scope.Source = undefined,
 
     fn setup(build: RowBuilder) !Fixture {
         return setupWith(build, false);
@@ -190,12 +193,14 @@ const Fixture = struct {
     }
 
     fn ctx(self: *Fixture, tx: *Txn, lock: bool) exec.ExecCtx {
+        self.sources = .{.{ .alias = "t", .tbl = &self.tbl, .slot = 0 }};
         return .{
             .arloc = self.arena.allocator(),
             .scratch = .init(self.arena.allocator()),
             .tx = tx,
             .tbl = &self.tbl,
             .table_id = tid,
+            .scope = .{ .sources = &self.sources },
             .lock = lock,
         };
     }
@@ -306,7 +311,8 @@ fn walkEgids(
     var out: std.ArrayList(u64) = .empty;
     while (try node.next(ctx, &b)) {
         var it = b.selected();
-        while (it.next()) |r| {
+        while (it.next()) |items| {
+            const r = &items[0];
             try out.append(a, sql.key.decodeEgid(r.key.primary).?);
         }
     }
@@ -314,7 +320,12 @@ fn walkEgids(
 }
 
 fn firstEgid(b: *const Batch) u64 {
-    return sql.key.decodeEgid(b.rows.items[0].key.primary).?;
+    return egidOf(b.row(0));
+}
+
+/// The egid of a row's first item.
+fn egidOf(items: []const zdb.kv.Item) u64 {
+    return sql.key.decodeEgid(items[0].key.primary).?;
 }
 
 /// Does `slice` lie inside the batch's own byte buffer?
@@ -343,7 +354,8 @@ test "sql.exec: Batch row cap, byte cap, growth only when empty" {
     try testing.expectEqual(cap0, b.bytes.capacity);
     var n: usize = 0;
     var it = b.selected();
-    while (it.next()) |r| : (n += 1) {
+    while (it.next()) |items| : (n += 1) {
+        const r = &items[0];
         try testing.expectEqual(n + 1, sql.key.decodeEgid(r.key.primary).?);
         try testing.expectEqualStrings("v", r.newest().value);
     }
@@ -351,7 +363,7 @@ test "sql.exec: Batch row cap, byte cap, growth only when empty" {
 
     // Byte cap: 1 KiB values fill the bytes long before 1024 rows; the
     // first row that does not fit is refused and the capacity is untouched.
-    b.reset();
+    try b.reset(1);
     try testing.expectEqual(@as(usize, 0), b.sel.count());
     const big = [_]u8{0xAB} ** 1024;
     n = 0;
@@ -365,24 +377,24 @@ test "sql.exec: Batch row cap, byte cap, growth only when empty" {
     // fit is refused too. reset() reopens.
     try testing.expect(b.full());
     try testing.expect(!try b.append(&tinyItem(&keys[0], "v"), .copy));
-    b.reset();
+    try b.reset(1);
     try testing.expect(!b.full());
 
     // .none copies the key only; .borrow copies the key only too and
     // keeps the value slice as given — the caller's storage, pinned.
     try testing.expect(try b.append(&tinyItem(&keys[0], &big), .none));
     try testing.expectEqual(@as(usize, 8), b.bytes.items.len);
-    try testing.expectEqualStrings("", b.rows.items[0].newest().value);
-    b.reset();
+    try testing.expectEqualStrings("", b.row(0)[0].newest().value);
+    try b.reset(1);
     try testing.expect(try b.append(&tinyItem(&keys[0], &big), .borrow));
     try testing.expectEqual(@as(usize, 8), b.bytes.items.len);
-    const kept = b.rows.items[0].newest().value;
+    const kept = b.row(0)[0].newest().value;
     try testing.expectEqual(@as([*]const u8, &big), kept.ptr);
     try testing.expectEqual(big.len, kept.len);
 
     // Borrowed bytes count against the cap as copied ones do: the
     // same number of 1 KiB rows fit, with only their keys in `bytes`.
-    b.reset();
+    try b.reset(1);
     n = 0;
     while (try b.append(&tinyItem(&keys[n], &big), .borrow)) n += 1;
     try testing.expectEqual(exec.byte_cap / (8 + big.len), n);
@@ -391,17 +403,17 @@ test "sql.exec: Batch row cap, byte cap, growth only when empty" {
     try testing.expect(b.full());
 
     // One oversized row is admitted into an EMPTY batch by growing.
-    b.reset();
+    try b.reset(1);
     const huge = try testing.allocator.alloc(u8, exec.byte_cap + 1);
     defer testing.allocator.free(huge);
     @memset(huge, 1);
     try testing.expect(try b.append(&tinyItem(&keys[0], huge), .copy));
     try testing.expectEqual(@as(usize, 1), b.numRows());
     try testing.expect(b.bytes.capacity > cap0);
-    try testing.expectEqualSlices(u8, huge, b.rows.items[0].newest().value);
+    try testing.expectEqualSlices(u8, huge, b.row(0)[0].newest().value);
 
     // Borrowed, it is admitted alone too, and the next row is refused.
-    b.reset();
+    try b.reset(1);
     try testing.expect(try b.append(&tinyItem(&keys[0], huge), .borrow));
     try testing.expectEqual(@as(usize, 1), b.numRows());
     try testing.expect(!try b.append(&tinyItem(&keys[1], "v"), .borrow));
@@ -480,7 +492,8 @@ test "sql.exec: seq_scan: full ascending batches; pred skips without copying" {
             if (batches < 2) try testing.expect(b.full());
             try testing.expectEqual(b.numRows(), b.sel.count());
             var it = b.selected();
-            while (it.next()) |r| : (total += 1) {
+            while (it.next()) |items| : (total += 1) {
+                const r = &items[0];
                 const egid = sql.key.decodeEgid(r.key.primary).?;
                 try testing.expect(egid > last);
                 last = egid;
@@ -508,7 +521,8 @@ test "sql.exec: seq_scan: full ascending batches; pred skips without copying" {
         while (try node.next(&ctx, &b)) {
             try testing.expectEqual(b.numRows() * 8, b.bytes.items.len);
             var it = b.selected();
-            while (it.next()) |r| : (total += 1) {
+            while (it.next()) |items| : (total += 1) {
+                const r = &items[0];
                 try testing.expect(!withinBytes(&b, r.newest().value));
                 const b_val = fx.tbl.parseCol(r, fx.col("b"));
                 try testing.expectEqualStrings("x", b_val.text);
@@ -576,7 +590,7 @@ test "sql.exec: seq_scan: borrowed values outlive the blocks the walk left" {
     var node = RowNode{ .seq_scan = .{} };
     defer node.deinit();
     try testing.expect(try node.next(&ctx, &b));
-    const per_row = 8 + b.rows.items[0].newest().value.len;
+    const per_row = 8 + b.row(0)[0].newest().value.len;
     try testing.expectEqual(exec.byte_cap / per_row, b.numRows());
     try testing.expectEqual(b.numRows() * 8, b.bytes.items.len);
     const pins = &node.seq_scan.cursor.?.pins;
@@ -585,7 +599,8 @@ test "sql.exec: seq_scan: borrowed values outlive the blocks the walk left" {
     var fills: usize = 1;
     while (true) {
         var it = b.selected();
-        while (it.next()) |r| {
+        while (it.next()) |items| {
+            const r = &items[0];
             try testing.expect(!withinBytes(&b, r.newest().value));
             seen += 1;
             try testing.expectEqual(seen, sql.key.decodeEgid(r.key.primary).?);
@@ -635,7 +650,7 @@ test "sql.exec: seq_scan: a row past the byte cap is a fill of its own" {
         try testing.expectEqual(@as(usize, 1), b.numRows());
         try testing.expectEqual(exec.byte_cap, b.bytes.capacity);
         var it = b.selected();
-        const r = it.next().?;
+        const r = &it.next().?[0];
         try testing.expectEqual(fills, sql.key.decodeEgid(r.key.primary).?);
         const b_val = fx.tbl.parseCol(r, fx.col("b"));
         try testing.expectEqual(exec.byte_cap + 1024, b_val.text.len);
@@ -699,7 +714,8 @@ test "sql.exec: fetch: no row locks of its own, held row across batches" {
         // 300 rows.
         try testing.expect(b.numRows() < 300);
         var it = b.selected();
-        while (it.next()) |r| : (total += 1) {
+        while (it.next()) |items| : (total += 1) {
+            const r = &items[0];
             const egid = sql.key.decodeEgid(r.key.primary).?;
             try testing.expect(egid > last);
             last = egid;
@@ -742,7 +758,8 @@ test "sql.exec: fetch: a bitmap wider than one chunk, with a residual" {
     var last: u64 = 0;
     while (try node.next(&ctx, &b)) {
         var it = b.selected();
-        while (it.next()) |r| : (total += 1) {
+        while (it.next()) |items| : (total += 1) {
+            const r = &items[0];
             const egid = sql.key.decodeEgid(r.key.primary).?;
             try testing.expect(egid > last);
             try testing.expect(egid % 2 == 1);
@@ -779,7 +796,8 @@ test "sql.exec: filter clears bits and copies nothing" {
         try testing.expectEqual(b.numRows() * 8, b.bytes.items.len);
         try testing.expect(b.sel.count() < b.numRows());
         var it = b.selected();
-        while (it.next()) |r| : (total += 1) {
+        while (it.next()) |items| : (total += 1) {
+            const r = &items[0];
             const b_val = fx.tbl.parseCol(r, fx.col("b"));
             try testing.expectEqualStrings("y", b_val.text);
         }
@@ -818,7 +836,7 @@ test "sql.exec: materialize: ascending arena copies, locks held, streams back" {
         try testing.expectEqual(Value{ .int4 = @intCast(egid) }, a_val);
     }
     // The copies outlive the batch: refill it and the rows still read.
-    b.reset();
+    try b.reset(1);
     const first = fx.tbl.parseCol(&rows[0], fx.col("a"));
     try testing.expectEqual(Value{ .int4 = 2 }, first);
 
@@ -832,7 +850,8 @@ test "sql.exec: materialize: ascending arena copies, locks held, streams back" {
     while (try node.next(&ctx, &b)) : (batches += 1) {
         try testing.expectEqual(@as(usize, 0), b.bytes.items.len);
         var it = b.selected();
-        while (it.next()) |r| : (total += 1) {
+        while (it.next()) |items| : (total += 1) {
+            const r = &items[0];
             const want = rows[total].key.primary.ptr;
             try testing.expectEqual(want, r.key.primary.ptr);
         }
@@ -975,8 +994,8 @@ test "sql.exec: sort under max_rows holds and returns the first rows only" {
     var b = try Batch.init(testing.allocator);
     defer b.deinit();
 
-    const on_a = sql.expr.Node{ .column = fx.col("a") };
-    const on_b = sql.expr.Node{ .column = fx.col("b") };
+    const on_a = sql.expr.Node{ .column = .{ .slot = 0, .col = fx.col("a") } };
+    const on_b = sql.expr.Node{ .column = .{ .slot = 0, .col = fx.col("b") } };
     const K = exec.SortKey;
     const b_asc = K{ .node = &on_b, .desc = false, .nulls_first = false };
     const a_desc = K{ .node = &on_a, .desc = true, .nulls_first = true };
@@ -994,8 +1013,8 @@ test "sql.exec: sort under max_rows holds and returns the first rows only" {
     try testing.expectEqual(@as(usize, 5), b.sel.count());
     var it = b.selected();
     var want: u64 = 2;
-    while (it.next()) |r| : (want += 2)
-        try testing.expectEqual(want, sql.key.decodeEgid(r.key.primary).?);
+    while (it.next()) |items| : (want += 2)
+        try testing.expectEqual(want, egidOf(items));
     try testing.expect(!try ties.next(&ctx, &b));
 
     // ORDER BY b, a DESC with LIMIT 3 OFFSET 4: the rows that win
@@ -1011,8 +1030,8 @@ test "sql.exec: sort under max_rows holds and returns the first rows only" {
     try testing.expectEqual(@as(usize, 7), b.sel.count());
     it = b.selected();
     want = 2500;
-    while (it.next()) |r| : (want -= 2)
-        try testing.expectEqual(want, sql.key.decodeEgid(r.key.primary).?);
+    while (it.next()) |items| : (want -= 2)
+        try testing.expectEqual(want, egidOf(items));
 
     // A max_rows past the table is the whole sort; LIMIT 0 reads nothing.
     var scan3 = RowNode{ .seq_scan = .{} };
@@ -1026,8 +1045,8 @@ test "sql.exec: sort under max_rows holds and returns the first rows only" {
     want = 2500;
     while (try all.next(&ctx, &b)) {
         it = b.selected();
-        while (it.next()) |r| : (want -= 1)
-            try testing.expectEqual(want, sql.key.decodeEgid(r.key.primary).?);
+        while (it.next()) |items| : (want -= 1)
+            try testing.expectEqual(want, egidOf(items));
         total += b.sel.count();
     }
     try testing.expectEqual(@as(usize, 2500), total);
@@ -1178,4 +1197,45 @@ test "sql.exec: fetch over an index walk: key order, pending ops merged" {
         &.{ 1, 6, 2, 8 },
         try walkEgids(a, &ctx, .{ .range = from10, .dir = .reverse }),
     );
+}
+
+test "sql.exec: Batch rows of two slots, one left absent" {
+    var b = try Batch.init(testing.allocator);
+    defer b.deinit();
+    const k1 = sql.key.encodeEgid(1);
+    const k2 = sql.key.encodeEgid(2);
+    const one = itemOf(&k1, "a");
+    const two = itemOf(&k2, "b");
+    // (1, 2) matched; 1 again with nothing on the other side.
+    const rows = [_]zdb.kv.Item{ one, two, one, sql.expr.Row.absent };
+
+    try b.reset(2);
+    try testing.expectEqual(@as(usize, 4), b.appendRefs(&rows));
+    try testing.expectEqual(@as(usize, 2), b.numRows());
+    var it = b.selected();
+    const first = it.next().?;
+    try testing.expectEqual(@as(usize, 2), first.len);
+    try testing.expectEqual(@as(u64, 1), egidOf(first));
+    try testing.expectEqual(@as(u64, 2), egidOf(first[1..]));
+    const second = it.next().?;
+    try testing.expect(sql.expr.Row.present(&second[0]));
+    try testing.expect(!sql.expr.Row.present(&second[1]));
+    try testing.expect(it.next() == null);
+    try testing.expectEqualSlices(zdb.kv.Item, &rows, b.row(0).ptr[0..4]);
+
+    // The row limit bounds rows, not items, and a narrower reset keeps
+    // the wider capacity.
+    b.row_limit = 1;
+    try b.reset(2);
+    try testing.expectEqual(@as(usize, 2), b.appendRefs(&rows));
+    try testing.expectEqual(@as(usize, 1), b.numRows());
+    try b.reset(1);
+    try testing.expect(b.items.capacity >= 2 * exec.row_cap);
+}
+
+fn itemOf(key: *const [8]u8, value: String) zdb.kv.Item {
+    return .{
+        .key = .{ .namespace = 1, .table_id = tid, .primary = key },
+        .versions = .{ .one = .{ .ts = 1, .meta = .raw, .value = value } },
+    };
 }

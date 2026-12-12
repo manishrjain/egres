@@ -82,6 +82,17 @@ expect "EXPLAIN prints a LIMIT" "Limit 1" q "EXPLAIN SELECT * FROM t LIMIT 1;"
 expect "EXPLAIN ANALYZE is refused" "not supported" q "EXPLAIN ANALYZE SELECT * FROM t;"
 expect "EXPLAIN leaves the table alone" "(2 rows)" q "SELECT * FROM t;"
 
+# --- qualified names and aliases ------------------------------------------
+expect "qualified column" "b" v "SELECT t.name FROM t WHERE t.id = 2;"
+expect "alias resolves" "b" v "SELECT x.name FROM t AS x WHERE x.id = 2;"
+expect "alias hides the table name" "missing FROM-clause entry" q "SELECT t.name FROM t AS x WHERE x.id = 2;"
+expect "unknown qualifier" "missing FROM-clause entry" q "SELECT y.name FROM t;"
+expect "UPDATE under an alias" "UPDATE 1" q "UPDATE t AS x SET name = 'bb' WHERE x.id = 2;"
+expect "UPDATE under an alias took" "bb" v "SELECT name FROM t WHERE id = 2;"
+expect "UPDATE back" "UPDATE 1" q "UPDATE t AS x SET name = 'b' WHERE x.name = 'bb';"
+expect "a join is refused for now" "joins are not supported yet" q "SELECT * FROM t JOIN t u ON t.id = u.id;"
+expect "EXPLAIN of a join is refused for now" "joins are not supported yet" q "EXPLAIN SELECT * FROM t, t u;"
+
 # --- boolean WHERE: AND / OR / NOT, precedence, egid conjunct --------------
 expect "AND" "a" v "SELECT name FROM t WHERE id = 1 AND name = 'a';"
 expect "AND no match" "(0 rows)" q "SELECT name FROM t WHERE id = 1 AND name = 'b';"

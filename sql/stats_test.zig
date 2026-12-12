@@ -467,7 +467,7 @@ test "sql.stats: a plan's rows estimate off the merged statistics" {
         .ty = .int4,
         .pkey_position = null,
     };
-    const a_node = sql.expr.Node{ .column = &col_a };
+    const a_node = sql.expr.Node{ .column = .{ .slot = 0, .col = &col_a } };
     const three = sql.expr.Node{ .value = .{ .int4 = 3 } };
     const eq = sql.pred.Pred{ .cmp = .{ .lhs = &a_node, .rhs = &three } };
     const eq_rows = try sql.estimate.rows(arloc, &tbl, &m, &eq);
@@ -481,7 +481,7 @@ test "sql.stats: a plan's rows estimate off the merged statistics" {
         .ty = .int8,
         .pkey_position = null,
     };
-    const c_node = sql.expr.Node{ .column = &col_c };
+    const c_node = sql.expr.Node{ .column = .{ .slot = 0, .col = &col_c } };
     const nulls = sql.pred.Pred{
         .is_null = .{ .expr = &c_node, .negate = false },
     };

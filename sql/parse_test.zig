@@ -497,7 +497,7 @@ test "sql.parse: SELECT parses projection, table, and an equality filter" {
 
     // Star, no filter.
     const s1 = try parse.statement(alloc, "SELECT * FROM t;");
-    try testing.expectEqualStrings("t", s1.select.table);
+    try testing.expectEqualStrings("t", s1.select.from.sole().?.table);
     try testing.expect(s1.select.projection == .star);
     try testing.expect(s1.select.where == null);
 
@@ -506,16 +506,16 @@ test "sql.parse: SELECT parses projection, table, and an equality filter" {
     try testing.expect(s2.select.projection == .targets);
     const targets = s2.select.projection.targets;
     try testing.expectEqual(@as(usize, 2), targets.len);
-    try testing.expectEqualStrings("egid", targets[0].expr.column);
+    try testing.expectEqualStrings("egid", targets[0].expr.column.name);
     try testing.expectEqualStrings("egid", targets[0].name);
-    try testing.expectEqualStrings("name", targets[1].expr.column);
+    try testing.expectEqualStrings("name", targets[1].expr.column.name);
     const f = s2.select.where.?.cmp;
-    try testing.expectEqualStrings("id", f.lhs.column);
+    try testing.expectEqualStrings("id", f.lhs.column.name);
     try testing.expectEqual(@as(i64, 5), f.rhs.literal.int);
 
     // count(*): its own projection kind; WHERE and LIMIT parse as usual.
     const c1 = try parse.statement(alloc, "SELECT count(*) FROM t;");
-    try testing.expectEqualStrings("t", c1.select.table);
+    try testing.expectEqualStrings("t", c1.select.from.sole().?.table);
     try testing.expect(c1.select.projection == .count_star);
     try testing.expect(c1.select.where == null);
     const c2 = try parse.statement(
@@ -523,7 +523,7 @@ test "sql.parse: SELECT parses projection, table, and an equality filter" {
         "select COUNT(*) from t where id = 5 limit 0;",
     );
     try testing.expect(c2.select.projection == .count_star);
-    try testing.expectEqualStrings("id", c2.select.where.?.cmp.lhs.column);
+    try testing.expectEqualStrings("id", c2.select.where.?.cmp.lhs.column.name);
     try testing.expectEqual(@as(?usize, 0), c2.select.limit);
 }
 
@@ -538,21 +538,21 @@ test "sql.parse: WHERE parses AND / OR / NOT and IS [NOT] NULL" {
     const s1 = try parse.statement(alloc, "SELECT * FROM t WHERE a = 1 AND b = 2 AND c = 3;");
     const and3 = s1.select.where.?.and_;
     try testing.expectEqual(@as(usize, 3), and3.len);
-    try testing.expectEqualStrings("a", and3[0].cmp.lhs.column);
-    try testing.expectEqualStrings("b", and3[1].cmp.lhs.column);
-    try testing.expectEqualStrings("c", and3[2].cmp.lhs.column);
+    try testing.expectEqualStrings("a", and3[0].cmp.lhs.column.name);
+    try testing.expectEqualStrings("b", and3[1].cmp.lhs.column.name);
+    try testing.expectEqualStrings("c", and3[2].cmp.lhs.column.name);
     try testing.expectEqual(@as(i64, 3), and3[2].cmp.rhs.literal.int);
 
     // Nesting, parentheses, NOT — shared by DELETE.
     const d = try parse.statement(alloc, "DELETE FROM t WHERE a = 1 OR (b = 2 AND NOT c = 'x');");
     const or2 = d.delete.where.?.or_;
     try testing.expectEqual(@as(usize, 2), or2.len);
-    try testing.expectEqualStrings("a", or2[0].cmp.lhs.column);
+    try testing.expectEqualStrings("a", or2[0].cmp.lhs.column.name);
     const and2 = or2[1].and_;
     try testing.expectEqual(@as(usize, 2), and2.len);
-    try testing.expectEqualStrings("b", and2[0].cmp.lhs.column);
+    try testing.expectEqualStrings("b", and2[0].cmp.lhs.column.name);
     const inner = and2[1].not.*;
-    try testing.expectEqualStrings("c", inner.cmp.lhs.column);
+    try testing.expectEqualStrings("c", inner.cmp.lhs.column.name);
     try testing.expectEqualStrings("x", inner.cmp.rhs.literal.str);
 
     // SQL precedence: AND binds tighter than OR.
@@ -564,12 +564,15 @@ test "sql.parse: WHERE parses AND / OR / NOT and IS [NOT] NULL" {
 
     // IS NULL / IS NOT NULL — shared by UPDATE.
     const upd1 = try parse.statement(alloc, "UPDATE t SET a = 1 WHERE b IS NULL;");
-    try testing.expectEqualStrings("b", upd1.update.where.?.is_null.expr.column);
+    try testing.expectEqualStrings(
+        "b",
+        upd1.update.where.?.is_null.expr.column.name,
+    );
     try testing.expect(!upd1.update.where.?.is_null.negate);
     const upd2 = try parse.statement(alloc, "UPDATE t SET a = 1 WHERE b IS NOT NULL AND c = 1;");
     const upd2_and = upd2.update.where.?.and_;
     try testing.expect(upd2_and[0].is_null.negate);
-    try testing.expectEqualStrings("c", upd2_and[1].cmp.lhs.column);
+    try testing.expectEqualStrings("c", upd2_and[1].cmp.lhs.column.name);
 
     // Rejections anywhere in the tree surface the leaf's reason.
     const cases = [_]struct { sql: String, needle: String }{
@@ -594,7 +597,7 @@ test "sql.parse: IN and BETWEEN are ORs and ANDs of comparisons" {
     const in = try parse.statement(alloc, "SELECT * FROM t WHERE a IN (1, 2);");
     const in_or = in.select.where.?.or_;
     try testing.expectEqual(@as(usize, 2), in_or.len);
-    try testing.expectEqualStrings("a", in_or[0].cmp.lhs.column);
+    try testing.expectEqualStrings("a", in_or[0].cmp.lhs.column.name);
     try testing.expectEqual(parse.CmpOp.eq, in_or[0].cmp.op);
     try testing.expectEqual(@as(i64, 1), in_or[0].cmp.rhs.literal.int);
     try testing.expectEqual(@as(i64, 2), in_or[1].cmp.rhs.literal.int);
@@ -605,7 +608,7 @@ test "sql.parse: IN and BETWEEN are ORs and ANDs of comparisons" {
     // A column in the list goes left in its own comparison.
     const col_in = try parse.statement(alloc, "SELECT * FROM t WHERE 1 IN (a, 2);");
     const col_or = col_in.select.where.?.or_;
-    try testing.expectEqualStrings("a", col_or[0].cmp.lhs.column);
+    try testing.expectEqualStrings("a", col_or[0].cmp.lhs.column.name);
     try testing.expectEqual(@as(i64, 1), col_or[0].cmp.rhs.literal.int);
     try testing.expectEqual(@as(i64, 1), col_or[1].cmp.lhs.literal.int);
 
@@ -620,7 +623,7 @@ test "sql.parse: IN and BETWEEN are ORs and ANDs of comparisons" {
     const not_bt_or = not_bt.select.where.?.or_;
     try testing.expectEqual(parse.CmpOp.lt, not_bt_or[0].cmp.op);
     try testing.expectEqual(parse.CmpOp.gt, not_bt_or[1].cmp.op);
-    try testing.expectEqualStrings("a", not_bt_or[1].cmp.lhs.column);
+    try testing.expectEqualStrings("a", not_bt_or[1].cmp.lhs.column.name);
 }
 
 test "sql.parse: IS DISTINCT FROM, IS TRUE and a bare boolean column" {
@@ -632,7 +635,7 @@ test "sql.parse: IS DISTINCT FROM, IS TRUE and a bare boolean column" {
     try testing.expectEqual(parse.CmpOp.differs, d.select.where.?.cmp.op);
     const nd = try parse.statement(alloc, "SELECT * FROM t WHERE NULL IS NOT DISTINCT FROM a;");
     try testing.expectEqual(parse.CmpOp.same, nd.select.where.?.cmp.op);
-    try testing.expectEqualStrings("a", nd.select.where.?.cmp.lhs.column);
+    try testing.expectEqualStrings("a", nd.select.where.?.cmp.lhs.column.name);
     try testing.expect(nd.select.where.?.cmp.rhs.literal == .null_value);
 
     const cases = [_]struct { sql: String, is: parse.Where.BoolIs, negate: bool }{
@@ -646,17 +649,23 @@ test "sql.parse: IS DISTINCT FROM, IS TRUE and a bare boolean column" {
     for (cases) |case| {
         const stmt = try parse.statement(alloc, case.sql);
         const bt = stmt.select.where.?.bool_test;
-        try testing.expectEqualStrings("b", bt.expr.column);
+        try testing.expectEqualStrings("b", bt.expr.column.name);
         try testing.expectEqual(case.is, bt.is);
         try testing.expectEqual(case.negate, bt.negate);
     }
 
     // WHERE b is b = true; NOT b wraps it.
     const bare = try parse.statement(alloc, "SELECT * FROM t WHERE b;");
-    try testing.expectEqualStrings("b", bare.select.where.?.cmp.lhs.column);
+    try testing.expectEqualStrings(
+        "b",
+        bare.select.where.?.cmp.lhs.column.name,
+    );
     try testing.expect(bare.select.where.?.cmp.rhs.literal.bool_);
     const not_bare = try parse.statement(alloc, "SELECT * FROM t WHERE a = 1 AND NOT b;");
-    try testing.expectEqualStrings("b", not_bare.select.where.?.and_[1].not.cmp.lhs.column);
+    try testing.expectEqualStrings(
+        "b",
+        not_bare.select.where.?.and_[1].not.cmp.lhs.column.name,
+    );
 }
 
 test "sql.parse: ORDER BY keys, ordinals, output names and OFFSET" {
@@ -673,7 +682,7 @@ test "sql.parse: ORDER BY keys, ordinals, output names and OFFSET" {
     );
     const keys = s.select.order_by;
     try testing.expectEqual(@as(usize, 4), keys.len);
-    try testing.expectEqualStrings("a", keys[0].expr.column);
+    try testing.expectEqualStrings("a", keys[0].expr.column.name);
     try testing.expect(!keys[0].desc and !keys[0].nulls_first);
     try testing.expect(keys[1].desc and keys[1].nulls_first);
     try testing.expect(!keys[2].desc and keys[2].nulls_first);
@@ -689,8 +698,8 @@ test "sql.parse: ORDER BY keys, ordinals, output names and OFFSET" {
     );
     const rk = r.select.order_by;
     try testing.expect(rk[0].expr == .binop);
-    try testing.expectEqualStrings("b", rk[1].expr.column);
-    try testing.expectEqualStrings("c", rk[2].expr.column);
+    try testing.expectEqualStrings("b", rk[1].expr.column.name);
+    try testing.expectEqualStrings("c", rk[2].expr.column.name);
     try testing.expectEqual(@as(u16, 1), rk[3].expr.binop.rhs.literal.param);
     try testing.expectEqual(@as(u16, 1), r.select.param_count);
 
@@ -750,7 +759,9 @@ test "sql.parse: SELECT rejections carry a reason" {
         .{ .sql = "SELECT * FROM t LIMIT 1.5;", .needle = "integer literal" },
         // FETCH ... WITH TIES is refused too, but the vendored grammar
         // already rejects the syntax, so it cannot be reached here.
-        .{ .sql = "SELECT * FROM a, b;", .needle = "one table" },
+        .{ .sql = "SELECT * FROM (SELECT 1) s;", .needle = "only tables" },
+        .{ .sql = "SELECT * FROM t x(c);", .needle = "column aliases" },
+        .{ .sql = "SELECT s.t.a FROM t;", .needle = "column reference" },
         .{ .sql = "SELECT count(id) FROM t;", .needle = "count(*)" },
         .{ .sql = "SELECT sum(id) FROM t;", .needle = "count(*)" },
         .{ .sql = "SELECT count(DISTINCT id) FROM t;", .needle = "count(*)" },
@@ -814,7 +825,7 @@ test "sql.parse: SELECT without FROM is a row of expressions" {
     try testing.expectEqual(parse.Expr.Op.add, t3[0].expr.binop.op);
     try testing.expectEqualStrings("?column?", t3[0].name);
     try testing.expectEqualStrings("abs", t3[1].name);
-    try testing.expectEqualStrings("a", t3[2].expr.column);
+    try testing.expectEqualStrings("a", t3[2].expr.column.name);
     try testing.expectEqualStrings("t", t3[3].name);
     try testing.expectEqual(2, s3.select_row.param_count);
     try testing.expectEqual(2, s3.paramCount());
@@ -922,20 +933,20 @@ test "sql.parse: DELETE parses table and the optional equality filter" {
     // WHERE on a payload column.
     const d2 = try parse.statement(alloc, "DELETE FROM t WHERE id = 5;");
     const f2 = d2.delete.where.?.cmp;
-    try testing.expectEqualStrings("id", f2.lhs.column);
+    try testing.expectEqualStrings("id", f2.lhs.column.name);
     try testing.expectEqual(@as(i64, 5), f2.rhs.literal.int);
 
     // WHERE on the egid pseudo-column parses as a plain column filter.
     const d3 = try parse.statement(alloc, "DELETE FROM t WHERE egid = 3;");
     const f3 = d3.delete.where.?.cmp;
-    try testing.expectEqualStrings("egid", f3.lhs.column);
+    try testing.expectEqualStrings("egid", f3.lhs.column.name);
     try testing.expectEqual(@as(i64, 3), f3.rhs.literal.int);
 
     // Qualified name keeps the last part; string literal.
     const d4 = try parse.statement(alloc, "DELETE FROM public.t WHERE name = 'x';");
     try testing.expectEqualStrings("t", d4.delete.table);
     const f4 = d4.delete.where.?.cmp;
-    try testing.expectEqualStrings("name", f4.lhs.column);
+    try testing.expectEqualStrings("name", f4.lhs.column.name);
     try testing.expectEqualStrings("x", f4.rhs.literal.str);
 }
 
@@ -986,12 +997,15 @@ test "sql.parse: UPDATE parses table, SET list, and the optional filter" {
     const up2 = try parse.statement(alloc, "UPDATE t SET a = 0 WHERE id = 7;");
     try testing.expectEqual(@as(i64, 0), up2.update.sets[0].value.literal.int);
     const f2 = up2.update.where.?.cmp;
-    try testing.expectEqualStrings("id", f2.lhs.column);
+    try testing.expectEqualStrings("id", f2.lhs.column.name);
     try testing.expectEqual(@as(i64, 7), f2.rhs.literal.int);
 
     // WHERE on the egid pseudo-column parses as a plain column filter.
     const up3 = try parse.statement(alloc, "UPDATE t SET a = 1 WHERE egid = 3;");
-    try testing.expectEqualStrings("egid", up3.update.where.?.cmp.lhs.column);
+    try testing.expectEqualStrings(
+        "egid",
+        up3.update.where.?.cmp.lhs.column.name,
+    );
 }
 
 /// The first SET value of an UPDATE that must parse.
@@ -1010,7 +1024,7 @@ test "sql.parse: SET expressions keep the grammar's operator tree" {
     // `a + 1`: an operator over a column and a literal.
     const s1 = try setValue(arloc, "UPDATE t SET a = a + 1;");
     try testing.expectEqual(Op.add, s1.binop.op);
-    try testing.expectEqualStrings("a", s1.binop.lhs.column);
+    try testing.expectEqualStrings("a", s1.binop.lhs.column.name);
     try testing.expectEqual(@as(i64, 1), s1.binop.rhs.literal.int);
 
     // Precedence and parentheses are the tree's shape: `a * 2 + 1` is
@@ -1018,7 +1032,7 @@ test "sql.parse: SET expressions keep the grammar's operator tree" {
     const s2 = try setValue(arloc, "UPDATE t SET a = a * 2 + 1;");
     try testing.expectEqual(Op.add, s2.binop.op);
     try testing.expectEqual(Op.mul, s2.binop.lhs.binop.op);
-    try testing.expectEqualStrings("a", s2.binop.lhs.binop.lhs.column);
+    try testing.expectEqualStrings("a", s2.binop.lhs.binop.lhs.column.name);
     try testing.expectEqual(@as(i64, 2), s2.binop.lhs.binop.rhs.literal.int);
     try testing.expectEqual(@as(i64, 1), s2.binop.rhs.literal.int);
     const s3 = try setValue(arloc, "UPDATE t SET a = (a + 1) * 2;");
@@ -1032,19 +1046,19 @@ test "sql.parse: SET expressions keep the grammar's operator tree" {
     const s4 = try setValue(arloc, "UPDATE t SET a = -a;");
     try testing.expectEqual(Op.sub, s4.binop.op);
     try testing.expectEqual(@as(i64, 0), s4.binop.lhs.literal.int);
-    try testing.expectEqualStrings("a", s4.binop.rhs.column);
+    try testing.expectEqualStrings("a", s4.binop.rhs.column.name);
     const s5 = try setValue(arloc, "UPDATE t SET a = -1;");
     try testing.expectEqual(@as(i64, -1), s5.literal.int);
     const s6 = try setValue(arloc, "UPDATE t SET a = a - -1;");
     try testing.expectEqual(Op.sub, s6.binop.op);
     try testing.expectEqual(@as(i64, -1), s6.binop.rhs.literal.int);
     const s7 = try setValue(arloc, "UPDATE t SET a = +a;");
-    try testing.expectEqualStrings("a", s7.column);
+    try testing.expectEqualStrings("a", s7.column.name);
 
     // A bare column; `/` and `%` at one precedence level, left to
     // right; a float literal stays text.
     const s8 = try setValue(arloc, "UPDATE t SET a = b;");
-    try testing.expectEqualStrings("b", s8.column);
+    try testing.expectEqualStrings("b", s8.column.name);
     const s9 = try setValue(arloc, "UPDATE t SET a = a / 2 % 1.5;");
     try testing.expectEqual(Op.mod, s9.binop.op);
     try testing.expectEqual(Op.div, s9.binop.lhs.binop.op);
@@ -1058,7 +1072,7 @@ test "sql.parse: SET expressions keep the grammar's operator tree" {
     const inner = s10.binop.lhs.binop;
     try testing.expectEqual(Op.concat, inner.op);
     try testing.expectEqualStrings("p", inner.lhs.literal.str);
-    try testing.expectEqualStrings("b", inner.rhs.column);
+    try testing.expectEqualStrings("b", inner.rhs.column.name);
 }
 
 test "sql.parse: transaction statements parse; two-phase commit is rejected" {
@@ -1373,7 +1387,7 @@ test "sql.parse: WHERE comparisons carry their operator, the column left" {
             .update => |u| u.where.?,
             else => unreachable,
         };
-        try testing.expectEqualStrings("a", where.cmp.lhs.column);
+        try testing.expectEqualStrings("a", where.cmp.lhs.column.name);
         try testing.expectEqual(case.op, where.cmp.op);
         try testing.expectEqual(case.int, where.cmp.rhs.literal.int);
     }
@@ -1402,7 +1416,7 @@ test "sql.parse: CONCAT and COALESCE in SET are calls over SET values" {
     const concat = up.update.sets[0].value.call;
     try testing.expectEqualStrings("concat", concat.func.name);
     try testing.expectEqual(@as(usize, 3), concat.args.len);
-    try testing.expectEqualStrings("val", concat.args[0].column);
+    try testing.expectEqualStrings("val", concat.args[0].column.name);
     try testing.expectEqualStrings(",", concat.args[1].literal.str);
     try testing.expectEqual(@as(u16, 1), concat.args[2].literal.param);
     const plus = up.update.sets[1].value.binop;
@@ -1475,7 +1489,7 @@ test "sql.parse: RETURNING is a projection on INSERT, UPDATE and DELETE" {
     const targets = ins.insert.returning.?.targets;
     try testing.expectEqual(@as(usize, 2), targets.len);
     try testing.expectEqualStrings("id", targets[0].name);
-    try testing.expectEqualStrings("id", targets[0].expr.column);
+    try testing.expectEqualStrings("id", targets[0].expr.column.name);
     try testing.expectEqualStrings("loud", targets[1].name);
     try testing.expect(targets[1].expr == .binop);
     try testing.expectEqual(@as(u16, 1), ins.insert.param_count);
@@ -1536,11 +1550,11 @@ test "sql.parse: INSERT ... ON CONFLICT names the column and the action" {
     try testing.expectEqual(@as(usize, 2), sets.len);
     try testing.expectEqualStrings("val", sets[0].column);
     const call = sets[0].value.call;
-    try testing.expectEqualStrings("val", call.args[0].column);
+    try testing.expectEqualStrings("val", call.args[0].column.name);
     try testing.expectEqualStrings("val", call.args[2].excluded);
     try testing.expectEqualStrings("sk", sets[1].value.excluded);
     const where = u.action.update.where.?.cmp;
-    try testing.expectEqualStrings("sk", where.lhs.column);
+    try testing.expectEqualStrings("sk", where.lhs.column.name);
     try testing.expectEqual(@as(u16, 4), where.rhs.literal.param);
     try testing.expectEqual(@as(u16, 4), up.insert.param_count);
 
@@ -1606,14 +1620,14 @@ test "sql.parse: expressions stand in SELECT targets and on both WHERE sides" {
     const terms = stmt.select.where.?.and_;
     try testing.expectEqual(@as(usize, 4), terms.len);
     // The bare column went left and the operator turned with it.
-    try testing.expectEqualStrings("id", terms[0].cmp.lhs.column);
+    try testing.expectEqualStrings("id", terms[0].cmp.lhs.column.name);
     try testing.expectEqual(parse.CmpOp.lt, terms[0].cmp.op);
     try testing.expectEqualStrings("length", terms[0].cmp.rhs.call.func.name);
     // Two constants, two columns: nothing to turn.
     try testing.expectEqual(@as(i64, 5), terms[1].cmp.lhs.literal.int);
     try testing.expectEqual(parse.CmpOp.gt, terms[1].cmp.op);
-    try testing.expectEqualStrings("a", terms[2].cmp.lhs.column);
-    try testing.expectEqualStrings("b", terms[2].cmp.rhs.column);
+    try testing.expectEqualStrings("a", terms[2].cmp.lhs.column.name);
+    try testing.expectEqualStrings("b", terms[2].cmp.rhs.column.name);
     try testing.expectEqualStrings("nullif", terms[3].is_null.expr.call.func.name);
     try testing.expect(!terms[3].is_null.negate);
 }
@@ -1694,4 +1708,123 @@ test "sql.parse: a WHERE or expression nested past the budget is refused" {
         "1",                 try repeat(alloc, ")", fine),
     });
     try testing.expect((try parse.statement(alloc, sums)) == .update);
+}
+
+test "sql.parse: FROM is a tree of tables and joins" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // INNER with ON: the condition's columns keep their qualifiers.
+    const inner = try sql.parse.statement(
+        a,
+        "SELECT * FROM a JOIN b ON a.x = b.y WHERE a.z = 1;",
+    );
+    const j = inner.select.from.join;
+    try testing.expectEqual(sql.parse.JoinKind.inner, j.kind);
+    try testing.expectEqualStrings("a", j.left.source.table);
+    try testing.expectEqualStrings("b", j.right.source.table);
+    const on = j.cond.on.cmp;
+    try testing.expectEqualStrings("a", on.lhs.column.qualifier.?);
+    try testing.expectEqualStrings("x", on.lhs.column.name);
+    try testing.expectEqualStrings("b", on.rhs.column.qualifier.?);
+    try testing.expectEqualStrings("y", on.rhs.column.name);
+    const where = inner.select.where.?.cmp.lhs.column;
+    try testing.expectEqualStrings("a", where.qualifier.?);
+    try testing.expectEqualStrings("z", where.name);
+    try testing.expect(inner.select.from.sole() == null);
+
+    // RIGHT is LEFT with the sides swapped; USING keeps its names.
+    const right = try sql.parse.statement(
+        a,
+        "SELECT * FROM a RIGHT JOIN b USING (k, m);",
+    );
+    const rj = right.select.from.join;
+    try testing.expectEqual(sql.parse.JoinKind.left, rj.kind);
+    try testing.expectEqualStrings("b", rj.left.source.table);
+    try testing.expectEqualStrings("a", rj.right.source.table);
+    try testing.expectEqual(@as(usize, 2), rj.cond.using.len);
+    try testing.expectEqualStrings("k", rj.cond.using[0]);
+    try testing.expectEqualStrings("m", rj.cond.using[1]);
+
+    // LEFT, FULL, NATURAL, CROSS, and the comma list as CROSS.
+    const Kind = sql.parse.JoinKind;
+    const kinds = [_]struct { sql: String, kind: Kind }{
+        .{ .sql = "SELECT * FROM a LEFT JOIN b ON a.x = b.x;", .kind = .left },
+        .{ .sql = "SELECT * FROM a FULL JOIN b ON a.x = b.x;", .kind = .full },
+        .{ .sql = "SELECT * FROM a CROSS JOIN b;", .kind = .cross },
+    };
+    for (kinds) |case| {
+        const stmt = try sql.parse.statement(a, case.sql);
+        try testing.expectEqual(case.kind, stmt.select.from.join.kind);
+    }
+    const natural = try sql.parse.statement(
+        a,
+        "SELECT * FROM a NATURAL JOIN b;",
+    );
+    try testing.expect(natural.select.from.join.cond == .natural);
+    const cross = try sql.parse.statement(a, "SELECT * FROM a CROSS JOIN b;");
+    try testing.expect(cross.select.from.join.cond == .none);
+    const comma = try sql.parse.statement(a, "SELECT * FROM a, b c, d;");
+    const outer = comma.select.from.join;
+    try testing.expectEqual(sql.parse.JoinKind.cross, outer.kind);
+    try testing.expectEqualStrings("d", outer.right.source.table);
+    try testing.expectEqual(sql.parse.JoinKind.cross, outer.left.join.kind);
+    try testing.expectEqualStrings("c", outer.left.join.right.source.alias.?);
+
+    // Aliases, with and without AS; a nested join on the left.
+    const aliased = try sql.parse.statement(
+        a,
+        "SELECT * FROM (a AS x JOIN b y ON x.i = y.i) JOIN c ON y.j = c.j;",
+    );
+    const top = aliased.select.from.join;
+    try testing.expectEqualStrings("c", top.right.source.table);
+    const nested = top.left.join;
+    try testing.expectEqualStrings("x", nested.left.source.alias.?);
+    try testing.expectEqualStrings("x", nested.left.source.name());
+    try testing.expectEqualStrings("y", nested.right.source.alias.?);
+    var all: std.ArrayList(sql.parse.Source) = .empty;
+    try aliased.select.from.sources(a, &all);
+    try testing.expectEqual(@as(usize, 3), all.items.len);
+    try testing.expectEqualStrings("a", all.items[0].table);
+    try testing.expectEqualStrings("b", all.items[1].table);
+    try testing.expectEqualStrings("c", all.items[2].table);
+
+    // One table stays the sole source, qualifier or not.
+    const one = try sql.parse.statement(
+        a,
+        "SELECT t.a FROM t AS u WHERE u.b = 1;",
+    );
+    const src = one.select.from.sole().?;
+    try testing.expectEqualStrings("t", src.table);
+    try testing.expectEqualStrings("u", src.alias.?);
+    const target = one.select.projection.targets[0].expr.column;
+    try testing.expectEqualStrings("t", target.qualifier.?);
+    const where_col = one.select.where.?.cmp.lhs.column;
+    try testing.expectEqualStrings("u", where_col.qualifier.?);
+    const plain = try sql.parse.statement(a, "SELECT a FROM t;");
+    const bare_col = plain.select.projection.targets[0].expr.column;
+    try testing.expect(bare_col.qualifier == null);
+}
+
+test "sql.parse: INSERT, UPDATE and DELETE keep their table alias" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const ins = try sql.parse.statement(
+        a,
+        "INSERT INTO t AS x VALUES (1) ON CONFLICT (id) DO UPDATE " ++
+            "SET v = x.v WHERE x.id = 1;",
+    );
+    try testing.expectEqualStrings("t", ins.insert.table);
+    try testing.expectEqualStrings("x", ins.insert.alias.?);
+    const up = try sql.parse.statement(a, "UPDATE t AS x SET a = x.a + 1;");
+    try testing.expectEqualStrings("x", up.update.alias.?);
+    const del = try sql.parse.statement(a, "DELETE FROM t x WHERE x.a = 1;");
+    try testing.expectEqualStrings("x", del.delete.alias.?);
+    const del_col = del.delete.where.?.cmp.lhs.column;
+    try testing.expectEqualStrings("x", del_col.qualifier.?);
+    const plain = try sql.parse.statement(a, "DELETE FROM t;");
+    try testing.expect(plain.delete.alias == null);
 }

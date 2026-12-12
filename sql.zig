@@ -25,7 +25,9 @@
 //! index_ddl: CREATE/DROP INDEX, with CREATE INDEX's online backfill
 //!         for posting and unique indexes.
 //! dml:    INSERT / SELECT / DELETE / UPDATE statement bodies.
-//! pred:   Pred — a WHERE bound to its table (columns, typed literals)
+//! scope:  Scope — the FROM list a statement's names resolve against:
+//!         each source a table under its alias with its row slot.
+//! pred:   Pred — a WHERE bound to its scope (columns, typed literals)
 //!         and its SQL three-valued evaluation per row.
 //! expr:   SetNode — a SET value bound to its table (arithmetic and
 //!         `||` over columns and literals) and its per-row evaluation.
@@ -62,6 +64,7 @@ pub const index_ddl = @import("sql/index_ddl.zig");
 pub const dml = @import("sql/dml.zig");
 pub const exec = @import("sql/exec.zig");
 pub const plan = @import("sql/plan.zig");
+pub const scope = @import("sql/scope.zig");
 pub const pred = @import("sql/pred.zig");
 pub const expr = @import("sql/expr.zig");
 pub const funcs = @import("sql/funcs.zig");

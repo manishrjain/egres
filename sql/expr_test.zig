@@ -19,6 +19,8 @@ const ItemRef = zdb.kv.ItemRef;
 /// hand — no catalog, no forest. Everything lives in one arena,
 /// dropped by the test.
 const Fixture = struct {
+    /// Slot 0 of the row `row` hands out; the slice points here.
+    slot: expr.Row.Slot = undefined,
     arloc: std.mem.Allocator,
     tbl: sql.table.Table,
 
@@ -127,10 +129,12 @@ const Fixture = struct {
         const clause = stmt.update.sets[0];
         const target = self.tbl.column(clause.column) orelse
             return error.UndefinedColumn;
-        const tbl = &self.tbl;
+        const sources = [_]sql.scope.Source{
+            .{ .alias = "t", .tbl = &self.tbl, .slot = 0 },
+        };
         const root = try expr.bind(
             self.arloc,
-            tbl,
+            .{ .sources = &sources },
             clause.value,
             target,
             params,
@@ -141,13 +145,14 @@ const Fixture = struct {
 
     /// `item` as the row a SET evaluates against; the arena is the
     /// scratch, as for a statement's SET.
-    fn row(self: *const Fixture, stored: ItemRef) expr.Row {
-        return .{ .scratch = self.arloc, .tbl = &self.tbl, .item = stored };
+    fn row(self: *Fixture, stored: ItemRef) expr.Row {
+        self.slot = .{ .tbl = &self.tbl, .item = stored };
+        return .{ .scratch = self.arloc, .slots = (&self.slot)[0..1] };
     }
 
     /// Bind then evaluate one assignment against `stored`.
     fn eval(
-        self: *const Fixture,
+        self: *Fixture,
         assignment: String,
         stored: ItemRef,
     ) !Value {
@@ -169,7 +174,7 @@ fn sampleRow(fx: *const Fixture) !Item {
 }
 
 fn expectEval(
-    fx: *const Fixture,
+    fx: *Fixture,
     row: ItemRef,
     want: Value,
     sql_set: String,
@@ -178,7 +183,7 @@ fn expectEval(
 }
 
 fn expectEvalErr(
-    fx: *const Fixture,
+    fx: *Fixture,
     row: ItemRef,
     want: anyerror,
     sql_set: String,
@@ -203,10 +208,10 @@ test "sql.expr: bind — literals, columns, operators, and the type rules" {
     // A bare column is the column, of the same type or of a numeric
     // one that converts; anything else is a mismatch.
     const copy = try fx.bind("b = b");
-    try testing.expectEqual(fx.col("b"), copy.root.column);
+    try testing.expectEqual(fx.col("b"), copy.root.column.col);
     const widen = try fx.bind("a = e");
     try testing.expectEqual(fx.col("a"), widen.target);
-    try testing.expectEqual(fx.col("e"), widen.root.column);
+    try testing.expectEqual(fx.col("e"), widen.root.column.col);
     try testing.expectError(error.TypeMismatch, fx.bind("a = b"));
     try testing.expectError(error.TypeMismatch, fx.bind("a = c"));
 
@@ -242,7 +247,7 @@ test "sql.expr: bind without a table — a SELECT with no FROM" {
         "SELECT 1, 1.50, 'a' || 'b', abs(-2) * 3, NULL, 7 / 0, $1 + 1;",
     );
     const targets = stmt.select_row.targets;
-    const none: expr.Row = .{ .scratch = arloc, .tbl = null, .item = null };
+    const none: expr.Row = .{ .scratch = arloc };
     const params: pgwire.Params = .{
         .values = &.{"41"},
         .wirefmts = &.{.text},
@@ -260,7 +265,7 @@ test "sql.expr: bind without a table — a SELECT with no FROM" {
         .{ .ty = .int8, .cell = .{ .int8 = 42 } },
     };
     for (targets, want) |t, w| {
-        const node = try expr.bind(arloc, null, t.expr, null, params, null);
+        const node = try expr.bind(arloc, .{}, t.expr, null, params, null);
         try testing.expectEqual(w.ty, node.ty());
         if (w.cell) |cell| {
             const got = try node.cell(none);
@@ -295,7 +300,7 @@ test "sql.expr: bind without a table — a SELECT with no FROM" {
         .{ .ty = .int4, .cell = null }, // InvalidValue at eval
     };
     for (casts.select_row.targets, cast_want, 0..) |t, w, i| {
-        const node = try expr.bind(arloc, null, t.expr, null, .{}, null);
+        const node = try expr.bind(arloc, .{}, t.expr, null, .{}, null);
         try testing.expectEqual(w.ty, node.ty());
         if (w.cell) |cell| {
             const got = try node.cell(none);
@@ -327,7 +332,7 @@ test "sql.expr: bind without a table — a SELECT with no FROM" {
     for (bad.select_row.targets, bad_want) |t, want_err| {
         try testing.expectError(
             want_err,
-            expr.bind(arloc, null, t.expr, null, .{}, null),
+            expr.bind(arloc, .{}, t.expr, null, .{}, null),
         );
     }
 
@@ -335,7 +340,7 @@ test "sql.expr: bind without a table — a SELECT with no FROM" {
     const col = try sql.parse.statement(arloc, "SELECT a, 1;");
     try testing.expectError(error.UndefinedColumn, expr.bind(
         arloc,
-        null,
+        .{},
         col.select_row.targets[0].expr,
         null,
         .{},
@@ -346,7 +351,7 @@ test "sql.expr: bind without a table — a SELECT with no FROM" {
 test "sql.expr: eval — integer arithmetic, NULLs, and range errors" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const fx = try Fixture.init(arena.allocator());
+    var fx = try Fixture.init(arena.allocator());
     const row = try sampleRow(&fx);
 
     try expectEval(&fx, &row, .{ .int4 = 6 }, "a = a + 1");
@@ -377,7 +382,7 @@ test "sql.expr: eval — integer arithmetic, NULLs, and range errors" {
 test "sql.expr: eval — floats, text, and copies" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const fx = try Fixture.init(arena.allocator());
+    var fx = try Fixture.init(arena.allocator());
     const row = try sampleRow(&fx);
 
     try expectEval(&fx, &row, .{ .float8 = 5.0 }, "c = c * 2");
@@ -407,7 +412,7 @@ test "sql.expr: eval — floats, text, and copies" {
 test "sql.expr: bind — a $n is typed by its column, or by its text" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const fx = try Fixture.init(arena.allocator());
+    var fx = try Fixture.init(arena.allocator());
 
     const text = pgwire.Params{
         .values = &.{ "5", "x", null, "1.5" },
@@ -564,7 +569,7 @@ test "sql.expr: the function table's string, number and NULL forms" {
     // a = 5, b = "ab", c = 2.5.
     const row = try sampleRow(&fx);
     const text = struct {
-        fn of(f: *const Fixture, r: ItemRef, want: String, set: String) !void {
+        fn of(f: *Fixture, r: ItemRef, want: String, set: String) !void {
             try testing.expectEqualStrings(want, (try f.eval(set, r)).text);
         }
     }.of;
@@ -641,7 +646,7 @@ test "sql.expr: md5, strpos, reverse, repeat, pads and split_part" {
     // a = 5, b = "ab", c = 2.5. Every expected value is Postgres 18's.
     const row = try sampleRow(&fx);
     const text = struct {
-        fn of(f: *const Fixture, r: ItemRef, want: String, set: String) !void {
+        fn of(f: *Fixture, r: ItemRef, want: String, set: String) !void {
             try testing.expectEqualStrings(want, (try f.eval(set, r)).text);
         }
     }.of;

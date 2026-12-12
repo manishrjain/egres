@@ -140,13 +140,13 @@ pub const Pred = union(enum) {
 
 pub const BindError = _expr.BindError || error{EgidZero};
 
-/// Bind one WHERE node — and, recursively, its children — to `tbl`:
-/// its expressions through expr.bind. Pure; `bindOrReply` adds the
-/// client-facing error mapping. `arloc` (the statement arena) backs
-/// the tree.
+/// Bind one WHERE node — and, recursively, its children — to the
+/// statement's scope: its expressions through expr.bind. Pure;
+/// `bindOrReply` adds the client-facing error mapping. `arloc` (the
+/// statement arena) backs the tree.
 pub fn bind(
     arloc: std.mem.Allocator,
-    tbl: *const _table.Table,
+    scope: _expr.Scope,
     where: _parse.Where,
     params: pgwire.Params,
 ) BindError!Pred {
@@ -154,7 +154,8 @@ pub fn bind(
         .cmp => |f| {
             // The trailing null: a WHERE has no proposed row, so
             // EXCLUDED is unknown.
-            const lhs = try _expr.bind(arloc, tbl, f.lhs.*, null, params, null);
+            const lhs =
+                try _expr.bind(arloc, scope, f.lhs.*, null, params, null);
             // A constant against a bare column takes the column's type,
             // as a literal does from any column it meets: WHERE name =
             // 'x' binds 'x' as name's type. So does one under a cast,
@@ -166,11 +167,11 @@ pub fn bind(
             var target: ?*const _table.Column = null;
             if (lhs.* == .column) if (literalUnderCasts(f.rhs)) |lit| {
                 rhs_expr = lit;
-                target = lhs.column;
+                target = lhs.column.col;
             };
             const rhs = _expr.bind(
                 arloc,
-                tbl,
+                scope,
                 rhs_expr.*,
                 target,
                 params,
@@ -183,7 +184,14 @@ pub fn bind(
                 error.StringTooLong => if (f.op == .eq or f.op == .same)
                     return .never
                 else
-                    try _expr.bind(arloc, tbl, rhs_expr.*, null, params, null),
+                    try _expr.bind(
+                        arloc,
+                        scope,
+                        rhs_expr.*,
+                        null,
+                        params,
+                        null,
+                    ),
                 else => return err,
             };
 
@@ -194,18 +202,19 @@ pub fn bind(
             // negative literal already failed to coerce; zero (never a
             // row) is rejected for `=`, and `egid = NULL` is left to be
             // unknown like any other comparison.
-            if (lhs.* == .column and lhs.column.isEgid() and f.op == .eq and
+            if (lhs.* == .column and lhs.column.col.isEgid() and f.op == .eq and
                 rhs.* == .value and rhs.value == .uint8 and
                 rhs.value.uint8 == 0) return error.EgidZero;
             return .{ .cmp = .{ .lhs = lhs, .op = f.op, .rhs = rhs } };
         },
         .is_null => |nt| return .{ .is_null = .{
-            .expr = try _expr.bind(arloc, tbl, nt.expr.*, null, params, null),
+            .expr = try _expr.bind(arloc, scope, nt.expr.*, null, params, null),
             .negate = nt.negate,
         } },
         // WHERE n IS TRUE on an int column is 42804, as in Postgres.
         .bool_test => |bt| {
-            const node = try _expr.bind(arloc, tbl, bt.expr.*, null, params, null);
+            const node =
+                try _expr.bind(arloc, scope, bt.expr.*, null, params, null);
             if (node.ty()) |ty| if (ty != .bool_) return error.TypeMismatch;
             return .{ .bool_test = .{
                 .node = node,
@@ -216,12 +225,12 @@ pub fn bind(
         .and_, .or_ => |kids| {
             const out = try arloc.alloc(Pred, kids.len);
             for (kids, out) |kid, *slot|
-                slot.* = try bind(arloc, tbl, kid, params);
+                slot.* = try bind(arloc, scope, kid, params);
             return if (where == .and_) .{ .and_ = out } else .{ .or_ = out };
         },
         .not => |child| {
             const out = try arloc.create(Pred);
-            out.* = try bind(arloc, tbl, child.*, params);
+            out.* = try bind(arloc, scope, child.*, params);
             return .{ .not = out };
         },
     }
@@ -244,7 +253,7 @@ pub fn colCmp(
     val: _value.Value,
 ) std.mem.Allocator.Error!Pred {
     const lhs = try arloc.create(Node);
-    lhs.* = .{ .column = col };
+    lhs.* = .{ .column = .{ .slot = 0, .col = col } };
     const rhs = try arloc.create(Node);
     rhs.* = .{ .value = val };
     return .{ .cmp = .{ .lhs = lhs, .op = op, .rhs = rhs } };
@@ -256,12 +265,12 @@ pub fn colCmp(
 pub fn bindOrReply(
     state: *pgwire.ConnState,
     arloc: std.mem.Allocator,
-    tbl: *const _table.Table,
+    scope: _expr.Scope,
     where: _parse.Where,
     params: pgwire.Params,
 ) !?*const Pred {
     const p = try arloc.create(Pred);
-    p.* = bind(arloc, tbl, where, params) catch |err| {
+    p.* = bind(arloc, scope, where, params) catch |err| {
         switch (err) {
             error.OutOfMemory => return err,
             error.EgidZero => try replyErrorCode(

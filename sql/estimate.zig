@@ -173,7 +173,7 @@ const Estimator = struct {
     /// and for a constant the statistics cannot compare.
     fn rangeOf(self: Estimator, c: Pred.Cmp) Error!?Range {
         const col = switch (c.lhs.*) {
-            .column => |col| col,
+            .column => |at| at.col,
             else => return null,
         };
         const v = switch (c.rhs.*) {
@@ -212,8 +212,8 @@ const Estimator = struct {
 
     fn nullTestSel(self: Estimator, t: Pred.NullTest) f64 {
         const nulls: f64 = switch (t.expr.*) {
-            .column => |col| blk: {
-                const cs = _stats.column(self.tstats.*, col.column_id) orelse
+            .column => |at| blk: {
+                const cs = _stats.column(self.tstats.*, at.col.column_id) orelse
                     break :blk default_null_sel;
                 break :blk _stats.nullFrac(cs);
             },
@@ -229,7 +229,7 @@ const Estimator = struct {
     fn boolTestSel(self: Estimator, t: Pred.BoolTest) Error!f64 {
         const sel: f64 = blk: {
             const col = switch (t.node.*) {
-                .column => |col| col,
+                .column => |at| at.col,
                 else => break :blk default_sel,
             };
             const cs = _stats.column(self.tstats.*, col.column_id) orelse
@@ -251,7 +251,7 @@ const Estimator = struct {
     /// already leaves the NULL rows out.
     fn cmpSel(self: Estimator, c: Pred.Cmp) Error!f64 {
         const col = switch (c.lhs.*) {
-            .column => |col| col,
+            .column => |at| at.col,
             else => return defaultFor(c.op),
         };
         const v = switch (c.rhs.*) {

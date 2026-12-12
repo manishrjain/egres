@@ -16,6 +16,9 @@ const ItemRef = zdb.kv.ItemRef;
 /// (a int4, b text) assembled by hand — no catalog, no forest. Everything
 /// lives in one arena, dropped by the test.
 const Fixture = struct {
+    /// Slot 0 of the row `row` hands out, and the scope's one source.
+    slot: sql.expr.Row.Slot = undefined,
+    source: sql.scope.Source = undefined,
     a: std.mem.Allocator,
     tbl: sql.table.Table,
 
@@ -43,8 +46,15 @@ const Fixture = struct {
 
     /// `item` as the row a predicate evaluates against, computing
     /// into the fixture's allocator.
-    fn row(self: *const Fixture, stored: ItemRef) sql.expr.Row {
-        return .{ .scratch = self.a, .tbl = &self.tbl, .item = stored };
+    fn row(self: *Fixture, stored: ItemRef) sql.expr.Row {
+        self.slot = .{ .tbl = &self.tbl, .item = stored };
+        return .{ .scratch = self.a, .slots = (&self.slot)[0..1] };
+    }
+
+    /// The statement's scope: this one table as `t`.
+    fn scope(self: *Fixture) sql.expr.Scope {
+        self.source = .{ .alias = "t", .tbl = &self.tbl, .slot = 0 };
+        return .{ .sources = (&self.source)[0..1] };
     }
 
     fn col(self: *const Fixture, name: String) *const sql.table.Column {
@@ -82,18 +92,18 @@ test "sql.pred: bind resolves columns, coerces literals, and checks the egid" {
         a,
         "SELECT * FROM t WHERE a = 1 AND (b = 'x' OR NOT egid = 3) AND b IS NOT NULL;",
     );
-    const p = try pred.bind(a, &fx.tbl, stmt.select.where.?, .{});
+    const p = try pred.bind(a, fx.scope(), stmt.select.where.?, .{});
     const top = p.and_;
     try testing.expectEqual(@as(usize, 3), top.len);
-    try testing.expectEqual(fx.col("a"), top[0].cmp.lhs.column);
+    try testing.expectEqual(fx.col("a"), top[0].cmp.lhs.column.col);
     try testing.expectEqual(Value{ .int4 = 1 }, top[0].cmp.rhs.value);
     const or2 = top[1].or_;
-    try testing.expectEqual(fx.col("b"), or2[0].cmp.lhs.column);
+    try testing.expectEqual(fx.col("b"), or2[0].cmp.lhs.column.col);
     try testing.expectEqualStrings("x", or2[0].cmp.rhs.value.text);
     const inner = or2[1].not.*;
-    try testing.expect(inner.cmp.lhs.column.isEgid());
+    try testing.expect(inner.cmp.lhs.column.col.isEgid());
     try testing.expectEqual(Value{ .uint8 = 3 }, inner.cmp.rhs.value);
-    try testing.expectEqual(fx.col("b"), top[2].is_null.expr.column);
+    try testing.expectEqual(fx.col("b"), top[2].is_null.expr.column.col);
     try testing.expect(top[2].is_null.negate);
 
     // topLevelAnds: a root AND's children; a leaf is its own single term.
@@ -117,7 +127,7 @@ test "sql.pred: bind resolves columns, coerces literals, and checks the egid" {
         const s = try sql.parse.statement(a, case.sql);
         try testing.expectError(
             case.err,
-            pred.bind(a, &fx.tbl, s.select.where.?, .{}),
+            pred.bind(a, fx.scope(), s.select.where.?, .{}),
         );
     }
 }
@@ -138,7 +148,7 @@ test "sql.pred: eval follows SQL three-valued logic" {
     const a_eq_null = try pred.colCmp(a, fx.col("a"), .eq, .null_value);
     const b_eq_x = try pred.colCmp(a, fx.col("b"), .eq, .{ .text = "x" });
     const b_col = try a.create(sql.expr.Node);
-    b_col.* = .{ .column = fx.col("b") };
+    b_col.* = .{ .column = .{ .slot = 0, .col = fx.col("b") } };
     const b_is_null = Pred{ .is_null = .{ .expr = b_col, .negate = false } };
     const b_not_null = Pred{ .is_null = .{ .expr = b_col, .negate = true } };
     const egid_3 = try pred.colCmp(a, fx.col("egid"), .eq, .{ .uint8 = 3 });
@@ -243,7 +253,7 @@ test "sql.pred: IS DISTINCT FROM and IS TRUE are never unknown" {
     const stmt = try sql.parse.statement(a, "SELECT * FROM t WHERE a IS TRUE");
     try testing.expectError(
         error.TypeMismatch,
-        pred.bind(a, &fx.tbl, stmt.select.where.?, .{}),
+        pred.bind(a, fx.scope(), stmt.select.where.?, .{}),
     );
 }
 
@@ -271,15 +281,19 @@ test "sql.pred: a literal longer than its char(n) column binds to never" {
         .arena = std.heap.ArenaAllocator.init(a),
     };
     defer tbl.deinit();
+    const sources = [_]sql.scope.Source{
+        .{ .alias = "t", .tbl = &tbl, .slot = 0 },
+    };
+    const scope = sql.expr.Scope{ .sources = &sources };
 
     // Within the length (spaces stripped): an ordinary comparison.
     const fits = try sql.parse.statement(a, "SELECT * FROM t WHERE c = 'ab  ';");
-    const p_fits = try pred.bind(a, &tbl, fits.select.where.?, .{});
+    const p_fits = try pred.bind(a, scope, fits.select.where.?, .{});
     try testing.expectEqualStrings("ab", p_fits.cmp.rhs.value.text);
 
     // Over the length: never, wherever it sits, and NOT flips it.
     const over = try sql.parse.statement(a, "SELECT * FROM t WHERE c = 'abcd' OR NOT c = 12345;");
-    const p_over = try pred.bind(a, &tbl, over.select.where.?, .{});
+    const p_over = try pred.bind(a, scope, over.select.where.?, .{});
     try testing.expect(p_over.or_[0] == .never);
     try testing.expect(p_over.or_[1].not.* == .never);
 
@@ -290,7 +304,8 @@ test "sql.pred: a literal longer than its char(n) column binds to never" {
         .key = .{ .namespace = 1, .table_id = 16, .primary = try a.dupe(u8, &sql.key.encodeEgid(1)) },
         .versions = .{ .one = .{ .ts = 1, .meta = .{}, .value = bytes } },
     };
-    const on: sql.expr.Row = .{ .scratch = a, .tbl = &tbl, .item = &row };
+    const slots = [_]sql.expr.Row.Slot{.{ .tbl = &tbl, .item = &row }};
+    const on: sql.expr.Row = .{ .scratch = a, .slots = &slots };
     try testing.expectEqual(@as(?bool, false), try p_over.or_[0].eval(on));
     try testing.expectEqual(@as(?bool, true), try p_over.or_[1].eval(on));
     try testing.expect(try p_over.matches(on));
@@ -347,7 +362,6 @@ test "sql.pred: expressions on either side compute per row" {
     const a = arena.allocator();
     var fx = try Fixture.init(a);
     defer fx.tbl.deinit();
-    const tbl = &fx.tbl;
     const T: ?bool = true;
     const F: ?bool = false;
     const U: ?bool = null;
@@ -369,7 +383,7 @@ test "sql.pred: expressions on either side compute per row" {
     for (cases) |case| {
         const text = try std.fmt.allocPrint(a, "SELECT * FROM t WHERE {s};", .{case.where});
         const stmt = try sql.parse.statement(a, text);
-        const p = try pred.bind(a, tbl, stmt.select.where.?, .{});
+        const p = try pred.bind(a, fx.scope(), stmt.select.where.?, .{});
         try testing.expectEqual(case.r1, try p.eval(fx.row(&r1)));
         try testing.expectEqual(case.r2, try p.eval(fx.row(&r2)));
     }
@@ -377,14 +391,14 @@ test "sql.pred: expressions on either side compute per row" {
     // The bare column goes left whichever side it was written on, so
     // the planner sees `column op constant`.
     const turned = try sql.parse.statement(a, "SELECT * FROM t WHERE 1 < a;");
-    const p = try pred.bind(a, tbl, turned.select.where.?, .{});
-    try testing.expectEqual(fx.col("a"), p.cmp.lhs.column);
+    const p = try pred.bind(a, fx.scope(), turned.select.where.?, .{});
+    try testing.expectEqual(fx.col("a"), p.cmp.lhs.column.col);
     try testing.expectEqual(sql.parse.CmpOp.gt, p.cmp.op);
     try testing.expectEqual(Value{ .int4 = 1 }, p.cmp.rhs.value);
 
     // An expression that fails to compute fails the row's evaluation.
     const bad = try sql.parse.statement(a, "SELECT * FROM t WHERE a / 0 = 1;");
-    const pb = try pred.bind(a, tbl, bad.select.where.?, .{});
+    const pb = try pred.bind(a, fx.scope(), bad.select.where.?, .{});
     try testing.expectError(error.DivisionByZero, pb.eval(fx.row(&r1)));
 }
 

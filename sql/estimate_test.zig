@@ -195,7 +195,7 @@ fn cmp(
     v: Value,
 ) !Pred {
     const lhs = try arloc.create(Node);
-    lhs.* = .{ .column = col };
+    lhs.* = .{ .column = .{ .slot = 0, .col = col } };
     const rhs = try arloc.create(Node);
     rhs.* = .{ .value = v };
     return .{ .cmp = .{ .lhs = lhs, .op = op, .rhs = rhs } };
@@ -207,7 +207,7 @@ fn isNull(
     negate: bool,
 ) !Pred {
     const expr = try arloc.create(Node);
-    expr.* = .{ .column = col };
+    expr.* = .{ .column = .{ .slot = 0, .col = col } };
     return .{ .is_null = .{ .expr = expr, .negate = negate } };
 }
 
@@ -218,7 +218,7 @@ fn boolTest(
     negate: bool,
 ) !Pred {
     const node = try arloc.create(Node);
-    node.* = .{ .column = col };
+    node.* = .{ .column = .{ .slot = 0, .col = col } };
     return .{ .bool_test = .{ .node = node, .is = is, .negate = negate } };
 }
 

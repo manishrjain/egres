@@ -28,6 +28,7 @@ const Key = zdb.kv.Key;
 const Value = @import("value.zig").Value;
 const KeyRange = zdb.kv.KeyRange;
 const Pred = _pred.Pred;
+const Scope = _expr.Scope;
 const Txn = _txn.Txn;
 const zroar = zdb.zroar;
 
@@ -50,31 +51,47 @@ pub const ExecCtx = struct {
     /// Restart, so nothing reaches the wire before the last lock.
     /// Without this Materialize streams.
     lock: bool,
+    /// The statement's sources in slot order, what `row` reads a
+    /// slot's table from. `tbl` is slot 0's: the one table the sources
+    /// scan, until a join's sources carry their own.
+    scope: Scope,
+    /// The slots of the row `row` hands out, kept here so the slice it
+    /// returns outlives the call.
+    slots: [max_width]_expr.Row.Slot = undefined,
 
     pub fn deinit(self: *ExecCtx) void {
         self.scratch.deinit();
     }
 
-    /// `item` as the row a predicate or target evaluates against.
-    pub fn row(self: *ExecCtx, item: ItemRef) _expr.Row {
-        return .{
-            .scratch = self.scratch.allocator(),
-            .tbl = self.tbl,
-            .item = item,
-        };
+    /// A batch row's `items` as the row a predicate or target
+    /// evaluates against. The slots live on the context, so the row it
+    /// hands out is good until the next call.
+    pub fn row(self: *ExecCtx, items: []const Item) _expr.Row {
+        return _expr.Row.init(
+            self.scratch.allocator(),
+            self.scope,
+            items,
+            &self.slots,
+        );
     }
 };
 
 pub const row_cap = 1024;
+/// Slots a row may have: the FROM sources a statement joins. A row's
+/// slots are stored inline wherever one is built, so the bound is a
+/// buffer size, not a limit a workload meets.
+pub const max_width = 16;
 pub const byte_cap: usize = 256 << 10;
 /// Bit i set = row i of the batch survives. std.StaticBitSet, not
 /// zroar: 16 words inline, no allocation — zroar stays for u64 id sets
 /// (postings, BitmapNode.egids), where the universe really is u64.
 pub const Selection = std.StaticBitSet(row_cap);
 
-/// The rows in flight between operators. `append` copies a row's key
-/// into `bytes` — capacity-pinned while non-empty, growing only to
-/// admit ONE oversized row into an EMPTY batch — and its value per
+/// The rows in flight between operators, `width` items each, one per
+/// slot of the statement's scope (`expr.Row.absent` in a slot an outer
+/// join left unmatched). `append` places a one-table row: its key
+/// copied into `bytes` — capacity-pinned while non-empty, growing only
+/// to admit ONE oversized row into an EMPTY batch — and its value per
 /// `ValueMode`: copied next to the key, borrowed against a pin the
 /// source holds for the batch's lifetime, or dropped. Copied and
 /// borrowed bytes alike count against `byte_cap`: a borrow holds its
@@ -84,8 +101,12 @@ pub const Selection = std.StaticBitSet(row_cap);
 /// consumers walk `selected()` (ascending).
 pub const Batch = struct {
     allocator: std.mem.Allocator,
-    /// Reserved to row_cap once; never grows past it.
-    rows: std.ArrayList(Item),
+    /// Row i's items at i * width. Reserved to row_cap rows of the
+    /// widest `width` a reset has asked for; never past it.
+    items: std.ArrayList(Item),
+    /// Items per row, set by `reset`: a source's rows are one table's,
+    /// a join's as many as it has joined.
+    width: u8 = 1,
     sel: Selection = Selection.initEmpty(),
     bytes: std.ArrayList(u8),
     /// How many rows a fill may place. The plan root (Materialize)
@@ -104,32 +125,44 @@ pub const Batch = struct {
     counted: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) !Batch {
-        var rows: std.ArrayList(Item) = .empty;
-        try rows.ensureTotalCapacityPrecise(allocator, row_cap);
-        errdefer rows.deinit(allocator);
+        var items: std.ArrayList(Item) = .empty;
+        try items.ensureTotalCapacityPrecise(allocator, row_cap);
+        errdefer items.deinit(allocator);
 
         var bytes: std.ArrayList(u8) = .empty;
         try bytes.ensureTotalCapacityPrecise(allocator, byte_cap);
-        return .{ .allocator = allocator, .rows = rows, .bytes = bytes };
+        return .{ .allocator = allocator, .items = items, .bytes = bytes };
     }
 
     pub fn deinit(self: *Batch) void {
-        self.rows.deinit(self.allocator);
+        self.items.deinit(self.allocator);
         self.bytes.deinit(self.allocator);
     }
 
-    /// Empty the batch; capacity stays (it never shrinks).
-    pub fn reset(self: *Batch) void {
-        utils.clearRetainCap(&self.rows);
+    /// Empty the batch for rows of `width` items; capacity stays (it
+    /// never shrinks) and grows once for the first plan wider than any
+    /// before.
+    pub fn reset(self: *Batch, width: u8) !void {
+        utils.clearRetainCap(&self.items);
         utils.clearRetainCap(&self.bytes);
         self.sel = Selection.initEmpty();
         self.no_space = false;
         self.borrowed = 0;
         self.counted = 0;
+        self.width = width;
+        try self.items.ensureTotalCapacity(
+            self.allocator,
+            row_cap * @as(usize, width),
+        );
     }
 
     pub fn numRows(self: *const Batch) usize {
-        return self.rows.items.len;
+        return self.items.items.len / self.width;
+    }
+
+    /// Row `i`'s items, in slot order.
+    pub fn row(self: *const Batch, i: usize) []const Item {
+        return self.items.items[i * self.width ..][0..self.width];
     }
 
     /// This fill accepts no more rows: the row limit is reached, or a
@@ -150,14 +183,15 @@ pub const Batch = struct {
         none,
     };
 
-    /// Place `item` — its key copied, its value per `mode` — and select
-    /// it. false = no room — the caller keeps the row for the next
-    /// fill, and `full` is true from here on. A row larger than the
-    /// whole byte cap is admitted only into an EMPTY batch: `SELECT b
-    /// FROM rec` over 15 MiB rows is one row per fill, sent and
-    /// unpinned before the next is pinned, and nothing slices into
-    /// `bytes` then, so growing it for a copy is safe.
+    /// Place `item` as a one-table row — its key copied, its value per
+    /// `mode` — and select it. false = no room — the caller keeps the
+    /// row for the next fill, and `full` is true from here on. A row
+    /// larger than the whole byte cap is admitted only into an EMPTY
+    /// batch: `SELECT b FROM rec` over 15 MiB rows is one row per fill,
+    /// sent and unpinned before the next is pinned, and nothing slices
+    /// into `bytes` then, so growing it for a copy is safe.
     pub fn append(self: *Batch, item: ItemRef, mode: ValueMode) !bool {
+        std.debug.assert(self.width == 1);
         if (self.full()) return false;
 
         const src = item.newest();
@@ -191,7 +225,7 @@ pub const Batch = struct {
         self.borrowed += borrowed;
 
         self.sel.set(self.numRows());
-        self.rows.appendAssumeCapacity(.{
+        self.items.appendAssumeCapacity(.{
             .key = .{
                 .namespace = item.key.namespace,
                 .table_id = item.key.table_id,
@@ -206,26 +240,27 @@ pub const Batch = struct {
         return true;
     }
 
-    /// Place rows that live elsewhere — no copy, `bytes` untouched —
-    /// and select them. Only the row limit bounds them. Returns how
-    /// many were placed; the caller offers the rest on the next fill.
+    /// Place rows that live elsewhere — `width` items each, no copy,
+    /// `bytes` untouched — and select them. Only the row limit bounds
+    /// them. Returns how many items were placed; the caller offers the
+    /// rest on the next fill.
     pub fn appendRefs(self: *Batch, rows: []const Item) usize {
         const start = self.numRows();
-        const n = @min(rows.len, self.row_limit -| start);
-        self.rows.appendSliceAssumeCapacity(rows[0..n]);
+        const n = @min(rows.len / self.width, self.row_limit -| start);
+        self.items.appendSliceAssumeCapacity(rows[0 .. n * self.width]);
         self.sel.setRangeValue(.{ .start = start, .end = start + n }, true);
-        return n;
+        return n * self.width;
     }
 
-    /// The selected rows, ascending. The batch must not move or be
-    /// refilled while an iterator is live.
+    /// The selected rows, ascending, each its items in slot order. The
+    /// batch must not move or be refilled while an iterator is live.
     pub const Selected = struct {
         batch: *const Batch,
         it: Selection.Iterator(.{}),
 
-        pub fn next(self: *Selected) ?ItemRef {
+        pub fn next(self: *Selected) ?[]const Item {
             const i = self.it.next() orelse return null;
-            return &self.batch.rows.items[i];
+            return self.batch.row(i);
         }
     };
 
@@ -233,6 +268,15 @@ pub const Batch = struct {
         return .{ .batch = self, .it = self.sel.iterator(.{}) };
     }
 };
+
+/// A batch row's items copied onto `arloc`, an absent slot as is.
+pub fn dupeRow(arloc: std.mem.Allocator, items: []const Item) ![]const Item {
+    const out = try arloc.alloc(Item, items.len);
+    for (items, out) |*item, *copy| {
+        copy.* = if (_expr.Row.present(item)) try item.dupe(arloc) else item.*;
+    }
+    return out;
+}
 
 /// A point read of an index tree: which tree + the memcomparable key.
 /// Unique: the entry's value IS the one row key. Non-unique: the entry
@@ -526,7 +570,7 @@ pub const SeqScan = struct {
         // The previous batch is consumed: let its values go.
         if (self.cursor) |*c| try c.releasePins();
         _ = ctx.scratch.reset(.retain_capacity);
-        b.reset();
+        try b.reset(1);
         if (self.done) return false;
         // One yield point per batch: a scan is as long as the table.
         try fiber.ctx().maybeYield();
@@ -559,7 +603,7 @@ pub const SeqScan = struct {
                     // The whole range in one fill: no batch bounds the
                     // scratch, so each row starts it empty.
                     _ = ctx.scratch.reset(.retain_capacity);
-                    if (!try pred.matches(ctx.row(item))) continue;
+                    if (!try pred.matches(ctx.row(item[0..1]))) continue;
                 }
                 b.counted += 1;
             }
@@ -579,7 +623,7 @@ pub const SeqScan = struct {
                 break;
             };
             if (self.pred) |pred| {
-                if (!try pred.matches(ctx.row(item))) continue;
+                if (!try pred.matches(ctx.row(item[0..1]))) continue;
             }
 
             if (!try b.append(item, mode)) {
@@ -764,7 +808,7 @@ pub const Fetch = struct {
 
     pub fn next(self: *Fetch, ctx: *ExecCtx, batch: *Batch) !bool {
         _ = ctx.scratch.reset(.retain_capacity);
-        batch.reset();
+        try batch.reset(1);
         if (self.done) return false;
         try fiber.ctx().maybeYield();
 
@@ -798,7 +842,7 @@ pub const Fetch = struct {
                 continue;
             };
             if (self.pred) |p| {
-                if (!try p.matches(ctx.row(&item))) {
+                if (!try p.matches(ctx.row((&item)[0..1]))) {
                     self.chunk_pos += 1;
                     continue;
                 }
@@ -868,8 +912,7 @@ pub const Filter = struct {
             // copied the word it is handing bits out of.
             var it = batch.sel.iterator(.{});
             while (it.next()) |i| {
-                const item = &batch.rows.items[i];
-                if (!try self.pred.matches(ctx.row(item))) {
+                if (!try self.pred.matches(ctx.row(batch.row(i)))) {
                     batch.sel.unset(i);
                 }
             }
@@ -904,10 +947,12 @@ pub const Sort = struct {
     /// arena so that the ones dropped give their memory back. Made by
     /// the first `next`.
     row_arena: ?std.heap.ArenaAllocator = null,
+    /// The sorted rows, `width` items each, the child's width.
     sorted: ?[]const Item = null,
+    width: u8 = 1,
     pos: usize = 0,
 
-    const Keyed = struct { item: Item, cells: []const Value };
+    const Keyed = struct { items: []const Item, cells: []const Value };
 
     pub fn deinit(self: *Sort) void {
         if (self.row_arena) |*arena| arena.deinit();
@@ -916,7 +961,7 @@ pub const Sort = struct {
 
     pub fn next(self: *Sort, ctx: *ExecCtx, batch: *Batch) anyerror!bool {
         if (self.sorted == null) self.sorted = try self.gather(ctx, batch);
-        batch.reset();
+        try batch.reset(self.width);
         const n = batch.appendRefs(self.sorted.?[self.pos..]);
         self.pos += n;
         return n > 0;
@@ -948,16 +993,20 @@ pub const Sort = struct {
         var cutoff: ?[]const Value = null;
         while (try self.child.next(ctx, batch)) {
             var it = batch.selected();
-            while (it.next()) |row| {
+            while (it.next()) |items| {
                 if (cutoff) |last| {
                     _ = probe.reset(.retain_capacity);
-                    const cells = try self.cellsOf(ctx, probe.allocator(), row);
+                    const cells = try self.cellsOf(
+                        ctx,
+                        probe.allocator(),
+                        items,
+                    );
                     // A tie loses: this row arrived after the one held.
                     if (orderKeys(self.keys, cells, last) != .lt) continue;
                 }
 
                 const arloc = self.row_arena.?.allocator();
-                const held = try self.keyedIn(ctx, arloc, row);
+                const held = try self.keyedIn(ctx, arloc, items);
                 try keyed.append(fiber_alloc, held);
 
                 // At twice the rows wanted, a prune frees as many rows
@@ -968,14 +1017,17 @@ pub const Sort = struct {
             }
         }
         std.mem.sort(Keyed, keyed.items, self.keys, lessThan);
+        self.width = batch.width;
 
         // ORDER BY n over a whole table: the sort is one unbounded
         // step, charged here so a stop lands before any row goes out.
         try fiber.ctx().maybeYield();
 
         const first = keyed.items[0..@min(keyed.items.len, max_rows)];
-        const rows = try ctx.arloc.alloc(Item, first.len);
-        for (first, rows) |k, *slot| slot.* = k.item;
+        const rows = try ctx.arloc.alloc(Item, first.len * self.width);
+        for (first, 0..) |k, i| {
+            @memcpy(rows[i * self.width ..][0..self.width], k.items);
+        }
         return rows;
     }
 
@@ -994,35 +1046,34 @@ pub const Sort = struct {
         errdefer arena.deinit();
 
         for (keyed.items) |*k|
-            k.* = try self.keyedIn(ctx, arena.allocator(), &k.item);
+            k.* = try self.keyedIn(ctx, arena.allocator(), k.items);
         self.row_arena.?.deinit();
         self.row_arena = arena;
     }
 
-    /// `row` copied into `arloc` with its key cells, which are read off
-    /// the copy since a cell can point into its row.
+    /// A row's `items` copied into `arloc` with its key cells, which
+    /// are read off the copy since a cell can point into its row.
     fn keyedIn(
         self: *Sort,
         ctx: *ExecCtx,
         arloc: std.mem.Allocator,
-        row: ItemRef,
+        items: []const Item,
     ) !Keyed {
-        const item = try row.dupe(arloc);
-        return .{ .item = item, .cells = try self.cellsOf(ctx, arloc, &item) };
+        const copy = try dupeRow(arloc, items);
+        return .{ .items = copy, .cells = try self.cellsOf(ctx, arloc, copy) };
     }
 
+    /// The key cells of a row, computed into `arloc`: they outlive the
+    /// batch, so not the context's scratch.
     fn cellsOf(
         self: *Sort,
         ctx: *ExecCtx,
         arloc: std.mem.Allocator,
-        item: ItemRef,
+        items: []const Item,
     ) ![]const Value {
         const cells = try arloc.alloc(Value, self.keys.len);
-        const row: _expr.Row = .{
-            .scratch = arloc,
-            .tbl = ctx.tbl,
-            .item = item,
-        };
+        var row = ctx.row(items);
+        row.scratch = arloc;
         for (self.keys, cells) |key, *cell| cell.* = try key.node.cell(row);
         return cells;
     }
@@ -1072,7 +1123,9 @@ pub const Materialize = struct {
     remaining: ?usize = null,
     /// OFFSET: rows still to drop before the first one produced.
     skip: usize = 0,
+    /// The gathered rows, `width` items each, the child's width.
     rows: ?[]const Item = null,
+    width: u8 = 1,
     pos: usize = 0,
 
     /// One fill of the child. This root is the one writer of the
@@ -1088,7 +1141,7 @@ pub const Materialize = struct {
         while (true) {
             if (self.remaining) |remaining| {
                 if (remaining == 0) {
-                    batch.reset();
+                    try batch.reset(batch.width);
                     return false;
                 }
                 batch.row_limit = @min(row_cap, remaining +| self.skip);
@@ -1115,14 +1168,16 @@ pub const Materialize = struct {
         }
     }
 
-    /// Every selected row of the child, copied into the statement arena
-    /// (keys and whatever values the source kept), in the order the
-    /// child yielded them — an ORDER BY below survives. With ctx.lock
-    /// every row is then locked — the OUTPUT rows, so nothing a filter
-    /// discarded is ever locked — in (table, key) order, the order that
-    /// keeps concurrent statements from cycling, taken from a separate
-    /// sorted key list so the rows keep their order; and this returns
-    /// only once EVERY lock is held (lockRows may Restart the statement,
+    /// Every selected row of the child, its `width` items copied into
+    /// the statement arena (keys and whatever values the source kept),
+    /// in the order the child yielded them — an ORDER BY below
+    /// survives. A one-table plan's rows are one item each, which is
+    /// how the DML bodies read the slice. With ctx.lock every row is
+    /// then locked — the OUTPUT rows, so nothing a filter discarded is
+    /// ever locked — in (table, key) order, the order that keeps
+    /// concurrent statements from cycling, taken from a separate sorted
+    /// key list so the rows keep their order; and this returns only
+    /// once EVERY lock is held (lockRows may Restart the statement,
     /// which is safe exactly because nothing was written or sent yet).
     /// `batch` is scratch to drive the child.
     pub fn gatherAndLockRows(
@@ -1135,30 +1190,35 @@ pub const Materialize = struct {
         var lrows: std.ArrayList(Item) = .empty;
         while (try self.fill(ctx, batch)) {
             var it = batch.selected();
-            while (it.next()) |row| {
-                try lrows.append(ctx.arloc, try row.dupe(ctx.arloc));
+            while (it.next()) |items| {
+                const copy = try dupeRow(ctx.arloc, items);
+                try lrows.appendSlice(ctx.arloc, copy);
             }
         }
+        self.width = batch.width;
         const rows = try lrows.toOwnedSlice(ctx.arloc);
         if (ctx.lock) try lockInKeyOrder(ctx, rows);
         self.rows = rows;
         return rows;
     }
 
-    /// Lock every row ascending by (table, key), whatever order `rows`
-    /// is in. Both sources already yield ascending keys, so the sort is
-    /// one pass in practice; it makes the lock order this node's own
-    /// property rather than the child's. Rows carry their table in the
-    /// key, so a multi-table output (a join, later) needs nothing more.
-    fn lockInKeyOrder(ctx: *ExecCtx, rows: []const Item) !void {
-        const keys = try ctx.arloc.alloc(Key, rows.len);
-        for (rows, keys) |row, *key| key.* = row.key;
+    /// Lock every item of every row ascending by (table, key), whatever
+    /// order `items` is in. Both sources already yield ascending keys,
+    /// so the sort is one pass in practice; it makes the lock order
+    /// this node's own property rather than the child's. Items carry
+    /// their table in the key, so a multi-table output needs nothing
+    /// more; an absent slot has no row to lock.
+    fn lockInKeyOrder(ctx: *ExecCtx, items: []const Item) !void {
+        var keys: std.ArrayList(Key) = .empty;
+        for (items) |*item| {
+            if (_expr.Row.present(item)) try keys.append(ctx.arloc, item.key);
+        }
 
         // Keys are distinct rows, so stability is moot; the unstable
         // sort has no scratch cache to poison-fill per statement.
-        std.mem.sortUnstable(Key, keys, {}, lessThanKey);
-        const hashes = try ctx.arloc.alloc(u64, keys.len);
-        for (keys, hashes) |key, *h| {
+        std.mem.sortUnstable(Key, keys.items, {}, lessThanKey);
+        const hashes = try ctx.arloc.alloc(u64, keys.items.len);
+        for (keys.items, hashes) |key, *h| {
             h.* = ctx.tx.rowHash(key.table_id, key.primary);
         }
         try ctx.tx.lockRows(hashes);
@@ -1180,7 +1240,7 @@ pub const Materialize = struct {
         if (!ctx.lock) return self.fill(ctx, batch);
 
         const rows = try self.gatherAndLockRows(ctx, batch);
-        batch.reset();
+        try batch.reset(self.width);
 
         const n = batch.appendRefs(rows[self.pos..]);
         self.pos += n;

@@ -135,6 +135,9 @@ fn badParamMsg(alloc: std.mem.Allocator, number: i64) parser.ParseError!String {
 
 pub const Insert = struct {
     table: String, // borrowed
+    /// `INSERT INTO t AS x`: what a qualifier in ON CONFLICT's SET and
+    /// WHERE matches instead of the table's name (borrowed).
+    alias: ?String = null,
     columns: ?[]String, // borrowed target columns; null = positional (all columns)
     rows: [][]Literal, // borrowed rows of literals
     on_conflict: ?OnConflict = null,
@@ -282,8 +285,67 @@ pub const Explain = struct {
     select: Select,
 };
 
+/// One table of a FROM, under its alias when one was written
+/// (`orders o`). Both borrowed.
+pub const Source = struct {
+    table: String,
+    alias: ?String = null,
+
+    /// The name a qualifier matches: the alias, else the table.
+    pub fn name(self: Source) String {
+        return self.alias orelse self.table;
+    }
+};
+
+pub const JoinKind = enum { inner, left, full, cross };
+
+pub const JoinCond = union(enum) {
+    none,
+    on: Where,
+    using: []const String,
+    natural,
+};
+
+pub const Join = struct {
+    kind: JoinKind,
+    left: *const From,
+    right: *const From,
+    cond: JoinCond,
+};
+
+/// The FROM as a tree: a table, or a join of two subtrees. RIGHT is
+/// parsed as LEFT with its sides swapped, and a comma list as CROSS
+/// joins, left to right, so nothing downstream knows either form.
+pub const From = union(enum) {
+    source: Source,
+    join: Join,
+
+    /// The one table of a FROM without a join.
+    pub fn sole(self: From) ?Source {
+        return switch (self) {
+            .source => |src| src,
+            .join => null,
+        };
+    }
+
+    /// Every table, left to right, appended to `out`.
+    pub fn sources(
+        self: *const From,
+        alloc: std.mem.Allocator,
+        out: *std.ArrayList(Source),
+    ) std.mem.Allocator.Error!void {
+        switch (self.*) {
+            .source => |src| try out.append(alloc, src),
+            .join => |j| {
+                try j.left.sources(alloc, out);
+                try j.right.sources(alloc, out);
+            },
+        }
+    }
+};
+
 pub const Select = struct {
-    table: String, // borrowed
+    from: From,
     projection: Projection,
     where: ?Where,
     /// FOR UPDATE: lock every matched row exclusively (held to txn end).
@@ -322,6 +384,8 @@ pub const SelectRow = struct {
 
 pub const Delete = struct {
     table: String, // borrowed
+    /// `DELETE FROM t AS x`: the WHERE's qualifier (borrowed).
+    alias: ?String = null,
     where: ?Where, // null = delete every row
     /// RETURNING: the deleted rows as they were, projected.
     returning: ?Projection = null,
@@ -337,7 +401,7 @@ pub const Delete = struct {
 /// because a union cannot hold itself by value.
 pub const Expr = union(enum) {
     literal: Literal,
-    column: String, // borrowed
+    column: ColumnRef,
     /// `EXCLUDED.column` in ON CONFLICT DO UPDATE: the row the INSERT
     /// proposed (borrowed name).
     excluded: String,
@@ -364,6 +428,13 @@ pub const Expr = union(enum) {
     };
 };
 
+/// A column as written, `a` or `t.a`: the qualifier is the table's
+/// name or alias, which the scope resolves (scope.zig). Both borrowed.
+pub const ColumnRef = struct {
+    qualifier: ?String = null,
+    name: String,
+};
+
 /// One SET assignment: `column = expr`.
 pub const SetClause = struct {
     column: String, // borrowed
@@ -372,6 +443,8 @@ pub const SetClause = struct {
 
 pub const Update = struct {
     table: String, // borrowed
+    /// `UPDATE t AS x`: the SET's and WHERE's qualifier (borrowed).
+    alias: ?String = null,
     sets: []SetClause, // borrowed
     where: ?Where, // null = update every row
     /// RETURNING: the rows as rewritten, projected.
@@ -542,6 +615,16 @@ fn relname(
 ) parser.ParseError!String {
     if (rv == null) return "";
     return dup(alloc, rv.*.relname);
+}
+
+/// The alias a statement gave its table (`UPDATE t AS x`), copied;
+/// null without one. The grammar allows no column list here.
+fn aliasOf(
+    alloc: std.mem.Allocator,
+    rv: [*c]c.RangeVar,
+) parser.ParseError!?String {
+    if (rv == null or rv.*.alias == null) return null;
+    return try dup(alloc, rv.*.alias.*.aliasname);
 }
 
 /// The constant `p` is, seeing through one cast of a constant to a
@@ -925,6 +1008,7 @@ fn parseInsert(
 
     return .{ .insert = .{
         .table = try relname(alloc, is.relation),
+        .alias = try aliasOf(alloc, is.relation),
         .columns = columns,
         .rows = rows,
         .on_conflict = on_conflict,
@@ -1175,11 +1259,22 @@ const ParsedWhere = union(enum) {
     }
 };
 
-/// The column a WHERE operand names — the last field of a qualified
-/// reference, copied — or null when the operand is not a plain column.
-fn columnOf(alloc: std.mem.Allocator, p: anytype) parser.ParseError!?String {
+/// The column an operand names, `a` or `t.a`, copied; null when the
+/// operand is not a plain column. A three-part name would need a
+/// schema, which nothing here has.
+fn columnOf(alloc: std.mem.Allocator, p: anytype) parser.ParseError!?ColumnRef {
     const cr = parser.cast(c.ColumnRef, p) orelse return null;
-    return lastName(alloc, cr.fields);
+    const fields = parser.items(cr.fields);
+    const name = try lastName(alloc, cr.fields) orelse return null;
+    return switch (fields.len) {
+        1 => .{ .name = name },
+        2 => blk: {
+            const q = parser.cast(c.String, parser.nodeAt(cr.fields, 0)) orelse
+                break :blk null;
+            break :blk .{ .qualifier = try dup(alloc, q.sval), .name = name };
+        },
+        else => null,
+    };
 }
 
 /// Whether `p` is `EXCLUDED.column`: a two-part column reference
@@ -1702,12 +1797,11 @@ fn parseSelect(
             return invalid("ORDER BY and OFFSET need a FROM");
         return parseSelectRow(alloc, ss, limit);
     }
-    if (from.len != 1)
-        return invalid("SELECT must read exactly one table");
-    const rv = parser.cast(c.RangeVar, from[0].ptr_value) orelse
-        return invalid("only table sources are supported");
-
     var params = ParamTally{};
+    const from_tree = switch (try parseFrom(alloc, &params, from)) {
+        .from => |f| f,
+        .invalid => |msg| return invalid(msg),
+    };
     const parsed = try parseTargets(alloc, &params, ss.targetList, .select);
     const projection = switch (parsed) {
         .projection => |x| x,
@@ -1761,7 +1855,7 @@ fn parseSelect(
     }
 
     return .{ .select = .{
-        .table = try dup(alloc, rv.relname),
+        .from = from_tree.*,
         .projection = projection,
         .where = where,
         .for_update = for_update,
@@ -1770,6 +1864,109 @@ fn parseSelect(
         .order_by = order_by,
         .param_count = params.count,
     } };
+}
+
+const ParsedFrom = union(enum) { from: *const From, invalid: String };
+
+/// The FROM items, a comma list folded into CROSS joins left to right.
+fn parseFrom(
+    alloc: std.mem.Allocator,
+    params: *ParamTally,
+    items: []const c.ListCell,
+) parser.ParseError!ParsedFrom {
+    var acc: ?*const From = null;
+    for (items) |cell| {
+        const item = switch (try parseFromItem(alloc, params, cell.ptr_value)) {
+            .from => |f| f,
+            .invalid => |msg| return .{ .invalid = msg },
+        };
+        const left = acc orelse {
+            acc = item;
+            continue;
+        };
+        const join = try alloc.create(From);
+        join.* = .{ .join = .{
+            .kind = .cross,
+            .left = left,
+            .right = item,
+            .cond = .none,
+        } };
+        acc = join;
+    }
+    return .{ .from = acc.? };
+}
+
+/// A table with its alias, or a join of two items: INNER, LEFT, FULL,
+/// CROSS, and RIGHT as LEFT with the sides swapped, with ON, USING or
+/// NATURAL. A subquery or a function in FROM is refused.
+fn parseFromItem(
+    alloc: std.mem.Allocator,
+    params: *ParamTally,
+    p: anytype,
+) parser.ParseError!ParsedFrom {
+    if (parser.cast(c.RangeVar, p)) |rv| {
+        var src = Source{ .table = try dup(alloc, rv.relname) };
+        if (rv.alias != null) {
+            if (parser.items(rv.alias.*.colnames).len > 0) return .{
+                .invalid = "column aliases in FROM are not supported",
+            };
+            src.alias = try dup(alloc, rv.alias.*.aliasname);
+        }
+        const out = try alloc.create(From);
+        out.* = .{ .source = src };
+        return .{ .from = out };
+    }
+    const je = parser.cast(c.JoinExpr, p) orelse
+        return .{ .invalid = "only tables are supported in FROM" };
+    if (je.alias != null or je.join_using_alias != null)
+        return .{ .invalid = "an alias on a join is not supported" };
+    var left = switch (try parseFromItem(alloc, params, je.larg)) {
+        .from => |f| f,
+        .invalid => |msg| return .{ .invalid = msg },
+    };
+    var right = switch (try parseFromItem(alloc, params, je.rarg)) {
+        .from => |f| f,
+        .invalid => |msg| return .{ .invalid = msg },
+    };
+    var kind: JoinKind = switch (je.jointype) {
+        c.JOIN_INNER => .inner,
+        c.JOIN_LEFT => .left,
+        c.JOIN_FULL => .full,
+        c.JOIN_RIGHT => blk: {
+            std.mem.swap(*const From, &left, &right);
+            break :blk .left;
+        },
+        else => return .{ .invalid = "unsupported join type" },
+    };
+    var cond: JoinCond = .none;
+    if (je.isNatural) {
+        cond = .natural;
+    } else if (parser.items(je.usingClause).len > 0) {
+        const cells = parser.items(je.usingClause);
+        const names = try alloc.alloc(String, cells.len);
+        for (cells, names) |cell, *name| {
+            const s = parser.cast(c.String, cell.ptr_value) orelse
+                return .{ .invalid = "unsupported USING clause" };
+            name.* = try dup(alloc, s.sval);
+        }
+        cond = .{ .using = names };
+    } else if (je.quals != null) {
+        cond = switch (try parseWhere(alloc, params, parser.asNode(je.quals))) {
+            .where => |w| .{ .on = w },
+            .invalid => |msg| return .{ .invalid = msg },
+        };
+    }
+    // `a JOIN b` with no condition is what the grammar makes of CROSS
+    // JOIN; an outer join always has one.
+    if (kind == .inner and cond == .none) kind = .cross;
+    const out = try alloc.create(From);
+    out.* = .{ .join = .{
+        .kind = kind,
+        .left = left,
+        .right = right,
+        .cond = cond,
+    } };
+    return .{ .from = out };
 }
 
 /// An integer constant's value; null for a constant of another kind.
@@ -1997,7 +2194,8 @@ fn targetName(
 
 fn exprName(expr: Expr) ?String {
     return switch (expr) {
-        .column, .excluded => |name| name,
+        .column => |ref| ref.name,
+        .excluded => |name| name,
         .call => |call| call.func.name,
         .cast => |cast| exprName(cast.expr.*) orelse cast.name,
         .literal, .binop => null,
@@ -2125,6 +2323,7 @@ fn parseDelete(
 
     return .{ .delete = .{
         .table = try relname(alloc, ds.relation),
+        .alias = try aliasOf(alloc, ds.relation),
         .where = where,
         .returning = returning,
         .param_count = params.count,
@@ -2168,6 +2367,7 @@ fn parseUpdate(
 
     return .{ .update = .{
         .table = try relname(alloc, us.relation),
+        .alias = try aliasOf(alloc, us.relation),
         .sets = sets,
         .where = where,
         .returning = returning,

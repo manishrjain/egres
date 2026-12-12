@@ -130,7 +130,15 @@ const Fixture = struct {
         );
         const stmt = try sql.parse.statement(a, text);
         const pred = try a.create(Pred);
-        pred.* = try sql.pred.bind(a, &self.tbl, stmt.select.where.?, .{});
+        const sources = [_]sql.scope.Source{
+            .{ .alias = "t", .tbl = &self.tbl, .slot = 0 },
+        };
+        pred.* = try sql.pred.bind(
+            a,
+            .{ .sources = &sources },
+            stmt.select.where.?,
+            .{},
+        );
         return sql.plan.plan(a, &self.tbl, pred, opts);
     }
 
@@ -143,7 +151,7 @@ const Fixture = struct {
         nulls_first: bool,
     ) !sql.exec.SortKey {
         const node = try self.arena.allocator().create(sql.expr.Node);
-        node.* = .{ .column = self.tbl.column(name).? };
+        node.* = .{ .column = .{ .slot = 0, .col = self.tbl.column(name).? } };
         return .{ .node = node, .desc = desc, .nulls_first = nulls_first };
     }
 };

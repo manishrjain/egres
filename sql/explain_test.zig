@@ -154,13 +154,21 @@ const Fixture = struct {
         );
         const stmt = try sql.parse.statement(arloc, text);
         const pred = try arloc.create(Pred);
-        pred.* = try sql.pred.bind(arloc, &self.tbl, stmt.select.where.?, .{});
+        const sources = [_]sql.scope.Source{
+            .{ .alias = "t", .tbl = &self.tbl, .slot = 0 },
+        };
+        pred.* = try sql.pred.bind(
+            arloc,
+            .{ .sources = &sources },
+            stmt.select.where.?,
+            .{},
+        );
         return sql.plan.plan(arloc, &self.tbl, pred, opts);
     }
 
     fn sortKey(self: *Fixture, name: String, desc: bool) !sql.exec.SortKey {
         const node = try self.arena.allocator().create(sql.expr.Node);
-        node.* = .{ .column = self.tbl.column(name).? };
+        node.* = .{ .column = .{ .slot = 0, .col = self.tbl.column(name).? } };
         return .{ .node = node, .desc = desc, .nulls_first = desc };
     }
 
@@ -309,7 +317,10 @@ test "sql.explain: EXPLAIN parses, ANALYZE and other formats do not" {
         const stmt = try sql.parse.statement(arloc, case.sql);
         try testing.expectEqual(case.kind, std.meta.activeTag(stmt));
         if (stmt == .explain) {
-            try testing.expectEqualStrings("t", stmt.explain.select.table);
+            try testing.expectEqualStrings(
+                "t",
+                stmt.explain.select.from.sole().?.table,
+            );
         }
     }
 }
