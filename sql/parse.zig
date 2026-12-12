@@ -278,6 +278,10 @@ pub const Where = union(enum) {
     pub const BoolIs = enum { true_, false_, unknown };
 };
 
+pub const Explain = struct {
+    select: Select,
+};
+
 pub const Select = struct {
     table: String, // borrowed
     projection: Projection,
@@ -403,6 +407,8 @@ pub const Stmt = union(enum) {
     insert: Insert,
     select: Select,
     select_row: SelectRow,
+    /// EXPLAIN of a SELECT with a FROM: planned, printed, never run.
+    explain: Explain,
     delete: Delete,
     update: Update,
     begin_txn,
@@ -435,6 +441,7 @@ pub const Stmt = union(enum) {
             .insert => |ins| ins.param_count,
             .select => |sel| sel.param_count,
             .select_row => |sr| sr.param_count,
+            .explain => |ex| ex.select.param_count,
             .delete => |del| del.param_count,
             .update => |up| up.param_count,
             else => 0,
@@ -472,6 +479,7 @@ pub fn statement(alloc: std.mem.Allocator, sql: String) parser.ParseError!Stmt {
     if (parser.cast(c.IndexStmt, node)) |s| return parseCreateIndex(alloc, s);
     if (parser.cast(c.InsertStmt, node)) |s| return parseInsert(alloc, s);
     if (parser.cast(c.SelectStmt, node)) |s| return parseSelect(alloc, s);
+    if (parser.cast(c.ExplainStmt, node)) |s| return parseExplain(alloc, s);
     if (parser.cast(c.DeleteStmt, node)) |s| return parseDelete(alloc, s);
     if (parser.cast(c.UpdateStmt, node)) |s| return parseUpdate(alloc, s);
     if (parser.cast(c.TransactionStmt, node)) |s|
@@ -1605,6 +1613,51 @@ fn funcName(fc: *const c.FuncCall) ?String {
 /// [ORDER BY ...] [LIMIT n] [OFFSET n], or expressions with no FROM
 /// (parseSelectRow). Joins, subqueries and GROUP BY / DISTINCT /
 /// HAVING are rejected.
+/// EXPLAIN [( option, ... )] SELECT: text format of a SELECT with a
+/// FROM. ANALYZE would run the statement, which nothing here does
+/// yet; COSTS, VERBOSE and the rest change nothing and are ignored.
+fn parseExplain(
+    alloc: std.mem.Allocator,
+    s: *const c.ExplainStmt,
+) parser.ParseError!Stmt {
+    for (parser.items(s.options)) |cell| {
+        const de = parser.cast(c.DefElem, cell.ptr_value) orelse continue;
+        const name = parser.str(de.defname);
+        if (std.mem.eql(u8, name, "analyze") and defElemTrue(de)) {
+            return invalid("EXPLAIN ANALYZE is not supported");
+        }
+        if (std.mem.eql(u8, name, "format")) {
+            const arg = parser.cast(c.String, de.arg) orelse
+                return invalid("EXPLAIN FORMAT takes a format name");
+            if (!std.ascii.eqlIgnoreCase(parser.str(arg.sval), "text")) {
+                return invalid("EXPLAIN supports FORMAT TEXT only");
+            }
+        }
+    }
+    const ss = parser.cast(c.SelectStmt, s.query) orelse
+        return invalid("EXPLAIN supports SELECT only");
+    const inner = try parseSelect(alloc, ss);
+    return switch (inner) {
+        .select => |sel| .{ .explain = .{ .select = sel } },
+        .invalid, .unsupported => inner,
+        else => invalid("EXPLAIN supports SELECT ... FROM only"),
+    };
+}
+
+/// An option's value as Postgres's defGetBoolean reads it: absent is
+/// true, else the integer, boolean or string it was given.
+fn defElemTrue(de: *const c.DefElem) bool {
+    if (de.arg == null) return true;
+    if (parser.cast(c.Integer, de.arg)) |n| return n.ival != 0;
+    if (parser.cast(c.Boolean, de.arg)) |b| return b.boolval;
+    if (parser.cast(c.String, de.arg)) |str| {
+        const v = parser.str(str.sval);
+        return std.ascii.eqlIgnoreCase(v, "true") or
+            std.ascii.eqlIgnoreCase(v, "on") or std.mem.eql(u8, v, "1");
+    }
+    return true;
+}
+
 fn parseSelect(
     alloc: std.mem.Allocator,
     ss: *const c.SelectStmt,

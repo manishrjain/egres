@@ -19,6 +19,7 @@ const pgwire = @import("pgwire");
 const zdb = @import("zdb");
 
 const _exec = @import("exec.zig");
+const _explain = @import("explain.zig");
 const _expr = @import("expr.zig");
 const _parse = @import("parse.zig");
 const _key = @import("key.zig");
@@ -26,6 +27,7 @@ const _plan = @import("plan.zig");
 const _pred = @import("pred.zig");
 const _row = @import("row.zig");
 const _schema = @import("schema.zig");
+const _stats = @import("stats.zig");
 const _table = @import("table.zig");
 const _txn = @import("txn.zig");
 const _value = @import("value.zig");
@@ -189,6 +191,69 @@ pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !voi
     // Postgres counts the updated rows in the tag too.
     const tag = try std.fmt.allocPrint(arloc, "INSERT 0 {d}", .{affected});
     try state.sendCommandComplete(tag);
+}
+
+/// EXPLAIN SELECT: the SELECT bound and planned as `select` plans it,
+/// then printed (explain.zig) instead of run, one text row per line
+/// under a QUERY PLAN column, as Postgres answers. The table is
+/// opened under the statement's txn like any read, so the schema and
+/// the index validity the plan reads are the ones a run would see.
+pub fn explain(self: *Handler, state: *pgwire.ConnState, ex: _parse.Explain) !void {
+    const sel = ex.select;
+    const ns = try self.sessionNamespace(state) orelse return;
+
+    var arena = fiber.ctx().newArena();
+    defer arena.deinit();
+    const arloc = arena.allocator();
+
+    const dml = (try self.dmlTxn(state, ns, sel.table)) orelse return;
+    const tx = dml.tx;
+    const table_key = dml.table_key;
+    const tbl = self.openTable(table_key) catch |err| {
+        log.err("explain '{s}': load schema: {s}", .{ sel.table, @errorName(err) });
+        return replyError(state, "failed to load table schema");
+    };
+
+    const is_count = sel.projection == .count_star;
+    const keys = (try sortKeysOrReply(
+        state,
+        arloc,
+        tbl,
+        sel.order_by,
+        self.portal.params,
+    )) orelse return;
+    var plan = (try planFor(state, arloc, tbl, sel.where, self.portal.params, .{
+        .read_ts = tx.read_ts,
+        .keep_value = !is_count,
+        .limit = if (is_count) null else sel.limit,
+        .count_only = is_count,
+        .order_by = keys,
+        .offset = if (is_count) 0 else sel.offset,
+    })) orelse return;
+    defer plan.deinit();
+
+    var tstats = try _stats.tableStats(arloc, tx.forest, table_key);
+    const lines = try _explain.render(
+        arloc,
+        tbl,
+        sel.table,
+        &plan,
+        if (tstats) |*ts| ts else null,
+    );
+
+    if (self.mode == .simple) try describeExplain(state);
+    for (lines) |line| {
+        var dw = try state.beginDataRow(1);
+        try (try dw.beginColumn()).writeAll(line);
+        dw.endColumn();
+        try dw.finish();
+    }
+    try state.sendCommandComplete("EXPLAIN");
+}
+
+/// EXPLAIN's one column, as Postgres names it.
+pub fn describeExplain(state: *pgwire.ConnState) !void {
+    try state.sendRowDescription(&.{.{ .name = "QUERY PLAN" }});
 }
 
 pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !void {

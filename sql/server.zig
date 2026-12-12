@@ -976,6 +976,7 @@ pub const Handler = struct {
                 try state.sendNoData(),
             .select_row => |sr| try _dml.describeSelectRow(self, state, sr),
             .show_var => |show| try describeShow(state, show),
+            .explain => try _dml.describeExplain(state),
             else => try state.sendNoData(),
         }
     }
@@ -1020,7 +1021,9 @@ pub const Handler = struct {
             .drop_table => |dt| try _ddl.dropTable(self, state, dt),
             .create_index => |ci| try _index_ddl.createIndex(self, state, ci),
             .drop_index => |di| try _index_ddl.dropIndex(self, state, di),
-            .insert, .select, .delete, .update => try self.runDml(state, stmt),
+            .insert, .select, .delete, .update, .explain => {
+                try self.runDml(state, stmt);
+            },
             .select_row => |sr| try _dml.selectRow(self, state, sr),
             .begin_txn => try self.beginTxn(state),
             .commit_txn => try self.endTxn(state, true),
@@ -1079,6 +1082,7 @@ pub const Handler = struct {
                 .select => |sel| _dml.select(self, state, sel),
                 .delete => |del| _dml.delete(self, state, del),
                 .update => |up| _dml.update(self, state, up),
+                .explain => |ex| _dml.explain(self, state, ex),
                 else => unreachable,
             };
             result catch |err| {

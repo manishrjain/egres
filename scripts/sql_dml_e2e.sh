@@ -75,6 +75,13 @@ expect "negative egid rejected (uint8 parse)" "overflow" q "SELECT name FROM t W
 expect "WHERE on payload column" "b" v "SELECT name FROM t WHERE id = 2;"
 expect "SELECT egid, id, name" "(2 rows)" q "SELECT egid, id, name FROM t;"
 
+# --- EXPLAIN: the plan printed, never run ----------------------------------
+expect "EXPLAIN scans a table without an index" "Seq scan on t" q "EXPLAIN SELECT * FROM t WHERE name = 'a';"
+expect "EXPLAIN prints the filter" "Filter: name = 'a'" q "EXPLAIN SELECT * FROM t WHERE name = 'a';"
+expect "EXPLAIN prints a LIMIT" "Limit 1" q "EXPLAIN SELECT * FROM t LIMIT 1;"
+expect "EXPLAIN ANALYZE is refused" "not supported" q "EXPLAIN ANALYZE SELECT * FROM t;"
+expect "EXPLAIN leaves the table alone" "(2 rows)" q "SELECT * FROM t;"
+
 # --- boolean WHERE: AND / OR / NOT, precedence, egid conjunct --------------
 expect "AND" "a" v "SELECT name FROM t WHERE id = 1 AND name = 'a';"
 expect "AND no match" "(0 rows)" q "SELECT name FROM t WHERE id = 1 AND name = 'b';"

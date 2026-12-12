@@ -40,6 +40,8 @@
 //!         zdb's cached MergedStats record.
 //! estimate: rows / selectivity — how many rows a WHERE keeps, from
 //!         the table's statistics.
+//! explain: render — EXPLAIN's text, a SELECT's plan with the rows
+//!         estimated for each node.
 
 const std = @import("std");
 
@@ -65,6 +67,7 @@ pub const expr = @import("sql/expr.zig");
 pub const funcs = @import("sql/funcs.zig");
 pub const stats = @import("sql/stats.zig");
 pub const estimate = @import("sql/estimate.zig");
+pub const explain = @import("sql/explain.zig");
 
 pub const Server = server.Server;
 pub const default_database = server.default_database;
