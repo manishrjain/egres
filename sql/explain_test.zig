@@ -25,6 +25,9 @@ const Fixture = struct {
     arena: std.heap.ArenaAllocator,
     tbl: sql.table.Table,
     stats: TableStats,
+    /// The scope's one source, over `tbl`; set by `scope`, once the
+    /// fixture has its final address.
+    sources: [1]sql.scope.Source = undefined,
 
     fn init() !Fixture {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -144,11 +147,23 @@ const Fixture = struct {
         self.arena.deinit();
     }
 
+    fn oneScope(self: *Fixture) sql.expr.Scope {
+        self.sources = .{.{
+            .alias = "t",
+            .table = &self.tbl,
+            .slot = 0,
+        }};
+        return .{ .sources = &self.sources };
+    }
+
     /// `SELECT * FROM t WHERE <where>` planned with `opts`; an empty
     /// `where` is no WHERE at all.
     fn planFor(self: *Fixture, where: String, opts: sql.plan.Options) !Plan {
         const arloc = self.arena.allocator();
-        if (where.len == 0) return sql.plan.plan(arloc, &self.tbl, null, opts);
+        const scope = self.oneScope();
+        if (where.len == 0) {
+            return sql.plan.plan(arloc, scope, &.{ .source = 0 }, null, opts);
+        }
         const text = try std.fmt.allocPrint(
             arloc,
             "SELECT * FROM t WHERE {s}",
@@ -156,16 +171,8 @@ const Fixture = struct {
         );
         const stmt = try sql.parse.statement(arloc, text);
         const pred = try arloc.create(Pred);
-        const sources = [_]sql.scope.Source{
-            .{ .alias = "t", .tbl = &self.tbl, .slot = 0 },
-        };
-        pred.* = try sql.pred.bind(
-            arloc,
-            .{ .sources = &sources },
-            stmt.select.where.?,
-            .{},
-        );
-        return sql.plan.plan(arloc, &self.tbl, pred, opts);
+        pred.* = try sql.pred.bind(arloc, scope, stmt.select.where.?, .{});
+        return sql.plan.plan(arloc, scope, &.{ .source = 0 }, pred, opts);
     }
 
     fn sortKey(self: *Fixture, name: String, desc: bool) !sql.exec.SortKey {
@@ -186,9 +193,9 @@ const Fixture = struct {
         defer plan.deinit();
         return sql.explain.render(
             self.arena.allocator(),
-            &self.tbl,
+            self.oneScope(),
             &plan,
-            if (stats) &self.stats else null,
+            &.{if (stats) self.stats else null},
         );
     }
 };
@@ -324,4 +331,76 @@ test "sql.explain: EXPLAIN parses, ANALYZE and other formats do not" {
             );
         }
     }
+}
+
+/// `t` and `t u`, the same table twice, planned as dml.zig would plan
+/// the statement: each source its slot, the ON bound. Statistics for
+/// `t` only.
+fn explainJoin(fx: *Fixture, text: String) ![]const String {
+    const arloc = fx.arena.allocator();
+    const sources = try arloc.alloc(sql.scope.Source, 2);
+    sources[0] = .{
+        .alias = "t",
+        .table = &fx.tbl,
+        .slot = 0,
+    };
+    sources[1] = .{
+        .alias = "u",
+        .table = &fx.tbl,
+        .slot = 1,
+    };
+    const scope = sql.expr.Scope{ .sources = sources };
+    const stmt = try sql.parse.statement(arloc, text);
+    const j = stmt.select.from.join;
+    const on = try arloc.create(Pred);
+    on.* = try sql.pred.bind(arloc, scope, j.cond.on, .{});
+    const left = try arloc.create(sql.plan.From);
+    left.* = .{ .source = 0 };
+    const right = try arloc.create(sql.plan.From);
+    right.* = .{ .source = 1 };
+    const from = sql.plan.From{ .join = .{
+        .kind = j.kind,
+        .left = left,
+        .right = right,
+        .on = on,
+    } };
+    var pred: ?*const Pred = null;
+    if (stmt.select.where) |where| {
+        const p = try arloc.create(Pred);
+        p.* = try sql.pred.bind(arloc, scope, where, .{});
+        pred = p;
+    }
+    var plan = try sql.plan.plan(arloc, scope, &from, pred, stream);
+    defer plan.deinit();
+    return sql.explain.render(arloc, scope, &plan, &.{ fx.stats, null });
+}
+
+test "sql.explain: an index join names its index, key and outer plan" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    try expectLines(try explainJoin(&fx,
+        \\SELECT * FROM t JOIN t u ON t.b = u.a WHERE t.c = 'x'
+    ), &.{
+        "Index join using t_pkey on u  (rows=unknown)",
+        "  Key: t.b",
+        "  ->  Seq scan on t  (rows=5)",
+        "        Filter: t.c = 'x'",
+    });
+    try expectLines(try explainJoin(&fx,
+        \\SELECT * FROM t JOIN t u ON t.b = u.a AND u.c = 'x'
+    ), &.{
+        "Index join using t_pkey on u  (rows=unknown)",
+        "  Key: t.b",
+        "  Match: u.c = 'x'",
+        "  ->  Seq scan on t  (rows=1000)",
+    });
+    try expectLines(try explainJoin(&fx,
+        \\SELECT * FROM t LEFT JOIN t u ON t.b = u.a WHERE u.c = 'x'
+    ), &.{
+        "Filter  (rows=unknown)",
+        "  Filter: u.c = 'x'",
+        "  ->  Left index join using t_pkey on u  (rows=unknown)",
+        "        Key: t.b",
+        "        ->  Seq scan on t  (rows=1000)",
+    });
 }

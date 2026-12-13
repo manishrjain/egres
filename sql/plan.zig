@@ -1,13 +1,10 @@
 // Copyright 2026 Manish R Jain
 // SPDX-License-Identifier: Apache-2.0
 
-//! The planner: the one place that chooses index vs. scan. A bound
-//! Pred (pred.zig) in, a tree of exec nodes out — `materialize →
-//! [sort →] (seq_scan | fetch(bitmap | walk))` — with the WHOLE
-//! predicate re-checked on the source, so a bitmap only has to be a
-//! SUPERSET of the rows and no remainder is ever computed. Files form
-//! a DAG: plan → exec → pred; dml.zig calls `plan` and drives the
-//! tree.
+//! The planner: a bound FROM tree and a predicate in, a tree of exec
+//! nodes out. It decides only which rows are READ — index or scan,
+//! which side of a join drives. Every node re-checks the predicate
+//! placed on it, so a bitmap only has to be a superset of the rows.
 
 const std = @import("std");
 const zdb = @import("zdb");
@@ -20,15 +17,44 @@ const _table = @import("table.zig");
 const _value = @import("value.zig");
 const String = _value.String;
 
+const _expr = @import("expr.zig");
+const _scope = @import("scope.zig");
+
 const BitmapNode = _exec.BitmapNode;
+const IndexJoin = _exec.IndexJoin;
 const IndexRange = _exec.IndexRange;
 const IndexWalk = _exec.IndexWalk;
+const Node = _expr.Node;
 const Pred = _pred.Pred;
 const RowNode = _exec.RowNode;
+const Scope = _scope.Scope;
 const zroar = zdb.zroar;
 
-/// Planning allocates and nothing else can fail.
-const Error = std.mem.Allocator.Error;
+/// Planning allocates; a join the index join cannot run is refused
+/// (`UnsupportedJoin`), nothing else fails.
+pub const Error = error{ OutOfMemory, UnsupportedJoin };
+
+/// The FROM tree bound to the scope: a source is its slot, a join its
+/// sides and its bound ON (null for a cross join). dml.zig builds it.
+pub const From = union(enum) {
+    source: u8,
+    join: Join,
+
+    pub const Join = struct {
+        kind: _parse.JoinKind,
+        left: *const From,
+        right: *const From,
+        on: ?*const Pred,
+    };
+
+    /// The slots under the tree, bit i for slot i.
+    pub fn slots(self: *const From) u16 {
+        return switch (self.*) {
+            .source => |slot| @as(u16, 1) << @intCast(slot),
+            .join => |j| j.left.slots() | j.right.slots(),
+        };
+    }
+};
 
 pub const Options = struct {
     /// The statement's snapshot. An index is read only when it is
@@ -41,15 +67,11 @@ pub const Options = struct {
     /// LIMIT: stop after this many rows. Under a locking statement
     /// that is how many rows are gathered and locked.
     limit: ?usize = null,
-    /// count(*): the rows are never looked at, so a sequential scan
-    /// counts the ones that pass the predicate into `Batch.counted`
-    /// instead of appending them.
+    /// count(*): a sequential scan counts the rows that pass into
+    /// `Batch.counted` instead of appending them.
     count_only: bool = false,
-    /// ORDER BY: the bound keys, first key first; empty = the source's
-    /// order. An index walked in key order is the ordering when it can
-    /// be (walkFor); else a Sort node reads every row before the first
-    /// goes out, dropping as it reads those past LIMIT plus OFFSET
-    /// when there is a LIMIT.
+    /// ORDER BY keys, first key first; empty = the source's order. Met
+    /// by an index walk when one can (walkFor), else by a Sort node.
     order_by: []const _exec.SortKey = &.{},
     /// OFFSET: rows dropped before the first one produced, after the
     /// ordering.
@@ -57,10 +79,8 @@ pub const Options = struct {
 };
 
 pub const Plan = struct {
-    /// Always a Materialize — the root that bounds the result and, for
-    /// a locking statement (ExecCtx.lock), gathers and locks it — over
-    /// the source: a seq_scan, or a fetch over a bitmap tree or an
-    /// index walk.
+    /// Always a Materialize over the source tree: it bounds the result
+    /// and, for a locking statement (ExecCtx.lock), gathers and locks it.
     root: *RowNode,
 
     /// Frees the tree's resources; the nodes' memory belongs to the
@@ -70,48 +90,28 @@ pub const Plan = struct {
     }
 };
 
-/// Build the plan for `pred` (null: every row) over `tbl`. Nodes,
-/// literal egid sets and encoded index keys live in `arloc`, the
-/// statement arena. Choosing is only about which rows are READ — the
-/// source re-checks the whole predicate per row, so a term the bitmap
-/// already decided costs one more cell compare, never a wrong answer.
+/// The plan for `pred` (null: every row) over `from`: the source or
+/// join, a Sort unless the rows already come in order, a Materialize
+/// on top. Everything lives in `arloc`, the statement arena.
 pub fn plan(
     arloc: std.mem.Allocator,
-    tbl: *const _table.Table,
+    scope: Scope,
+    from: *const From,
     pred: ?*const Pred,
     opts: Options,
-) !Plan {
-    const src = try arloc.create(RowNode);
-    const walk = try walkFor(arloc, tbl, opts.read_ts, pred, opts.order_by);
-    if (walk) |w| {
-        src.* = .{ .fetch = .{
-            .egids = .{ .walk = w },
-            .pred = pred,
-            .keep_value = opts.keep_value,
-        } };
-    } else {
-        var bitmap: ?BitmapNode = null;
-        if (pred) |p| bitmap = try bitmapFor(arloc, tbl, opts.read_ts, p);
-        errdefer if (bitmap) |*bm| bm.deinit();
-
-        if (bitmap) |bm| {
-            const bnode = try arloc.create(BitmapNode);
-            bnode.* = bm;
-            src.* = .{ .fetch = .{
-                .egids = .{ .set = .{ .node = bnode } },
-                .pred = pred,
-                .keep_value = opts.keep_value,
-            } };
-        } else {
-            src.* = .{ .seq_scan = .{
-                .pred = pred,
-                .keep_value = opts.keep_value,
-                .count_only = opts.count_only,
-            } };
-        }
+) Error!Plan {
+    var src: *RowNode = undefined;
+    var ordered = false;
+    switch (from.*) {
+        .source => |slot| {
+            const leaf = try sourceNode(arloc, scope.sources[slot], pred, opts);
+            src = leaf.node;
+            ordered = leaf.ordered;
+        },
+        .join => |*j| src = try joinNode(arloc, scope, j, pred, opts),
     }
     var child = src;
-    if (walk == null and opts.order_by.len > 0) {
+    if (!ordered and opts.order_by.len > 0) {
         child = try arloc.create(RowNode);
         child.* = .{ .sort = .{
             .child = src,
@@ -128,15 +128,300 @@ pub fn plan(
     return .{ .root = root };
 }
 
-/// `SELECT * FROM t WHERE n > 5 ORDER BY n`: the index on n walked in
-/// key order IS the ordering — ASC with NULLs last, the key encoding's
-/// own — so the rows need no sort; `ORDER BY n DESC`, NULLs first, is
-/// the same walk in reverse. The two other NULL placements sort. Only
-/// for one key, a bare indexed column, and a WHERE that is comparisons
-/// on that column (each one narrows the walk) or absent: any other
-/// term would have the walk read the table through the index and
-/// filter, which a bitmap on that term plus a sort beats without
-/// knowing the table.
+const Leaf = struct {
+    node: *RowNode,
+    /// The node yields rows in `opts.order_by`'s order already.
+    ordered: bool,
+};
+
+/// One table's rows under `pred`: an index walk when it is the
+/// ordering, else a fetch over the bitmap `pred` answers to, else a
+/// scan. The node fills `source.slot`. For orders(id PRIMARY KEY,
+/// cust indexed, amount):
+///   WHERE id > 100 ORDER BY id      walk of orders_pkey from 100, ordered
+///   WHERE cust = 7 AND amount > 50  fetch of cust = 7's bitmap, filtered
+///   WHERE amount > 50               scan
+fn sourceNode(
+    arloc: std.mem.Allocator,
+    source: _scope.Source,
+    pred: ?*const Pred,
+    opts: Options,
+) Error!Leaf {
+    const tbl = source.table;
+    const node = try arloc.create(RowNode);
+    const walk = try walkFor(arloc, tbl, opts.read_ts, pred, opts.order_by);
+    if (walk) |w| {
+        node.* = .{ .fetch = .{
+            .table_id = tbl.key.table_id,
+            .slot = source.slot,
+            .egids = .{ .walk = w },
+            .pred = pred,
+            .keep_value = opts.keep_value,
+        } };
+        return .{ .node = node, .ordered = true };
+    }
+
+    var bitmap: ?BitmapNode = null;
+    if (pred) |p| bitmap = try bitmapFor(arloc, tbl, opts.read_ts, p);
+    errdefer if (bitmap) |*bm| bm.deinit();
+
+    if (bitmap) |bm| {
+        const bnode = try arloc.create(BitmapNode);
+        bnode.* = bm;
+        node.* = .{ .fetch = .{
+            .table_id = tbl.key.table_id,
+            .slot = source.slot,
+            .egids = .{ .set = .{ .node = bnode } },
+            .pred = pred,
+            .keep_value = opts.keep_value,
+        } };
+    } else {
+        node.* = .{ .seq_scan = .{
+            .table_id = tbl.key.table_id,
+            .slot = source.slot,
+            .pred = pred,
+            .keep_value = opts.keep_value,
+            .count_only = opts.count_only,
+        } };
+    }
+    return .{ .node = node, .ordered = false };
+}
+
+/// A subtree as a join's outer side: every row, with its value, since
+/// the join reads the key cell off it; counting and ordering happen
+/// above the join.
+fn outerNode(
+    arloc: std.mem.Allocator,
+    scope: Scope,
+    from: *const From,
+    pred: ?*const Pred,
+    opts: Options,
+) Error!*RowNode {
+    const leaf_opts = Options{ .read_ts = opts.read_ts };
+    return switch (from.*) {
+        .source => |slot| (try sourceNode(
+            arloc,
+            scope.sources[slot],
+            pred,
+            leaf_opts,
+        )).node,
+        .join => |*j| try joinNode(arloc, scope, j, pred, leaf_opts),
+    };
+}
+
+/// `left JOIN right ON ...` as an index join driven by the left: the
+/// ON (or, under INNER, the WHERE) must equate something on the left
+/// to an indexed column of the right; an inner join swaps its sides
+/// when that column is on the left. FULL, a joined right side and a
+/// join with no such equality are UnsupportedJoin: the hash and loop
+/// joins are not built yet.
+fn joinNode(
+    arloc: std.mem.Allocator,
+    scope: Scope,
+    j: *const From.Join,
+    where: ?*const Pred,
+    opts: Options,
+) Error!*RowNode {
+    if (j.kind == .full) return error.UnsupportedJoin;
+
+    const kind: IndexJoin.Kind = if (j.kind == .left) .left else .inner;
+    const on_terms: []const Pred = if (j.on) |on| on.topLevelAnds() else &.{};
+    const where_terms: []const Pred = if (where) |w| w.topLevelAnds() else &.{};
+    // Under an inner join a WHERE term is as good as an ON term.
+    const key_pools = [_][]const Pred{
+        on_terms,
+        if (kind == .inner) where_terms else &.{},
+    };
+
+    var outer = j.left;
+    var inner = j.right;
+    var key = keyOf(scope, outer, inner, opts.read_ts, &key_pools);
+    if (key == null and kind == .inner) {
+        key = keyOf(scope, inner, outer, opts.read_ts, &key_pools);
+        if (key != null) std.mem.swap(*const From, &outer, &inner);
+    }
+    const k = key orelse return error.UnsupportedJoin;
+    const inner_slot = inner.source;
+    const outer_mask = outer.slots();
+
+    var placed = Placed{};
+    try placed.put(arloc, kind, outer_mask, k.term, on_terms, .on);
+    try placed.put(arloc, kind, outer_mask, k.term, where_terms, .where);
+
+    const outer_pred = try conj(arloc, placed.outer.items);
+    const inner_src = scope.sources[inner_slot];
+    const node = try arloc.create(RowNode);
+    node.* = .{ .index_join = .{
+        .outer = try outerNode(arloc, scope, outer, outer_pred, opts),
+        .key_expr = k.outer,
+        .inner = .{
+            .table_id = inner_src.table.key.table_id,
+            .slot = inner_slot,
+            .index_table_id = k.idx.index_table_id,
+            .unique = k.idx.unique,
+        },
+        .kind = kind,
+        .match = try conj(arloc, placed.match.items),
+    } };
+    const output_pred = (try conj(arloc, placed.output.items)) orelse
+        return node;
+
+    const filter = try arloc.create(RowNode);
+    filter.* = .{ .filter = .{ .child = node, .pred = output_pred } };
+    return filter;
+}
+
+/// The equality a join is driven by: an outer expression against a
+/// column of the inner source that has a valid index.
+const JoinKey = struct {
+    term: *const Pred,
+    outer: *const Node,
+    idx: *const _table.Index,
+};
+
+/// The key `outer`'s rows probe `inner` with: null when `inner` is
+/// itself a join, or no term in `pools` is a lookup into it.
+fn keyOf(
+    scope: Scope,
+    outer: *const From,
+    inner: *const From,
+    read_ts: u64,
+    pools: []const []const Pred,
+) ?JoinKey {
+    const slot = switch (inner.*) {
+        .source => |slot| slot,
+        .join => return null,
+    };
+    const probe = Probe{
+        .inner = scope.sources[slot],
+        .outer_mask = outer.slots(),
+        .read_ts = read_ts,
+    };
+    return probe.first(pools);
+}
+
+/// What a join looks up with: the outer rows evaluate an expression,
+/// the inner source answers it from an index.
+const Probe = struct {
+    inner: _scope.Source,
+    outer_mask: u16,
+    read_ts: u64,
+
+    /// The first `=` in `pools` that is a lookup, either way round.
+    fn first(self: Probe, pools: []const []const Pred) ?JoinKey {
+        for (pools) |terms| for (terms) |*t| {
+            if (t.* != .cmp or t.cmp.op != .eq) continue;
+            const lhs = t.cmp.lhs;
+            const rhs = t.cmp.rhs;
+            if (self.key(t, lhs, rhs) orelse self.key(t, rhs, lhs)) |k|
+                return k;
+        };
+        return null;
+    }
+
+    /// `outer = inner` as a lookup: `outer` reads only the outer rows,
+    /// `inner` is an indexed column of the inner source of the same
+    /// type, so the outer cell's key is the index entry's.
+    fn key(
+        self: Probe,
+        term: *const Pred,
+        outer: *const Node,
+        inner: *const Node,
+    ) ?JoinKey {
+        const mask = outer.slots();
+        if (mask == 0 or mask & ~self.outer_mask != 0) return null;
+
+        const at = switch (inner.*) {
+            .column => |at| at,
+            else => return null,
+        };
+        if (at.slot != self.inner.slot or outer.ty() != at.col.ty) return null;
+        const idx = validIndex(self.inner.table, at.col, self.read_ts) orelse
+            return null;
+        return .{ .term = term, .outer = outer, .idx = idx };
+    }
+};
+
+/// Where a term beside an index join runs: as a filter under the join
+/// on the outer rows, as part of the match test per pair, or as a
+/// filter over the join's output. A row failing a filter is dropped; a
+/// pair failing the match is no match, and under LEFT the outer row
+/// still comes out NULL-extended.
+const Placement = enum { outer, match, output };
+
+/// Whether a term came from the ON or the WHERE.
+const Origin = enum { on, where };
+
+/// Where a term of a join of `kind` may run, given whether it reads
+/// the outer rows alone. For
+///
+///   o LEFT JOIN c ON o.cust = c.id AND o.total > 100 AND c.vip
+///   WHERE o.year = 2026 AND c.region IS NULL
+///
+/// `o.year = 2026` is .outer: an order failing it is out whether or
+/// not it matched. `o.total > 100` is .match: it says which orders
+/// get a customer, not which exist, so a failing order still comes
+/// out NULL-extended. `c.vip` is .match, as any ON term on the inner
+/// side. `c.region IS NULL` is .output: it must see the NULLs of the
+/// unmatched orders, which no earlier place has. With `o JOIN c`
+/// instead of LEFT, an unmatched order is dropped anyway, so ON and
+/// WHERE terms place alike: `o.total > 100` becomes .outer and
+/// `c.region IS NULL` becomes .match.
+fn placement(kind: IndexJoin.Kind, outer_only: bool, from: Origin) Placement {
+    if (!outer_only) {
+        return if (kind == .left and from == .where) .output else .match;
+    }
+    return if (kind == .inner or from == .where) .outer else .match;
+}
+
+/// A join's terms other than its key, each in the list of its placement.
+const Placed = struct {
+    outer: std.ArrayList(Pred) = .empty,
+    match: std.ArrayList(Pred) = .empty,
+    output: std.ArrayList(Pred) = .empty,
+
+    fn put(
+        self: *Placed,
+        arloc: std.mem.Allocator,
+        kind: IndexJoin.Kind,
+        outer_mask: u16,
+        key: *const Pred,
+        terms: []const Pred,
+        from: Origin,
+    ) Error!void {
+        for (terms) |*t| {
+            if (t == key) continue;
+            const outer_only = t.slots() & ~outer_mask == 0;
+            const list = switch (placement(kind, outer_only, from)) {
+                .outer => &self.outer,
+                .match => &self.match,
+                .output => &self.output,
+            };
+            try list.append(arloc, t.*);
+        }
+    }
+};
+
+/// `terms` as one predicate: null for none, the one alone, else their
+/// AND; the terms are copied onto `arloc`.
+fn conj(arloc: std.mem.Allocator, terms: []const Pred) Error!?*const Pred {
+    if (terms.len == 0) return null;
+
+    const out = try arloc.create(Pred);
+    if (terms.len == 1) {
+        out.* = terms[0];
+        return out;
+    }
+
+    out.* = .{ .and_ = try arloc.dupe(Pred, terms) };
+    return out;
+}
+
+/// `WHERE n > 5 ORDER BY n` with an index on n: the walk in key order
+/// IS the ordering, so no sort. Only for one key, a bare indexed
+/// column, with a WHERE that is comparisons on that column (each one
+/// narrows the walk) or absent; any other term would read the table
+/// through the index to filter, which a bitmap plus a sort beats.
 fn walkFor(
     arloc: std.mem.Allocator,
     tbl: *const _table.Table,
@@ -147,6 +432,8 @@ fn walkFor(
     if (order_by.len != 1) return null;
 
     const key = order_by[0];
+    // Key order is ASC with NULLs last; reversed, DESC with NULLs
+    // first. The two other placements sort.
     if (key.desc != key.nulls_first) return null;
     const dir: zdb.kv.Direction = if (key.desc) .reverse else .forward;
 
@@ -181,27 +468,17 @@ fn walkFor(
     return .{ .range = range, .dir = dir };
 }
 
-/// The egid set `p` can be answered from — a SUPERSET of its rows
-/// when the tree is only partly indexed — or null when it cannot be:
-/// then the rows are found by scanning. Leaves are a bare column
-/// against a constant, the shape bind leaves them in; any other
-/// expression is the residual's. `egid = N` is the one-id set; `col =
-/// v` on a valid index its entry (unique: the one row; non-unique: the
-/// posting bitmap, as `IS NOT DISTINCT FROM v` and `IS TRUE`);
-/// `col IS NULL` on a valid index its NULL keys (nullLookup). A
-/// comparison against NULL can never be true (3VL), and `never` is
-/// false by construction, so both are the EMPTY set. An AND intersects
-/// every indexable child and can drop the rest, so one indexable child
-/// is enough to route it (the dropped terms are the residual's job);
-/// an OR must union EVERY child, so all of them must be indexable; NOT
-/// never is.
+/// The egid set the indexes answer `pred` with: a SUPERSET of its rows
+/// when only part of `pred` is indexable, null when none is and the rows
+/// are found by scanning. A leaf is a bare column against a constant;
+/// an AND needs one indexable child, an OR needs every one.
 fn bitmapFor(
     arloc: std.mem.Allocator,
     tbl: *const _table.Table,
     read_ts: u64,
-    p: *const Pred,
+    pred: *const Pred,
 ) Error!?BitmapNode {
-    switch (p.*) {
+    switch (pred.*) {
         .cmp => |cmp| {
             const col = switch (cmp.lhs.*) {
                 .column => |at| at.col,
@@ -211,7 +488,8 @@ fn bitmapFor(
                 .value => |val| val,
                 else => return null,
             };
-            // `col IS NOT DISTINCT FROM NULL` is `col IS NULL`; an egid
+            // `col IS NOT DISTINCT FROM NULL` is `col IS NULL`; any other
+            // comparison against NULL is never true (3VL), and an egid
             // is never NULL.
             if (val == .null_value) {
                 if (cmp.op != .same or col.isEgid())
@@ -233,7 +511,7 @@ fn bitmapFor(
         },
         .is_null => |nt| {
             if (nt.negate) return null;
-            const col = switch (nt.expr.*) {
+            const col = switch (nt.node.*) {
                 .column => |at| at.col,
                 else => return null,
             };
@@ -254,7 +532,8 @@ fn bitmapFor(
         },
         .and_ => |kids| return try andOf(arloc, tbl, read_ts, kids),
         .or_ => |kids| return try orOf(arloc, tbl, read_ts, kids),
-        .not => return null, // We can't evaluate NOT via an index. So, make BitmapNode null.
+        // NOT of an index set would need the rows outside it: a scan.
+        .not => return null,
         .never => return try emptySet(arloc),
     }
 }
@@ -327,13 +606,11 @@ fn rangeLookup(
     return .{ .index_range = range };
 }
 
-/// The index-key bounds [lo, hi) of `col op v`, for `= < <= > >=`.
-/// Every value key starts with the value tag and NULL's lone tag byte
-/// sorts after them all, so an open side ends at those
-/// (key.values_from / values_end); the key followed by a zero byte is
-/// the smallest key above it, which makes a bound exclusive on the
-/// left or inclusive on the right. `<>` has no bounds (null), nor
-/// does a value with no encoding.
+/// The index-key bounds [lo, hi) of `col op v`, for `= < <= > >=`;
+/// null for `<>` and for a value with no key encoding. Value keys all
+/// sort before NULL's tag, so an open side ends at key.values_from or
+/// values_end; the key plus a zero byte is the next key up, which makes
+/// a bound exclusive on the left or inclusive on the right.
 fn termRange(
     arloc: std.mem.Allocator,
     idx: *const _table.Index,

@@ -31,6 +31,9 @@ const stream = sql.plan.Options{ .read_ts = read_ts };
 const Fixture = struct {
     arena: std.heap.ArenaAllocator,
     tbl: Table,
+    /// The scope's one source, over `tbl`; set by `scope`, once the
+    /// fixture has its final address.
+    sources: [1]sql.scope.Source = undefined,
 
     fn init() !Fixture {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -116,6 +119,15 @@ const Fixture = struct {
         self.arena.deinit();
     }
 
+    fn oneScope(self: *Fixture) sql.expr.Scope {
+        self.sources = .{.{
+            .alias = "t",
+            .table = &self.tbl,
+            .slot = 0,
+        }};
+        return .{ .sources = &self.sources };
+    }
+
     /// The plan of `SELECT * FROM t WHERE <where>`; an empty `where`
     /// is no WHERE at all.
     fn planFor(
@@ -124,7 +136,10 @@ const Fixture = struct {
         opts: sql.plan.Options,
     ) !Plan {
         const a = self.arena.allocator();
-        if (where.len == 0) return sql.plan.plan(a, &self.tbl, null, opts);
+        const scope = self.oneScope();
+        if (where.len == 0) {
+            return sql.plan.plan(a, scope, &.{ .source = 0 }, null, opts);
+        }
         const text = try std.fmt.allocPrint(
             a,
             "SELECT * FROM t WHERE {s}",
@@ -132,16 +147,8 @@ const Fixture = struct {
         );
         const stmt = try sql.parse.statement(a, text);
         const pred = try a.create(Pred);
-        const sources = [_]sql.scope.Source{
-            .{ .alias = "t", .tbl = &self.tbl, .slot = 0 },
-        };
-        pred.* = try sql.pred.bind(
-            a,
-            .{ .sources = &sources },
-            stmt.select.where.?,
-            .{},
-        );
-        return sql.plan.plan(a, &self.tbl, pred, opts);
+        pred.* = try sql.pred.bind(a, scope, stmt.select.where.?, .{});
+        return sql.plan.plan(a, scope, &.{ .source = 0 }, pred, opts);
     }
 
     /// `ORDER BY <name> [DESC] [NULLS FIRST]`'s key, bound to the
@@ -247,7 +254,13 @@ test "sql.plan: one equality — unique lookup, posting lookup, or scan" {
     try expectScan(&on_c);
     try testing.expect(source(&on_c).seq_scan.pred.?.* == .cmp);
 
-    var all = try sql.plan.plan(a, &fx.tbl, null, stream);
+    var all = try sql.plan.plan(
+        a,
+        fx.oneScope(),
+        &.{ .source = 0 },
+        null,
+        stream,
+    );
     defer all.deinit();
     try expectScan(&all);
     try testing.expect(source(&all).seq_scan.pred == null);
@@ -525,7 +538,13 @@ test "sql.plan: never is the empty set, and a scan under NOT" {
     const a = fx.arena.allocator();
 
     const never: Pred = .never;
-    var alone = try sql.plan.plan(a, &fx.tbl, &never, stream);
+    var alone = try sql.plan.plan(
+        a,
+        fx.oneScope(),
+        &.{ .source = 0 },
+        &never,
+        stream,
+    );
     defer alone.deinit();
     try expectEgids(try bitmapOf(&alone), &.{});
 
@@ -533,19 +552,37 @@ test "sql.plan: never is the empty set, and a scan under NOT" {
     const a_eq_1 = try sql.pred.colCmp(a, fx.tbl.column("a").?, .eq, .{ .int4 = 1 });
     const and_kids = [_]Pred{ a_eq_1, never };
     const and_ = Pred{ .and_ = &and_kids };
-    var both = try sql.plan.plan(a, &fx.tbl, &and_, stream);
+    var both = try sql.plan.plan(
+        a,
+        fx.oneScope(),
+        &.{ .source = 0 },
+        &and_,
+        stream,
+    );
     defer both.deinit();
     try expectEgids(try bitmapOf(&both), &.{});
 
     const or_kids = [_]Pred{ never, a_eq_1 };
     const or_ = Pred{ .or_ = &or_kids };
-    var either = try sql.plan.plan(a, &fx.tbl, &or_, stream);
+    var either = try sql.plan.plan(
+        a,
+        fx.oneScope(),
+        &.{ .source = 0 },
+        &or_,
+        stream,
+    );
     defer either.deinit();
     try expectLookup(try bitmapOf(&either), pkey_index_id, true, try int4Key(a, 1));
 
     // NOT never is every row: no index answers it, so a scan.
     const not_ = Pred{ .not = &never };
-    var negated = try sql.plan.plan(a, &fx.tbl, &not_, stream);
+    var negated = try sql.plan.plan(
+        a,
+        fx.oneScope(),
+        &.{ .source = 0 },
+        &not_,
+        stream,
+    );
     defer negated.deinit();
     try expectScan(&negated);
 }
@@ -765,4 +802,169 @@ test "sql.plan: ORDER BY walks a unique index through its NULL keys" {
     });
     defer desc.deinit();
     try expectWalk(&desc, b_index_id, true, from, keys_end, .reverse);
+}
+
+/// `t` in slot 0 and `t u` in slot 1, the same table twice: `a` the
+/// unique key, `b` behind a posting index, `c` and `d` as above.
+fn twoScope(fx: *Fixture, sources: *[2]sql.scope.Source) sql.expr.Scope {
+    sources.* = .{
+        .{
+            .alias = "t",
+            .table = &fx.tbl,
+            .slot = 0,
+        },
+        .{
+            .alias = "u",
+            .table = &fx.tbl,
+            .slot = 1,
+        },
+    };
+    return .{ .sources = sources };
+}
+
+/// The parsed FROM bound to `scope` as dml.zig binds it: each source
+/// its slot, each ON a predicate.
+fn bindFrom(
+    a: std.mem.Allocator,
+    scope: sql.expr.Scope,
+    from: *const sql.parse.From,
+) !*const sql.plan.From {
+    const out = try a.create(sql.plan.From);
+    switch (from.*) {
+        .source => |src| out.* = .{ .source = scope.source(src.name()).?.slot },
+        .join => |j| {
+            var on: ?*const Pred = null;
+            if (j.cond == .on) {
+                const p = try a.create(Pred);
+                p.* = try sql.pred.bind(a, scope, j.cond.on, .{});
+                on = p;
+            }
+            out.* = .{ .join = .{
+                .kind = j.kind,
+                .left = try bindFrom(a, scope, j.left),
+                .right = try bindFrom(a, scope, j.right),
+                .on = on,
+            } };
+        },
+    }
+    return out;
+}
+
+/// The plan of a whole SELECT over `t` and `t u`.
+fn joinPlan(fx: *Fixture, scope: sql.expr.Scope, text: String) !Plan {
+    const a = fx.arena.allocator();
+    const stmt = try sql.parse.statement(a, text);
+    const from = try bindFrom(a, scope, &stmt.select.from);
+    var pred: ?*const Pred = null;
+    if (stmt.select.where) |where| {
+        const p = try a.create(Pred);
+        p.* = try sql.pred.bind(a, scope, where, .{});
+        pred = p;
+    }
+    return sql.plan.plan(a, scope, from, pred, .{
+        .read_ts = read_ts,
+        .keep_value = stmt.select.projection != .count_star,
+        .count_only = stmt.select.projection == .count_star,
+    });
+}
+
+test "sql.plan: a join on an indexed column is an index join, terms placed" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    var sources: [2]sql.scope.Source = undefined;
+    const scope = twoScope(&fx, &sources);
+
+    // The WHERE on t goes under the join, the one on u is the match,
+    // and the key equality is neither.
+    var p = try joinPlan(&fx, scope,
+        \\SELECT * FROM t JOIN t u ON t.b = u.a
+        \\WHERE t.c = 'x' AND u.d IS TRUE
+    );
+    defer p.deinit();
+    const j = source(&p).index_join;
+    try testing.expectEqual(sql.exec.IndexJoin.Kind.inner, j.kind);
+    try testing.expectEqual(@as(u8, 1), j.inner.slot);
+    try testing.expectEqual(pkey_index_id, j.inner.index_table_id);
+    try testing.expect(j.inner.unique);
+    try testing.expectEqual(@as(u8, 0), j.key_expr.column.slot);
+    try testing.expectEqual(fx.tbl.column("b").?, j.key_expr.column.col);
+    try testing.expect(j.match.?.* == .bool_test);
+    try testing.expect(j.outer.* == .seq_scan);
+    try testing.expect(j.outer.seq_scan.pred.?.* == .cmp);
+    try testing.expectEqual(@as(u8, 0), j.outer.seq_scan.slot);
+
+    // An inner join with the index on the left swaps its sides (the
+    // right's side is an expression, which no index answers); an ON
+    // term on the outer side alone goes under it.
+    var swapped = try joinPlan(&fx, scope,
+        \\SELECT * FROM t JOIN t u ON t.a = (u.c)::int4 AND u.d IS TRUE
+    );
+    defer swapped.deinit();
+    const sj = source(&swapped).index_join;
+    try testing.expectEqual(@as(u8, 0), sj.inner.slot);
+    try testing.expectEqual(@as(u8, 1), sj.key_expr.cast.node.column.slot);
+    try testing.expect(sj.match == null);
+    try testing.expectEqual(@as(u8, 1), sj.outer.fetch.slot);
+    try testing.expect(sj.outer.fetch.pred.?.* == .bool_test);
+
+    // A comma list with the equality in the WHERE is the same join.
+    var comma = try joinPlan(&fx, scope,
+        \\SELECT * FROM t, t u WHERE t.b = u.a
+    );
+    defer comma.deinit();
+    try testing.expectEqual(@as(u8, 1), source(&comma).index_join.inner.slot);
+
+    // count(*) counts the pairs above the join: the outer side keeps
+    // its values, which the key is read from, and counts nothing.
+    var counted = try joinPlan(&fx, scope,
+        \\SELECT count(*) FROM t JOIN t u ON t.b = u.a
+    );
+    defer counted.deinit();
+    const scan = source(&counted).index_join.outer.seq_scan;
+    try testing.expect(scan.keep_value);
+    try testing.expect(!scan.count_only);
+}
+
+test "sql.plan: LEFT keeps its ON; the WHERE on the inner filters above" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    var sources: [2]sql.scope.Source = undefined;
+    const scope = twoScope(&fx, &sources);
+
+    var p = try joinPlan(&fx, scope,
+        \\SELECT * FROM t LEFT JOIN t u ON t.b = u.a AND t.c = 'x'
+        \\WHERE u.d IS TRUE AND t.d IS TRUE
+    );
+    defer p.deinit();
+    const filter = source(&p).filter;
+    try testing.expect(filter.pred.* == .bool_test);
+    try testing.expectEqual(@as(u8, 1), filter.pred.bool_test.node.column.slot);
+    const j = filter.child.index_join;
+    try testing.expectEqual(sql.exec.IndexJoin.Kind.left, j.kind);
+    // The ON's t.c = 'x' decides matching, not which t rows exist:
+    // the match, while the WHERE's t.d IS TRUE drives t's read.
+    try testing.expect(j.match.?.* == .cmp);
+    try testing.expect(j.outer.fetch.pred.?.* == .bool_test);
+}
+
+test "sql.plan: joins the index join cannot run are refused" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    var sources: [2]sql.scope.Source = undefined;
+    const scope = twoScope(&fx, &sources);
+
+    // No index on either side of the equality.
+    try testing.expectError(error.UnsupportedJoin, joinPlan(&fx, scope,
+        \\SELECT * FROM t JOIN t u ON t.c = u.c
+    ));
+    // The index is on a LEFT join's left side: no swap.
+    try testing.expectError(error.UnsupportedJoin, joinPlan(&fx, scope,
+        \\SELECT * FROM t LEFT JOIN t u ON t.a = (u.c)::int4
+    ));
+    try testing.expectError(error.UnsupportedJoin, joinPlan(&fx, scope,
+        \\SELECT * FROM t FULL JOIN t u ON t.b = u.a
+    ));
+    try testing.expectError(error.UnsupportedJoin, joinPlan(&fx, scope,
+        \\SELECT * FROM t, t u
+    ));
 }

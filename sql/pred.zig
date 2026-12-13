@@ -46,13 +46,32 @@ pub const Pred = union(enum) {
         rhs: *const Node,
     };
     /// `expr IS NULL` (negate = false) / `expr IS NOT NULL`.
-    pub const NullTest = struct { expr: *const Node, negate: bool };
+    pub const NullTest = struct { node: *const Node, negate: bool };
     /// `expr IS [NOT] TRUE | FALSE | UNKNOWN` over a boolean.
     pub const BoolTest = struct {
         node: *const Node,
         is: _parse.Where.BoolIs,
         negate: bool,
     };
+
+    /// The slots the predicate reads (expr.Node.slots), every leaf's
+    /// together.
+    pub fn slots(self: *const Pred) u16 {
+        return switch (self.*) {
+            .cmp => |c| c.lhs.slots() | c.rhs.slots(),
+            .is_null => |t| t.node.slots(),
+            .bool_test => |b| b.node.slots(),
+            .and_, .or_ => |kids| slotsOfAll(kids),
+            .not => |kid| kid.slots(),
+            .never => 0,
+        };
+    }
+
+    fn slotsOfAll(kids: []const Pred) u16 {
+        var mask: u16 = 0;
+        for (kids) |*kid| mask |= kid.slots();
+        return mask;
+    }
 
     /// The top-level AND terms: a root AND's children, else the root
     /// alone. Every one must hold for a row to match, which is what
@@ -90,7 +109,7 @@ pub const Pred = union(enum) {
                 return c.op.holds(_expr.compare(lhs, rhs));
             },
             .is_null => |n| {
-                const v = try n.expr.cell(row);
+                const v = try n.node.cell(row);
                 return (v == .null_value) != n.negate;
             },
             // WHERE active IS NOT TRUE: a NULL active is not true.
@@ -208,7 +227,7 @@ pub fn bind(
             return .{ .cmp = .{ .lhs = lhs, .op = f.op, .rhs = rhs } };
         },
         .is_null => |nt| return .{ .is_null = .{
-            .expr = try _expr.bind(arloc, scope, nt.expr.*, null, params, null),
+            .node = try _expr.bind(arloc, scope, nt.expr.*, null, params, null),
             .negate = nt.negate,
         } },
         // WHERE n IS TRUE on an int column is 42804, as in Postgres.

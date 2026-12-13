@@ -966,21 +966,19 @@ pub const Handler = struct {
         if (self.txn) |t| if (t.failed and !allowedWhenFailed(stmt))
             return replyFailedBlock(state);
         switch (stmt) {
-            .select => |sel| if (sel.from.sole()) |src|
-                try _dml.describeRows(self, state, src, sel.projection)
-            else
-                try replyErrorCode(
-                    state,
-                    pgwire.sqlstate.feature_not_supported,
-                    "joins are not supported yet",
-                ),
+            .select => |sel| try _dml.describeRows(
+                self,
+                state,
+                &sel.from,
+                sel.projection,
+            ),
             // DML sends rows only with RETURNING.
             // RETURNING binds under the statement's alias, as it runs.
             .insert => |ins| if (ins.returning) |p|
                 try _dml.describeRows(
                     self,
                     state,
-                    .{ .table = ins.table, .alias = ins.alias },
+                    &.{ .source = .{ .table = ins.table, .alias = ins.alias } },
                     p,
                 )
             else
@@ -989,7 +987,7 @@ pub const Handler = struct {
                 try _dml.describeRows(
                     self,
                     state,
-                    .{ .table = up.table, .alias = up.alias },
+                    &.{ .source = .{ .table = up.table, .alias = up.alias } },
                     p,
                 )
             else
@@ -998,7 +996,7 @@ pub const Handler = struct {
                 try _dml.describeRows(
                     self,
                     state,
-                    .{ .table = del.table, .alias = del.alias },
+                    &.{ .source = .{ .table = del.table, .alias = del.alias } },
                     p,
                 )
             else

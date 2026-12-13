@@ -43,8 +43,9 @@ pub const ExecCtx = struct {
     /// read_ts, pending writes, the forest, the locks; its allocator
     /// backs bitmaps and the scan cursor.
     tx: *Txn,
+    /// The DML target (`write`, ON CONFLICT): source 0 of the scope.
+    /// A source node reads its own table from its slot's source.
     tbl: *const _table.Table,
-    table_id: u32,
     /// Take row locks — on the OUTPUT: Materialize gathers every row
     /// and locks them after its drain, so a row a filter discarded is
     /// never locked and sources never lock at all. lockRows may raise
@@ -56,11 +57,18 @@ pub const ExecCtx = struct {
     /// scan, until a join's sources carry their own.
     scope: Scope,
     /// The slots of the row `row` hands out, kept here so the slice it
-    /// returns outlives the call.
+    /// returns outlives the call, and the items of a row `rowAt` makes
+    /// from one.
     slots: [max_width]_expr.Row.Slot = undefined,
+    row_items: [max_width]Item = undefined,
 
     pub fn deinit(self: *ExecCtx) void {
         self.scratch.deinit();
+    }
+
+    /// Items per row: one per source of the statement.
+    pub fn width(self: *const ExecCtx) u8 {
+        return @intCast(self.scope.sources.len);
     }
 
     /// A batch row's `items` as the row a predicate or target
@@ -73,6 +81,15 @@ pub const ExecCtx = struct {
             items,
             &self.slots,
         );
+    }
+
+    /// `item` alone in `slot` as a row, every other slot absent: what a
+    /// source tests its predicate against before placing the item.
+    pub fn rowAt(self: *ExecCtx, slot: u8, item: ItemRef) _expr.Row {
+        const items = self.row_items[0..self.width()];
+        @memset(items, _expr.Row.absent);
+        items[slot] = item.*;
+        return self.row(items);
     }
 };
 
@@ -183,15 +200,21 @@ pub const Batch = struct {
         none,
     };
 
-    /// Place `item` as a one-table row — its key copied, its value per
-    /// `mode` — and select it. false = no room — the caller keeps the
-    /// row for the next fill, and `full` is true from here on. A row
-    /// larger than the whole byte cap is admitted only into an EMPTY
-    /// batch: `SELECT b FROM rec` over 15 MiB rows is one row per fill,
-    /// sent and unpinned before the next is pinned, and nothing slices
-    /// into `bytes` then, so growing it for a copy is safe.
-    pub fn append(self: *Batch, item: ItemRef, mode: ValueMode) !bool {
-        std.debug.assert(self.width == 1);
+    /// Place `item` as a row with it in `slot` and every other slot
+    /// absent — its key copied, its value per `mode` — and select it.
+    /// false = no room — the caller keeps the row for the next fill,
+    /// and `full` is true from here on. A row larger than the whole
+    /// byte cap is admitted only into an EMPTY batch: `SELECT b FROM
+    /// rec` over 15 MiB rows is one row per fill, sent and unpinned
+    /// before the next is pinned, and nothing slices into `bytes` then,
+    /// so growing it for a copy is safe.
+    pub fn append(
+        self: *Batch,
+        item: ItemRef,
+        mode: ValueMode,
+        slot: u8,
+    ) !bool {
+        std.debug.assert(slot < self.width);
         if (self.full()) return false;
 
         const src = item.newest();
@@ -225,7 +248,7 @@ pub const Batch = struct {
         self.borrowed += borrowed;
 
         self.sel.set(self.numRows());
-        self.items.appendAssumeCapacity(.{
+        const placed: Item = .{
             .key = .{
                 .namespace = item.key.namespace,
                 .table_id = item.key.table_id,
@@ -236,8 +259,21 @@ pub const Batch = struct {
                 .meta = src.meta,
                 .value = value,
             } },
-        });
+        };
+        for (0..self.width) |s| {
+            self.items.appendAssumeCapacity(
+                if (s == slot) placed else _expr.Row.absent,
+            );
+        }
         return true;
+    }
+
+    /// Place one row of `width` items that live elsewhere, as
+    /// `appendRefs` does, and select it. The caller checks `full`.
+    pub fn appendRow(self: *Batch, items: []const Item) void {
+        std.debug.assert(!self.full() and items.len == self.width);
+        self.sel.set(self.numRows());
+        self.items.appendSliceAssumeCapacity(items);
     }
 
     /// Place rows that live elsewhere — `width` items each, no copy,
@@ -516,6 +552,7 @@ pub const BitmapNode = union(enum) {
 pub const RowNode = union(enum) {
     seq_scan: SeqScan,
     fetch: Fetch,
+    index_join: IndexJoin,
     filter: Filter,
     sort: Sort,
     materialize: Materialize,
@@ -526,6 +563,7 @@ pub const RowNode = union(enum) {
         return switch (self.*) {
             .seq_scan => |*n| n.next(ctx, b),
             .fetch => |*n| n.next(ctx, b),
+            .index_join => |*n| n.next(ctx, b),
             .filter => |*n| n.next(ctx, b),
             .sort => |*n| n.next(ctx, b),
             .materialize => |*n| n.next(ctx, b),
@@ -539,6 +577,7 @@ pub const RowNode = union(enum) {
         switch (self.*) {
             .seq_scan => |*n| n.deinit(),
             .fetch => |*n| n.deinit(),
+            .index_join => |*n| n.deinit(),
             .filter => |*n| n.child.deinit(),
             .sort => |*n| n.deinit(),
             .materialize => |*n| n.child.deinit(),
@@ -554,6 +593,9 @@ pub const RowNode = union(enum) {
 /// storage behind every value it hands out stays held until the next
 /// fill releases it (Cursor.releasePins).
 pub const SeqScan = struct {
+    /// The table scanned and the slot its rows fill.
+    table_id: u32,
+    slot: u8 = 0,
     pred: ?*const Pred = null,
     /// false = keys only (a DELETE that never reads the row back).
     keep_value: bool = true,
@@ -570,7 +612,7 @@ pub const SeqScan = struct {
         // The previous batch is consumed: let its values go.
         if (self.cursor) |*c| try c.releasePins();
         _ = ctx.scratch.reset(.retain_capacity);
-        try b.reset(1);
+        try b.reset(ctx.width());
         if (self.done) return false;
         // One yield point per batch: a scan is as long as the table.
         try fiber.ctx().maybeYield();
@@ -579,7 +621,7 @@ pub const SeqScan = struct {
             ctx.tx.recordScan();
             self.cursor = try ctx.tx.forest.openCursor(
                 ctx.tx.allocator,
-                .{ .namespace = ctx.tx.ns, .table_id = ctx.table_id },
+                .{ .namespace = ctx.tx.ns, .table_id = self.table_id },
                 .all,
                 .{
                     .read_ts = ctx.tx.read_ts,
@@ -603,7 +645,7 @@ pub const SeqScan = struct {
                     // The whole range in one fill: no batch bounds the
                     // scratch, so each row starts it empty.
                     _ = ctx.scratch.reset(.retain_capacity);
-                    if (!try pred.matches(ctx.row(item[0..1]))) continue;
+                    if (!try pred.matches(ctx.rowAt(self.slot, item))) continue;
                 }
                 b.counted += 1;
             }
@@ -613,7 +655,7 @@ pub const SeqScan = struct {
         const mode: Batch.ValueMode = if (self.keep_value) .borrow else .none;
         if (self.stash) |*item| {
             // An empty batch admits any single row.
-            const ok = try b.append(item, mode);
+            const ok = try b.append(item, mode, self.slot);
             std.debug.assert(ok);
             self.stash = null;
         }
@@ -623,10 +665,10 @@ pub const SeqScan = struct {
                 break;
             };
             if (self.pred) |pred| {
-                if (!try pred.matches(ctx.row(item[0..1]))) continue;
+                if (!try pred.matches(ctx.rowAt(self.slot, item))) continue;
             }
 
-            if (!try b.append(item, mode)) {
+            if (!try b.append(item, mode, self.slot)) {
                 self.stash = item.*;
                 break;
             }
@@ -788,6 +830,9 @@ pub const IndexWalk = struct {
 };
 
 pub const Fetch = struct {
+    /// The table the egids are rows of and the slot its rows fill.
+    table_id: u32,
+    slot: u8 = 0,
     egids: EgidSource,
     pred: ?*const Pred = null,
     keep_value: bool = true,
@@ -808,7 +853,7 @@ pub const Fetch = struct {
 
     pub fn next(self: *Fetch, ctx: *ExecCtx, batch: *Batch) !bool {
         _ = ctx.scratch.reset(.retain_capacity);
-        try batch.reset(1);
+        try batch.reset(ctx.width());
         if (self.done) return false;
         try fiber.ctx().maybeYield();
 
@@ -837,19 +882,19 @@ pub const Fetch = struct {
             }
             const key = self.keys.items[self.chunk_pos];
             const item = self.res.?.item(key) orelse {
-                self.missing(ctx, key);
+                self.missing(key);
                 self.chunk_pos += 1;
                 continue;
             };
             if (self.pred) |p| {
-                if (!try p.matches(ctx.row((&item)[0..1]))) {
+                if (!try p.matches(ctx.rowAt(self.slot, &item))) {
                     self.chunk_pos += 1;
                     continue;
                 }
             }
             // A row that does not fit ends the fill and is offered
             // again by the next one (an empty batch admits any row).
-            if (!try batch.append(&item, self.valueMode())) break;
+            if (!try batch.append(&item, self.valueMode(), self.slot)) break;
             self.chunk_pos += 1;
         }
         return batch.numRows() > 0;
@@ -866,7 +911,7 @@ pub const Fetch = struct {
             self.keys.appendAssumeCapacity(key);
         }
         if (self.keys.items.len == 0) return false;
-        self.res = try ctx.tx.multiGet(ctx.table_id, self.keys.items);
+        self.res = try ctx.tx.multiGet(self.table_id, self.keys.items);
         self.chunk_pos = 0;
         return true;
     }
@@ -875,12 +920,12 @@ pub const Fetch = struct {
     /// but CORRUPTION when an index did (rows and entries commit
     /// atomically) — logged loudly, then still skipped so the
     /// statement answers from the rows that do exist.
-    fn missing(self: *const Fetch, ctx: *ExecCtx, key: String) void {
+    fn missing(self: *const Fetch, key: String) void {
         if (!self.egids.fromIndex()) return;
         log.err(
             "corrupt index entry: an index names egid={d}, " ++
                 "no such row in table={d}",
-            .{ _key.decodeEgid(key).?, ctx.table_id },
+            .{ _key.decodeEgid(key).?, self.table_id },
         );
     }
 
@@ -894,6 +939,270 @@ pub const Fetch = struct {
         if (self.res) |*res| res.deinit();
         self.res = null;
         self.egids.deinit();
+    }
+};
+
+/// `o JOIN c ON o.cust = c.id` with an index on `c.id`. Per fill of
+/// the outer child:
+///   - The join cell of every outer row is looked up in the inner
+///     index: one multiGet for the distinct keys. A NULL cell names
+///     no row.
+///   - The egids those keys name are read as inner rows a chunk at a
+///     time, one multiGet per chunk.
+///   - Each outer row goes out beside every inner row its key named
+///     (at most one under a unique key) that passes the rest of the
+///     match test. Under LEFT an outer row with no pair goes out
+///     once, with the inner slot absent.
+/// The output is in outer order, inner egids ascending within a row.
+/// One fill's pairs can outnumber a batch, so the join keeps its
+/// place: the outer rows and the chunk's inner rows stay pinned until
+/// the batch they went out in is consumed, which is the next `next`.
+/// Reads are recorded as any multiGet's, the index keys and every row,
+/// so a key whose membership changes under a read_ts bump fails
+/// revalidation.
+pub const IndexJoin = struct {
+    outer: *RowNode,
+    /// The outer expression whose cell is the inner key: `o.cust`.
+    key_expr: *const _expr.Node,
+    inner: Inner,
+    kind: Kind,
+    /// The rest of the match test beside the key equality, checked
+    /// per pair; null when the equality was all of it.
+    match: ?*const Pred = null,
+
+    outer_batch: ?Batch = null,
+    /// The fill's lookups and chunks; reset per fill.
+    arena: ?std.heap.ArenaAllocator = null,
+    fill: ?Fill = null,
+    done: bool = false,
+
+    pub const Kind = enum { inner, left };
+
+    pub const Inner = struct {
+        /// The rows tree and the slot its rows fill.
+        table_id: u32,
+        slot: u8,
+        /// The index on the join column, read by the outer cell's key.
+        index_table_id: u32,
+        unique: bool,
+    };
+
+    /// One fill of the outer child, looked up: per selected outer row
+    /// the egids its key named, and the chunk of them whose rows are
+    /// in hand.
+    const Fill = struct {
+        /// The selected outer rows, by batch index.
+        rows: []const u32,
+        /// Per outer row, its key's egids; null for a NULL cell or a
+        /// cell with no index encoding, which name no row.
+        egids: []const ?*const zroar.Bitmap,
+        /// The rows [pos, chunk_to) have their inner rows in `res`;
+        /// `pos` is the one being paired, `it` its egids and `matched`
+        /// whether any pair of it went out.
+        pos: usize = 0,
+        chunk_to: usize = 0,
+        res: ?Forest.MultiGet = null,
+        it: ?zroar.Iterator = null,
+        matched: bool = false,
+    };
+
+    /// Inner rows read per chunk: a batch's worth, so the pinned rows
+    /// stay bounded whatever the fan-out.
+    const chunk_egids = row_cap;
+
+    pub fn next(self: *IndexJoin, ctx: *ExecCtx, batch: *Batch) anyerror!bool {
+        _ = ctx.scratch.reset(.retain_capacity);
+        try batch.reset(ctx.width());
+        if (self.done) return false;
+        try fiber.ctx().maybeYield();
+
+        while (true) {
+            if (self.fill == null) {
+                if (!try self.fillOuter(ctx)) {
+                    self.done = true;
+                    return false;
+                }
+            }
+            const fill = &self.fill.?;
+            if (fill.pos == fill.chunk_to) {
+                if (fill.chunk_to == fill.rows.len) {
+                    self.endFill();
+                    continue;
+                }
+                try self.readChunk(ctx);
+            }
+            try self.pairChunk(ctx, batch);
+            // The batch's rows point into this chunk and this outer
+            // fill: neither moves on before the batch is consumed.
+            if (batch.numRows() > 0) return true;
+        }
+    }
+
+    /// The next outer fill, its keys looked up: false when the outer
+    /// side is exhausted.
+    fn fillOuter(self: *IndexJoin, ctx: *ExecCtx) !bool {
+        if (self.outer_batch == null) {
+            self.outer_batch = try Batch.init(ctx.tx.allocator);
+            self.arena = fiber.ctx().newArena();
+        }
+        const ob = &self.outer_batch.?;
+        if (!try self.outer.next(ctx, ob)) return false;
+
+        _ = self.arena.?.reset(.retain_capacity);
+        const arloc = self.arena.?.allocator();
+        var rows: std.ArrayList(u32) = .empty;
+        var it = ob.sel.iterator(.{});
+        while (it.next()) |i| try rows.append(arloc, @intCast(i));
+
+        // Every outer row names its key; the distinct keys are probed
+        // once and each row points at its key's bitmap.
+        var by_key: std.StringArrayHashMapUnmanaged(zroar.Bitmap) = .empty;
+        const row_key = try arloc.alloc(?String, rows.items.len);
+        for (rows.items, row_key) |i, *rk| {
+            rk.* = try self.keyOf(ctx, ob.row(i));
+            if (rk.*) |key| _ = try by_key.getOrPut(arloc, key);
+        }
+
+        var res = try ctx.tx.multiGet(self.inner.index_table_id, by_key.keys());
+        defer res.deinit();
+        for (by_key.keys(), by_key.values()) |key, *bm| {
+            bm.* = try self.egidsOf(arloc, &res, key);
+        }
+
+        const egids = try arloc.alloc(?*const zroar.Bitmap, rows.items.len);
+        for (row_key, egids) |rk, *e| {
+            e.* = if (rk) |key| by_key.getPtr(key) else null;
+        }
+        self.fill = .{ .rows = rows.items, .egids = egids };
+        return true;
+    }
+
+    /// An outer row's index key, or null when it names no inner row: a
+    /// NULL cell, or a value the index cannot encode.
+    fn keyOf(self: *IndexJoin, ctx: *ExecCtx, outer: []const Item) !?String {
+        const arloc = self.arena.?.allocator();
+        const cell = try self.key_expr.cell(ctx.row(outer));
+        if (cell == .null_value) return null;
+
+        return _key.encodeIndexKey(arloc, cell, null) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return null;
+        };
+    }
+
+    /// The egids under one index key: the unique entry's one row, or
+    /// the posting folded. Absent is empty.
+    fn egidsOf(
+        self: *IndexJoin,
+        arloc: std.mem.Allocator,
+        res: *const Forest.MultiGet,
+        key: String,
+    ) !zroar.Bitmap {
+        if (!self.inner.unique) return res.bitmap(arloc, key);
+
+        var bm = try zroar.Bitmap.init(arloc);
+        const entry = res.item(key) orelse return bm;
+        const egid = _key.decodeEgid(entry.newest().value) orelse
+            return error.CorruptIndexEntry;
+        _ = try bm.set(egid);
+        return bm;
+    }
+
+    /// The inner rows of the next chunk of outer rows, in one read:
+    /// rows are taken until their egids reach `chunk_egids`, one row
+    /// at least.
+    fn readChunk(self: *IndexJoin, ctx: *ExecCtx) !void {
+        const fill = &self.fill.?;
+        if (fill.res) |*res| res.deinit();
+        fill.res = null;
+
+        const arloc = self.arena.?.allocator();
+        // Rows sharing a key share egids: the union names each once,
+        // and its cardinality is the rows the chunk really pins.
+        var all = try zroar.Bitmap.init(arloc);
+        defer all.deinit();
+        const from = fill.chunk_to;
+        while (fill.chunk_to < fill.rows.len) : (fill.chunk_to += 1) {
+            if (all.getCardinality() >= chunk_egids and
+                fill.chunk_to > from) break;
+            const bm = fill.egids[fill.chunk_to] orelse continue;
+            try all.orInPlace(bm);
+        }
+        var keys: std.ArrayList(String) = .empty;
+        var it = all.iterator();
+        while (it.next()) |egid| {
+            const key = try arloc.create([8]u8);
+            key.* = _key.encodeEgid(egid);
+            try keys.append(arloc, key);
+        }
+        fill.res = try ctx.tx.multiGet(self.inner.table_id, keys.items);
+        fill.pos = from;
+        fill.it = null;
+        fill.matched = false;
+    }
+
+    /// Pairs of the chunk's rows into `batch` until it is full or the
+    /// chunk is done.
+    fn pairChunk(self: *IndexJoin, ctx: *ExecCtx, batch: *Batch) !void {
+        const fill = &self.fill.?;
+        const ob = &self.outer_batch.?;
+        const width = ctx.width();
+        var items: [max_width]Item = undefined;
+        while (fill.pos < fill.chunk_to) {
+            if (batch.full()) return;
+
+            const outer = ob.row(fill.rows[fill.pos]);
+            if (fill.it == null) {
+                if (fill.egids[fill.pos]) |bm| fill.it = bm.iterator();
+            }
+            const egid = if (fill.it) |*it| it.next() else null;
+            const inner_egid = egid orelse {
+                if (self.kind == .left and !fill.matched) {
+                    batch.appendRow(outer);
+                }
+                fill.pos += 1;
+                fill.it = null;
+                fill.matched = false;
+                continue;
+            };
+            // A pair is a unit of work: a key can name a whole table.
+            try fiber.ctx().meter();
+            const key = _key.encodeEgid(inner_egid);
+            const inner = fill.res.?.item(&key) orelse {
+                // An index names a row that does not exist: rows and
+                // entries commit atomically, so this is corruption,
+                // logged and skipped so the rest still answers.
+                log.err(
+                    "corrupt index entry: an index names egid={d}, " ++
+                        "no such row in table={d}",
+                    .{ inner_egid, self.inner.table_id },
+                );
+                continue;
+            };
+            @memcpy(items[0..width], outer);
+            items[self.inner.slot] = inner;
+            if (self.match) |pred| {
+                if (!try pred.matches(ctx.row(items[0..width]))) continue;
+            }
+            fill.matched = true;
+            batch.appendRow(items[0..width]);
+        }
+    }
+
+    fn endFill(self: *IndexJoin) void {
+        if (self.fill) |*fill| {
+            if (fill.res) |*res| res.deinit();
+        }
+        self.fill = null;
+    }
+
+    pub fn deinit(self: *IndexJoin) void {
+        self.endFill();
+        if (self.outer_batch) |*ob| ob.deinit();
+        self.outer_batch = null;
+        if (self.arena) |*arena| arena.deinit();
+        self.arena = null;
+        self.outer.deinit();
     }
 };
 

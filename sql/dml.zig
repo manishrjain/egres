@@ -142,8 +142,7 @@ pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !voi
         .arloc = arloc,
         .scratch = .init(tx.allocator),
         .tx = tx,
-        .tbl = tbl,
-        .table_id = table_key.table_id,
+        .tbl = scope.sources[0].table,
         .scope = scope,
         .lock = true,
     };
@@ -155,7 +154,6 @@ pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !voi
             self,
             state,
             &ctx,
-            ins.alias orelse ins.table,
             oc,
             uniques,
             changes,
@@ -204,24 +202,15 @@ pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !voi
 pub fn explain(self: *Handler, state: *pgwire.ConnState, ex: _parse.Explain) !void {
     const sel = ex.select;
     const ns = try self.sessionNamespace(state) orelse return;
-    const src = (try soleSource(state, sel)) orelse return;
 
     var arena = fiber.ctx().newArena();
     defer arena.deinit();
     const arloc = arena.allocator();
 
-    const dml = (try self.dmlTxn(state, ns, src.table)) orelse return;
-    const tx = dml.tx;
-    const table_key = dml.table_key;
-    const tbl = self.openTable(table_key) catch |err| {
-        log.err("explain '{s}': load schema: {s}", .{
-            src.table,
-            @errorName(err),
-        });
-        return replyError(state, "failed to load table schema");
-    };
-    const sources = oneSource(src.name(), tbl);
-    const scope = Scope{ .sources = &sources };
+    const bound = (try fromOrReply(self, state, arloc, ns, &sel.from)) orelse
+        return;
+    const tx = bound.tx;
+    const scope = bound.scope;
 
     const is_count = sel.projection == .count_star;
     const keys = (try sortKeysOrReply(
@@ -231,7 +220,7 @@ pub fn explain(self: *Handler, state: *pgwire.ConnState, ex: _parse.Explain) !vo
         sel.order_by,
         self.portal.params,
     )) orelse return;
-    var plan = (try planFor(self, state, arloc, scope, sel.where, .{
+    var plan = (try planFor(self, state, arloc, scope, bound.from, sel.where, .{
         .read_ts = tx.read_ts,
         .keep_value = !is_count,
         .limit = if (is_count) null else sel.limit,
@@ -241,13 +230,12 @@ pub fn explain(self: *Handler, state: *pgwire.ConnState, ex: _parse.Explain) !vo
     })) orelse return;
     defer plan.deinit();
 
-    var tstats = try _stats.tableStats(arloc, tx.forest, table_key);
-    const lines = try _explain.render(
-        arloc,
-        tbl,
-        &plan,
-        if (tstats) |*ts| ts else null,
-    );
+    // Each source's statistics, by slot; null for a table without any.
+    const stats = try arloc.alloc(?_stats.TableStats, scope.sources.len);
+    for (scope.sources, stats) |src, *st| {
+        st.* = try _stats.tableStats(arloc, tx.forest, src.table.key);
+    }
+    const lines = try _explain.render(arloc, scope, &plan, stats);
 
     if (self.mode == .simple) try describeExplain(state);
     for (lines) |line| {
@@ -266,26 +254,15 @@ pub fn describeExplain(state: *pgwire.ConnState) !void {
 
 pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !void {
     const ns = try self.sessionNamespace(state) orelse return;
-    const src = (try soleSource(state, sel)) orelse return;
 
     var arena = fiber.ctx().newArena();
     defer arena.deinit();
     const arloc = arena.allocator();
 
-    const dml = (try self.dmlTxn(state, ns, src.table)) orelse return;
-    const tx = dml.tx;
-    const table_key = dml.table_key;
-
-    // Open AFTER the table lock — see insert's comment.
-    const tbl = self.openTable(table_key) catch |err| {
-        log.err("select from '{s}': load schema: {s}", .{
-            src.table,
-            @errorName(err),
-        });
-        return replyError(state, "failed to load table schema");
-    };
-    const sources = oneSource(src.name(), tbl);
-    const scope = Scope{ .sources = &sources };
+    const bound = (try fromOrReply(self, state, arloc, ns, &sel.from)) orelse
+        return;
+    const tx = bound.tx;
+    const scope = bound.scope;
 
     const is_count = sel.projection == .count_star;
     const proj = (try projectionOrReply(
@@ -319,7 +296,7 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
         sel.order_by,
         self.portal.params,
     )) orelse return;
-    var plan = (try planFor(self, state, arloc, scope, sel.where, .{
+    var plan = (try planFor(self, state, arloc, scope, bound.from, sel.where, .{
         .read_ts = tx.read_ts,
         .keep_value = !is_count,
         .limit = if (is_count) null else sel.limit,
@@ -333,8 +310,7 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
         .arloc = arloc,
         .scratch = .init(tx.allocator),
         .tx = tx,
-        .tbl = tbl,
-        .table_id = table_key.table_id,
+        .tbl = scope.sources[0].table,
         .scope = scope,
         .lock = sel.for_update,
     };
@@ -360,7 +336,12 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
         // An executor error is a read failure — replied; an emit
         // error is a wire error — surfaced to the serve loop.
         const valid = plan.root.next(&ctx, batch) catch |err|
-            return replyRunErr(state, "select from", src.table, err);
+            return replyRunErr(
+                state,
+                "select from",
+                scope.sources[0].table.name,
+                err,
+            );
         if (first) {
             if (self.mode == .simple) try state.sendRowDescription(proj.fields);
             first = false;
@@ -426,7 +407,8 @@ pub fn delete(self: *Handler, state: *pgwire.ConnState, del: _parse.Delete) !voi
     // anything else scans; no WHERE → tombstone every live row.
     // Materialize gathers the matches and locks every one; then they
     // are tombstoned from the gathered rows.
-    var plan = (try planFor(self, state, arloc, scope, del.where, .{
+    const own: _plan.From = .{ .source = 0 };
+    var plan = (try planFor(self, state, arloc, scope, &own, del.where, .{
         .read_ts = tx.read_ts,
         // Indexed tables keep the old bytes so every index entry —
         // a unique key's tombstone, a posting's remove — can be
@@ -439,8 +421,7 @@ pub fn delete(self: *Handler, state: *pgwire.ConnState, del: _parse.Delete) !voi
         .arloc = arloc,
         .scratch = .init(tx.allocator),
         .tx = tx,
-        .tbl = tbl,
-        .table_id = table_key.table_id,
+        .tbl = scope.sources[0].table,
         .scope = scope,
         .lock = true,
     };
@@ -522,7 +503,8 @@ pub fn update(self: *Handler, state: *pgwire.ConnState, up: _parse.Update) !void
     // anything else scans; no WHERE → rewrite every live row.
     // Materialize gathers each match's PRE-image and locks every
     // one; the rewrite happens post-lock.
-    var plan = (try planFor(self, state, arloc, scope, up.where, .{
+    const own: _plan.From = .{ .source = 0 };
+    var plan = (try planFor(self, state, arloc, scope, &own, up.where, .{
         .read_ts = tx.read_ts,
     })) orelse return;
     defer plan.deinit();
@@ -531,8 +513,7 @@ pub fn update(self: *Handler, state: *pgwire.ConnState, up: _parse.Update) !void
         .arloc = arloc,
         .scratch = .init(tx.allocator),
         .tx = tx,
-        .tbl = tbl,
-        .table_id = table_key.table_id,
+        .tbl = scope.sources[0].table,
         .scope = scope,
         .lock = true,
     };
@@ -778,15 +759,14 @@ fn resolveConflicts(
     self: *Handler,
     state: *pgwire.ConnState,
     ctx: *ExecCtx,
-    alias: String,
     oc: _parse.OnConflict,
     uniques: []Unique,
     changes: []Change,
 ) !bool {
     const arloc = ctx.arloc;
     const tbl = ctx.tbl;
-    const sources = oneSource(alias, tbl);
-    const scope = Scope{ .sources = &sources };
+    // The INSERT's scope: its table under its alias, slot 0.
+    const scope = ctx.scope;
 
     // The keys the proposed rows would add: for VALUES (1, 5), (2, 6)
     // ON CONFLICT (id) the predicate id = 1 OR id = 2, each key noted
@@ -812,7 +792,9 @@ fn resolveConflicts(
 
     // The stored rows that hold one of those keys, read from the
     // unique indexes and locked.
-    var plan = try _plan.plan(arloc, tbl, pred, .{ .read_ts = ctx.tx.read_ts });
+    var plan = try _plan.plan(arloc, scope, &.{ .source = 0 }, pred, .{
+        .read_ts = ctx.tx.read_ts,
+    });
     defer plan.deinit();
 
     const batch = try self.batch();
@@ -848,7 +830,7 @@ fn resolveConflicts(
         const keep = switch (oc.action) {
             .nothing => false,
             .update => if (where) |cond|
-                cond.matches(ctx.row((&item)[0..1])) catch |err| {
+                cond.matches(ctx.rowAt(0, &item)) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     try replyExprErr(state, err);
                     return false;
@@ -974,7 +956,7 @@ fn bindSets(
     clauses: []const _parse.SetClause,
     excluded: ?[]const _value.Value,
 ) !?[]Set {
-    const tbl = scope.sources[0].tbl;
+    const tbl = scope.sources[0].table;
     const sets = try arloc.alloc(Set, clauses.len);
     for (clauses, sets) |clause, *set| {
         const col = tbl.column(clause.column) orelse {
@@ -1050,11 +1032,20 @@ fn evalSets(
 pub fn describeRows(
     self: *Handler,
     state: *pgwire.ConnState,
-    src: _parse.Source,
+    from: *const _parse.From,
     projection: _parse.Projection,
 ) !void {
     const eng = self.srv.engine;
     const ns = try self.sessionNamespace(state) orelse return;
+
+    var arena = fiber.ctx().newArena();
+    defer arena.deinit();
+    const arloc = arena.allocator();
+
+    // A join's tables are opened under their locks, as a run opens
+    // them; the cache hold below is for the one-table statement.
+    const src = from.sole() orelse
+        return describeRowsLoad(self, state, arloc, ns, from, projection);
     const manifest = &eng.forest.ground.manifest;
     const table_id = manifest.lookupTable(ns, src.table) orelse
         return replyErrorCode(
@@ -1063,13 +1054,9 @@ pub fn describeRows(
             "table does not exist",
         );
 
-    var arena = fiber.ctx().newArena();
-    defer arena.deinit();
-    const arloc = arena.allocator();
-
     const db = try self.sessionDb(ns);
     const hold = db.holdTable(table_id) orelse
-        return describeRowsLoad(self, state, arloc, ns, src, projection);
+        return describeRowsLoad(self, state, arloc, ns, from, projection);
 
     const resolved = blk: {
         // state.send* can block below. Release the table hold here itself.
@@ -1100,24 +1087,16 @@ fn describeRowsLoad(
     state: *pgwire.ConnState,
     arloc: std.mem.Allocator,
     ns: u64,
-    src: _parse.Source,
+    from: *const _parse.From,
     projection: _parse.Projection,
 ) !void {
     defer self.endImplicit();
-    const dml = (try self.dmlTxn(state, ns, src.table)) orelse return;
-    const tbl = self.openTable(dml.table_key) catch |err| {
-        log.err(
-            "describe '{s}': load schema: {s}",
-            .{ src.table, @errorName(err) },
-        );
-        return replyError(state, "failed to load table schema");
-    };
-    const sources = oneSource(src.name(), tbl);
+    const bound = (try fromOrReply(self, state, arloc, ns, from)) orelse return;
     const proj = (try projectionOrReply(
         self,
         state,
         arloc,
-        .{ .sources = &sources },
+        bound.scope,
         projection,
     )) orelse return;
     try state.sendRowDescription(proj.fields);
@@ -1210,7 +1189,7 @@ fn projectionOf(
     var names: std.ArrayList(String) = .empty;
     switch (projection) {
         // `*`: every source's columns, in FROM order.
-        .star => for (scope.sources) |src| for (src.tbl.columns) |*c| {
+        .star => for (scope.sources) |src| for (src.table.columns) |*c| {
             const node = try arloc.create(Node);
             node.* = .{ .column = .{ .slot = src.slot, .col = c } };
             try outs.append(arloc, node);
@@ -1466,11 +1445,10 @@ fn planFor(
     state: *pgwire.ConnState,
     arloc: std.mem.Allocator,
     scope: Scope,
+    from: *const _plan.From,
     where: ?_parse.Where,
     opts: _plan.Options,
 ) !?_plan.Plan {
-    // The planner reads one table: a join's plan is not built yet.
-    const tbl = scope.sources[0].tbl;
     var pred: ?*const Pred = null;
     if (where) |tree| {
         pred = (try _pred.bindOrReply(
@@ -1481,29 +1459,150 @@ fn planFor(
             self.portal.params,
         )) orelse return null;
     }
-    return try _plan.plan(arloc, tbl, pred, opts);
+    return _plan.plan(arloc, scope, from, pred, opts) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnsupportedJoin => {
+            try replyErrorCode(
+                state,
+                pgwire.sqlstate.feature_not_supported,
+                "FULL joins and joins without an equality on an indexed " ++
+                    "column are not supported yet",
+            );
+            return null;
+        },
+    };
 }
 
 /// A statement's one source as its scope's array, slot 0 under the
 /// name a qualifier matches; the caller holds the array.
-fn oneSource(alias: String, tbl: *const _table.Table) [1]_scope.Source {
-    return .{.{ .alias = alias, .tbl = tbl, .slot = 0 }};
+fn oneSource(alias: String, table: *const _table.Table) [1]_scope.Source {
+    return .{.{ .alias = alias, .table = table, .slot = 0 }};
 }
 
-/// The one table of a SELECT, or the 0A000 reply for a FROM with a
-/// join, which nothing here runs yet.
-fn soleSource(
+/// A SELECT's FROM resolved: every table under its alias, a slot each
+/// in FROM order, locked shared and opened as a DML target is
+/// (dmlTxn), and the join tree bound to them (plan.From). Null = the
+/// statement is answered: a table missing, a name used twice (42712),
+/// a join shape nothing runs yet (0A000), or a bind error in an ON.
+const BoundFrom = struct {
+    scope: Scope,
+    from: *const _plan.From,
+    tx: *_txn.Txn,
+};
+
+fn fromOrReply(
+    self: *Handler,
     state: *pgwire.ConnState,
-    sel: _parse.Select,
-) !?_parse.Source {
-    return sel.from.sole() orelse {
+    arloc: std.mem.Allocator,
+    ns: u64,
+    from: *const _parse.From,
+) !?BoundFrom {
+    var parsed: std.ArrayList(_parse.Source) = .empty;
+    try from.sources(arloc, &parsed);
+    if (parsed.items.len > _exec.max_width) {
         try replyErrorCode(
             state,
             pgwire.sqlstate.feature_not_supported,
-            "joins are not supported yet",
+            "too many tables in FROM",
         );
         return null;
+    }
+    const sources = try arloc.alloc(_scope.Source, parsed.items.len);
+    var tx: ?*_txn.Txn = null;
+    for (parsed.items, sources, 0..) |src, *out, slot| {
+        const alias = src.name();
+        for (sources[0..slot]) |prev| {
+            if (!std.mem.eql(u8, prev.alias, alias)) continue;
+            try replyErrorCode(
+                state,
+                pgwire.sqlstate.duplicate_alias,
+                try std.fmt.allocPrint(
+                    arloc,
+                    "table name \"{s}\" specified more than once",
+                    .{alias},
+                ),
+            );
+            return null;
+        }
+        const dml = (try self.dmlTxn(state, ns, src.table)) orelse return null;
+        tx = dml.tx;
+        // Open AFTER the table lock — see insert's comment.
+        const tbl = self.openTable(dml.table_key) catch |err| {
+            log.err("select from '{s}': load schema: {s}", .{
+                src.table,
+                @errorName(err),
+            });
+            try replyError(state, "failed to load table schema");
+            return null;
+        };
+        out.* = .{ .alias = alias, .table = tbl, .slot = @intCast(slot) };
+    }
+    const scope = Scope{ .sources = sources };
+    const tree = (try bindFrom(self, state, arloc, scope, from)) orelse
+        return null;
+    return .{
+        .scope = scope,
+        .from = tree,
+        .tx = tx.?,
     };
+}
+
+/// `from` with each source as its slot and each ON bound to the scope.
+/// USING and NATURAL are refused for now: Postgres merges their
+/// columns in `*`, which the projection does not do yet.
+fn bindFrom(
+    self: *Handler,
+    state: *pgwire.ConnState,
+    arloc: std.mem.Allocator,
+    scope: Scope,
+    from: *const _parse.From,
+) !?*const _plan.From {
+    const out = try arloc.create(_plan.From);
+    switch (from.*) {
+        .source => |src| out.* = .{ .source = scope.source(src.name()).?.slot },
+        .join => |j| {
+            const left = (try bindFrom(
+                self,
+                state,
+                arloc,
+                scope,
+                j.left,
+            )) orelse return null;
+            const right = (try bindFrom(
+                self,
+                state,
+                arloc,
+                scope,
+                j.right,
+            )) orelse return null;
+            var on: ?*const Pred = null;
+            switch (j.cond) {
+                .none => {},
+                .on => |where| on = (try _pred.bindOrReply(
+                    state,
+                    arloc,
+                    scope,
+                    where,
+                    self.portal.params,
+                )) orelse return null,
+                .using, .natural => {
+                    try replyErrorCode(
+                        state,
+                        pgwire.sqlstate.feature_not_supported,
+                        "USING and NATURAL joins are not supported yet",
+                    );
+                    return null;
+                },
+            }
+            out.* = .{ .join = .{
+                .kind = j.kind,
+                .left = left,
+                .right = right,
+                .on = on,
+            } };
+        },
+    }
+    return out;
 }
 
 /// `SELECT * FROM t ORDER BY n DESC, name`: each key bound over the row

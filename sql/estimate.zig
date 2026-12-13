@@ -211,7 +211,7 @@ const Estimator = struct {
     }
 
     fn nullTestSel(self: Estimator, t: Pred.NullTest) f64 {
-        const nulls: f64 = switch (t.expr.*) {
+        const nulls: f64 = switch (t.node.*) {
             .column => |at| blk: {
                 const cs = _stats.column(self.tstats.*, at.col.column_id) orelse
                     break :blk default_null_sel;

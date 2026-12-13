@@ -485,7 +485,7 @@ test "sql.stats: a plan's rows estimate off the merged statistics" {
     };
     const c_node = sql.expr.Node{ .column = .{ .slot = 0, .col = &col_c } };
     const nulls = sql.pred.Pred{
-        .is_null = .{ .expr = &c_node, .negate = false },
+        .is_null = .{ .node = &c_node, .negate = false },
     };
     try testing.expectEqual(
         @as(u64, 1250),

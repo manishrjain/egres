@@ -20,7 +20,7 @@ pub const Source = struct {
     /// (`orders o`), else the table's name. Postgres hides the table's
     /// name behind an alias, so this is the one name a source answers.
     alias: String,
-    tbl: *const _table.Table,
+    table: *const _table.Table,
     slot: u8,
 };
 
@@ -45,13 +45,13 @@ pub const Scope = struct {
     pub fn resolve(self: Scope, ref: _parse.ColumnRef) Error!ColumnAt {
         if (ref.qualifier) |q| {
             const src = self.source(q) orelse return error.UndefinedTable;
-            const col = src.tbl.column(ref.name) orelse
+            const col = src.table.column(ref.name) orelse
                 return error.UndefinedColumn;
             return .{ .slot = src.slot, .col = col };
         }
         var found: ?ColumnAt = null;
         for (self.sources) |src| {
-            const col = src.tbl.column(ref.name) orelse continue;
+            const col = src.table.column(ref.name) orelse continue;
             if (found != null) return error.AmbiguousColumn;
             found = .{ .slot = src.slot, .col = col };
         }

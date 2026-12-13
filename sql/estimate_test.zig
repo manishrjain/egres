@@ -208,9 +208,9 @@ fn isNull(
     col: *const sql.table.Column,
     negate: bool,
 ) !Pred {
-    const expr = try arloc.create(Node);
-    expr.* = .{ .column = .{ .slot = 0, .col = col } };
-    return .{ .is_null = .{ .expr = expr, .negate = negate } };
+    const node = try arloc.create(Node);
+    node.* = .{ .column = .{ .slot = 0, .col = col } };
+    return .{ .is_null = .{ .node = node, .negate = negate } };
 }
 
 fn boolTest(

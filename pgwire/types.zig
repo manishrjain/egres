@@ -85,6 +85,7 @@ pub const sqlstate = struct {
     pub const undefined_object: [5]u8 = .{ '4', '2', '7', '0', '4' };
     pub const undefined_column: [5]u8 = .{ '4', '2', '7', '0', '3' };
     pub const ambiguous_column: [5]u8 = .{ '4', '2', '7', '0', '2' };
+    pub const duplicate_alias: [5]u8 = .{ '4', '2', '7', '1', '2' };
     pub const undefined_function: [5]u8 = .{ '4', '2', '8', '8', '3' };
     pub const datatype_mismatch: [5]u8 = .{ '4', '2', '8', '0', '4' };
     pub const cannot_coerce: [5]u8 = .{ '4', '2', '8', '4', '6' };

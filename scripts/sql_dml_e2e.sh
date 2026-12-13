@@ -90,8 +90,22 @@ expect "unknown qualifier" "missing FROM-clause entry" q "SELECT y.name FROM t;"
 expect "UPDATE under an alias" "UPDATE 1" q "UPDATE t AS x SET name = 'bb' WHERE x.id = 2;"
 expect "UPDATE under an alias took" "bb" v "SELECT name FROM t WHERE id = 2;"
 expect "UPDATE back" "UPDATE 1" q "UPDATE t AS x SET name = 'b' WHERE x.name = 'bb';"
-expect "a join is refused for now" "joins are not supported yet" q "SELECT * FROM t JOIN t u ON t.id = u.id;"
-expect "EXPLAIN of a join is refused for now" "joins are not supported yet" q "EXPLAIN SELECT * FROM t, t u;"
+
+# --- joins: an index join over an ON equality -----------------------------
+q "CREATE TABLE u (tid int4 PRIMARY KEY, v text);" >/dev/null
+q "INSERT INTO u VALUES (1, 'one'), (3, 'three');" >/dev/null
+expect "INNER JOIN pairs by the key" "a|one" v "SELECT t.name, u.v FROM t JOIN u ON t.id = u.tid;"
+expect "INNER JOIN drops the unmatched" "(1 row)" q "SELECT t.name, u.v FROM t JOIN u ON t.id = u.tid;"
+expect "LEFT JOIN keeps the unmatched" "(2 rows)" q "SELECT t.name, u.v FROM t LEFT JOIN u ON t.id = u.tid;"
+expect "LEFT JOIN NULL-extends" "b|" v "SELECT t.name, u.v FROM t LEFT JOIN u ON t.id = u.tid WHERE t.id = 2;"
+expect "comma join with the equality in WHERE" "a|one" v "SELECT t.name, u.v FROM t, u WHERE t.id = u.tid AND u.v = 'one';"
+expect "join under an alias, ordered" "one" v "SELECT x.v FROM t JOIN u x ON t.id = x.tid ORDER BY t.id;"
+expect "join count" "1" v "SELECT count(*) FROM t JOIN u ON t.id = u.tid;"
+expect "EXPLAIN shows the index join" "Index join using u_pkey on u" q "EXPLAIN SELECT * FROM t JOIN u ON t.id = u.tid;"
+expect "a join without an index is refused" "not supported yet" q "SELECT * FROM t JOIN t x ON t.id = x.id;"
+expect "FULL JOIN is refused for now" "not supported yet" q "SELECT * FROM t FULL JOIN u ON t.id = u.tid;"
+expect "a table named twice" "specified more than once" q "SELECT * FROM t JOIN t ON t.id = t.id;"
+expect "DROP TABLE u" "DROP TABLE" q "DROP TABLE u;"
 
 # --- boolean WHERE: AND / OR / NOT, precedence, egid conjunct --------------
 expect "AND" "a" v "SELECT name FROM t WHERE id = 1 AND name = 'a';"

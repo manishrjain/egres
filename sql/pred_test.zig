@@ -55,7 +55,11 @@ const Fixture = struct {
 
     /// The statement's scope: this one table as `t`.
     fn scope(self: *Fixture) sql.expr.Scope {
-        self.source = .{ .alias = "t", .tbl = &self.tbl, .slot = 0 };
+        self.source = .{
+            .alias = "t",
+            .table = &self.tbl,
+            .slot = 0,
+        };
         return .{ .sources = (&self.source)[0..1] };
     }
 
@@ -105,7 +109,7 @@ test "sql.pred: bind resolves columns, coerces literals, and checks the egid" {
     const inner = or2[1].not.*;
     try testing.expect(inner.cmp.lhs.column.col.isEgid());
     try testing.expectEqual(Value{ .uint8 = 3 }, inner.cmp.rhs.value);
-    try testing.expectEqual(fx.col("b"), top[2].is_null.expr.column.col);
+    try testing.expectEqual(fx.col("b"), top[2].is_null.node.column.col);
     try testing.expect(top[2].is_null.negate);
 
     // topLevelAnds: a root AND's children; a leaf is its own single term.
@@ -151,8 +155,8 @@ test "sql.pred: eval follows SQL three-valued logic" {
     const b_eq_x = try pred.colCmp(a, fx.col("b"), .eq, .{ .text = "x" });
     const b_col = try a.create(sql.expr.Node);
     b_col.* = .{ .column = .{ .slot = 0, .col = fx.col("b") } };
-    const b_is_null = Pred{ .is_null = .{ .expr = b_col, .negate = false } };
-    const b_not_null = Pred{ .is_null = .{ .expr = b_col, .negate = true } };
+    const b_is_null = Pred{ .is_null = .{ .node = b_col, .negate = false } };
+    const b_not_null = Pred{ .is_null = .{ .node = b_col, .negate = true } };
     const egid_3 = try pred.colCmp(a, fx.col("egid"), .eq, .{ .uint8 = 3 });
 
     const T: ?bool = true;
@@ -286,7 +290,7 @@ test "sql.pred: a literal longer than its char(n) column binds to never" {
     };
     defer tbl.deinit();
     const sources = [_]sql.scope.Source{
-        .{ .alias = "t", .tbl = &tbl, .slot = 0 },
+        .{ .alias = "t", .table = &tbl, .slot = 0 },
     };
     const scope = sql.expr.Scope{ .sources = &sources };
 

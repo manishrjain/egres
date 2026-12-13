@@ -30,6 +30,8 @@ const ns: u64 = 16;
 const tid: u32 = 16;
 /// A posting index's table id, for the tests that create one.
 const itid: u32 = 17;
+/// A second rows table, the inner side of a join.
+const utid: u32 = 18;
 const read_ts: u64 = 500;
 
 /// Builds a fixture's committed rows under the table's layout.
@@ -55,6 +57,9 @@ const Fixture = struct {
     db: sql.database.Database,
     arena: std.heap.ArenaAllocator,
     tbl: Table,
+    /// `u` for the join tests: t's schema under its own name and id,
+    /// sharing t's arena (innerTable).
+    utbl: Table = undefined,
     /// The scope's one source, over `tbl`; set by `ctx`, once the
     /// fixture has its final address.
     sources: [1]sql.scope.Source = undefined,
@@ -195,13 +200,16 @@ const Fixture = struct {
     }
 
     fn ctx(self: *Fixture, tx: *Txn, lock: bool) exec.ExecCtx {
-        self.sources = .{.{ .alias = "t", .tbl = &self.tbl, .slot = 0 }};
+        self.sources = .{.{
+            .alias = "t",
+            .table = &self.tbl,
+            .slot = 0,
+        }};
         return .{
             .arloc = self.arena.allocator(),
             .scratch = .init(self.arena.allocator()),
             .tx = tx,
             .tbl = &self.tbl,
-            .table_id = tid,
             .scope = .{ .sources = &self.sources },
             .lock = lock,
         };
@@ -308,7 +316,10 @@ fn walkEgids(
 ) ![]const u64 {
     var b = try Batch.init(testing.allocator);
     defer b.deinit();
-    var node = RowNode{ .fetch = .{ .egids = .{ .walk = walk } } };
+    var node = RowNode{ .fetch = .{
+        .table_id = tid,
+        .egids = .{ .walk = walk },
+    } };
     defer node.deinit();
     var out: std.ArrayList(u64) = .empty;
     while (try node.next(ctx, &b)) {
@@ -348,10 +359,10 @@ test "sql.exec: Batch row cap, byte cap, growth only when empty" {
     var keys: [exec.row_cap][8]u8 = undefined;
     for (&keys, 1..) |*k, egid| k.* = sql.key.encodeEgid(egid);
     for (&keys) |*k| {
-        try testing.expect(try b.append(&tinyItem(k, "v"), .copy));
+        try testing.expect(try b.append(&tinyItem(k, "v"), .copy, 0));
     }
     try testing.expect(b.full());
-    try testing.expect(!try b.append(&tinyItem(&keys[0], "v"), .copy));
+    try testing.expect(!try b.append(&tinyItem(&keys[0], "v"), .copy, 0));
     try testing.expectEqual(@as(usize, exec.row_cap), b.sel.count());
     try testing.expectEqual(cap0, b.bytes.capacity);
     var n: usize = 0;
@@ -370,7 +381,7 @@ test "sql.exec: Batch row cap, byte cap, growth only when empty" {
     const big = [_]u8{0xAB} ** 1024;
     n = 0;
     try testing.expect(!b.full());
-    while (try b.append(&tinyItem(&keys[n], &big), .copy)) n += 1;
+    while (try b.append(&tinyItem(&keys[n], &big), .copy, 0)) n += 1;
     try testing.expectEqual(exec.byte_cap / (8 + big.len), n);
     try testing.expectEqual(n, b.numRows());
     try testing.expectEqual(cap0, b.bytes.capacity);
@@ -378,17 +389,17 @@ test "sql.exec: Batch row cap, byte cap, growth only when empty" {
     // even though the row limit is far away, and a tiny row that would
     // fit is refused too. reset() reopens.
     try testing.expect(b.full());
-    try testing.expect(!try b.append(&tinyItem(&keys[0], "v"), .copy));
+    try testing.expect(!try b.append(&tinyItem(&keys[0], "v"), .copy, 0));
     try b.reset(1);
     try testing.expect(!b.full());
 
     // .none copies the key only; .borrow copies the key only too and
     // keeps the value slice as given — the caller's storage, pinned.
-    try testing.expect(try b.append(&tinyItem(&keys[0], &big), .none));
+    try testing.expect(try b.append(&tinyItem(&keys[0], &big), .none, 0));
     try testing.expectEqual(@as(usize, 8), b.bytes.items.len);
     try testing.expectEqualStrings("", b.row(0)[0].newest().value);
     try b.reset(1);
-    try testing.expect(try b.append(&tinyItem(&keys[0], &big), .borrow));
+    try testing.expect(try b.append(&tinyItem(&keys[0], &big), .borrow, 0));
     try testing.expectEqual(@as(usize, 8), b.bytes.items.len);
     const kept = b.row(0)[0].newest().value;
     try testing.expectEqual(@as([*]const u8, &big), kept.ptr);
@@ -398,7 +409,7 @@ test "sql.exec: Batch row cap, byte cap, growth only when empty" {
     // same number of 1 KiB rows fit, with only their keys in `bytes`.
     try b.reset(1);
     n = 0;
-    while (try b.append(&tinyItem(&keys[n], &big), .borrow)) n += 1;
+    while (try b.append(&tinyItem(&keys[n], &big), .borrow, 0)) n += 1;
     try testing.expectEqual(exec.byte_cap / (8 + big.len), n);
     try testing.expectEqual(n * 8, b.bytes.items.len);
     try testing.expectEqual(n * big.len, b.borrowed);
@@ -409,16 +420,16 @@ test "sql.exec: Batch row cap, byte cap, growth only when empty" {
     const huge = try testing.allocator.alloc(u8, exec.byte_cap + 1);
     defer testing.allocator.free(huge);
     @memset(huge, 1);
-    try testing.expect(try b.append(&tinyItem(&keys[0], huge), .copy));
+    try testing.expect(try b.append(&tinyItem(&keys[0], huge), .copy, 0));
     try testing.expectEqual(@as(usize, 1), b.numRows());
     try testing.expect(b.bytes.capacity > cap0);
     try testing.expectEqualSlices(u8, huge, b.row(0)[0].newest().value);
 
     // Borrowed, it is admitted alone too, and the next row is refused.
     try b.reset(1);
-    try testing.expect(try b.append(&tinyItem(&keys[0], huge), .borrow));
+    try testing.expect(try b.append(&tinyItem(&keys[0], huge), .borrow, 0));
     try testing.expectEqual(@as(usize, 1), b.numRows());
-    try testing.expect(!try b.append(&tinyItem(&keys[1], "v"), .borrow));
+    try testing.expect(!try b.append(&tinyItem(&keys[1], "v"), .borrow, 0));
     try testing.expect(b.full());
 }
 
@@ -485,7 +496,7 @@ test "sql.exec: seq_scan: full ascending batches; pred skips without copying" {
 
     // No predicate: 2500 rows in 3 batches, all full but the last.
     {
-        var node = RowNode{ .seq_scan = .{} };
+        var node = RowNode{ .seq_scan = .{ .table_id = tid } };
         defer node.deinit();
         var batches: usize = 0;
         var total: usize = 0;
@@ -517,7 +528,7 @@ test "sql.exec: seq_scan: full ascending batches; pred skips without copying" {
             .eq,
             .{ .text = "x" },
         );
-        var node = RowNode{ .seq_scan = .{ .pred = &pred } };
+        var node = RowNode{ .seq_scan = .{ .table_id = tid, .pred = &pred } };
         defer node.deinit();
         var total: usize = 0;
         while (try node.next(&ctx, &b)) {
@@ -546,6 +557,7 @@ test "sql.exec: seq_scan: count_only counts past its yield points" {
     // 2500 rows: the count yields twice on the way and hands no row over.
     {
         var node = RowNode{ .seq_scan = .{
+            .table_id = tid,
             .keep_value = false,
             .count_only = true,
         } };
@@ -565,6 +577,7 @@ test "sql.exec: seq_scan: count_only counts past its yield points" {
             .{ .text = "x" },
         );
         var node = RowNode{ .seq_scan = .{
+            .table_id = tid,
             .pred = &pred,
             .keep_value = false,
             .count_only = true,
@@ -589,7 +602,7 @@ test "sql.exec: seq_scan: borrowed values outlive the blocks the walk left" {
     // pinned — and every one still reads after the walk moved past
     // its block. The borrows count against the byte cap, so the rows
     // come in two fills, the first as many as the cap holds.
-    var node = RowNode{ .seq_scan = .{} };
+    var node = RowNode{ .seq_scan = .{ .table_id = tid } };
     defer node.deinit();
     try testing.expect(try node.next(&ctx, &b));
     const per_row = 8 + b.row(0)[0].newest().value.len;
@@ -644,7 +657,7 @@ test "sql.exec: seq_scan: a row past the byte cap is a fill of its own" {
     // `SELECT b FROM rec` over rows wider than the cap: each fill
     // holds one row, borrowed, and its block is let go before the
     // next is pinned, so a scan holds one row's block at a time.
-    var node = RowNode{ .seq_scan = .{} };
+    var node = RowNode{ .seq_scan = .{ .table_id = tid } };
     defer node.deinit();
     var fills: u64 = 0;
     while (try node.next(&ctx, &b)) {
@@ -673,7 +686,7 @@ test "sql.exec: row_limit bounds a fill — a LIMIT pulls only what it needs" {
     defer b.deinit();
     b.row_limit = 10;
 
-    var node = RowNode{ .seq_scan = .{} };
+    var node = RowNode{ .seq_scan = .{ .table_id = tid } };
     defer node.deinit();
     try testing.expect(try node.next(&ctx, &b));
     try testing.expectEqual(@as(usize, 10), b.numRows());
@@ -705,7 +718,10 @@ test "sql.exec: fetch: no row locks of its own, held row across batches" {
     var leaf = BitmapNode{ .egids = bm };
 
     // The fetch owns its bitmap tree: one deinit frees the leaf too.
-    var node = RowNode{ .fetch = .{ .egids = .{ .set = .{ .node = &leaf } } } };
+    var node = RowNode{ .fetch = .{
+        .table_id = tid,
+        .egids = .{ .set = .{ .node = &leaf } },
+    } };
     defer node.deinit();
     try testing.expectEqual(@as(usize, 0), tx.held_rows.items.len);
     var batches: usize = 0;
@@ -751,6 +767,7 @@ test "sql.exec: fetch: a bitmap wider than one chunk, with a residual" {
         .{ .text = "y" },
     );
     var node = RowNode{ .fetch = .{
+        .table_id = tid,
         .egids = .{ .set = .{ .node = &leaf } },
         .pred = &pred,
     } };
@@ -789,7 +806,7 @@ test "sql.exec: filter clears bits and copies nothing" {
         .eq,
         .{ .text = "y" },
     );
-    var scan = RowNode{ .seq_scan = .{} };
+    var scan = RowNode{ .seq_scan = .{ .table_id = tid } };
     var node = RowNode{ .filter = .{ .child = &scan, .pred = &pred } };
     defer node.deinit();
     var total: usize = 0;
@@ -822,7 +839,7 @@ test "sql.exec: materialize: ascending arena copies, locks held, streams back" {
         .eq,
         .{ .text = "x" },
     );
-    var scan = RowNode{ .seq_scan = .{ .pred = &pred } };
+    var scan = RowNode{ .seq_scan = .{ .table_id = tid, .pred = &pred } };
     var node = RowNode{ .materialize = .{ .child = &scan } };
     defer node.deinit();
 
@@ -885,6 +902,7 @@ test "sql.exec: materialize over a fetch locks the output rows only" {
         .{ .text = "x" },
     );
     var fetch = RowNode{ .fetch = .{
+        .table_id = tid,
         .egids = .{ .set = .{ .node = &leaf } },
         .pred = &pred,
     } };
@@ -911,7 +929,7 @@ test "sql.exec: materialize without lock streams the child, bounded" {
 
     // LIMIT 1500 across two fills: a full batch, then exactly the rest
     // — the source is never asked past row 1500.
-    var scan = RowNode{ .seq_scan = .{} };
+    var scan = RowNode{ .seq_scan = .{ .table_id = tid } };
     var capped = RowNode{ .materialize = .{
         .child = &scan,
         .remaining = 1500,
@@ -926,7 +944,7 @@ test "sql.exec: materialize without lock streams the child, bounded" {
     try testing.expectEqual(@as(usize, 0), b.numRows());
 
     // LIMIT 0 never touches the child: no cursor, no scan recorded.
-    var scan2 = RowNode{ .seq_scan = .{} };
+    var scan2 = RowNode{ .seq_scan = .{ .table_id = tid } };
     var none = RowNode{ .materialize = .{ .child = &scan2, .remaining = 0 } };
     defer none.deinit();
     try testing.expect(!try none.next(&ctx, &b));
@@ -936,7 +954,7 @@ test "sql.exec: materialize without lock streams the child, bounded" {
     // sets the bound before every fill, so the batches are full again
     // and the scan's rows pass straight through — keys in the batch's
     // bytes, nothing gathered, nothing locked.
-    var scan3 = RowNode{ .seq_scan = .{} };
+    var scan3 = RowNode{ .seq_scan = .{ .table_id = tid } };
     var node = RowNode{ .materialize = .{ .child = &scan3 } };
     defer node.deinit();
     var total: usize = 0;
@@ -971,7 +989,7 @@ test "sql.exec: materialize with lock and a limit locks the limited rows" {
         .eq,
         .{ .text = "x" },
     );
-    var scan = RowNode{ .seq_scan = .{ .pred = &pred } };
+    var scan = RowNode{ .seq_scan = .{ .table_id = tid, .pred = &pred } };
     var node = RowNode{ .materialize = .{ .child = &scan, .remaining = 100 } };
     defer node.deinit();
 
@@ -1004,7 +1022,7 @@ test "sql.exec: sort under max_rows holds and returns the first rows only" {
 
     // ORDER BY b LIMIT 5: 1250 rows tie on "x", and the five that came
     // first stay first, as the unbounded sort has them.
-    var scan = RowNode{ .seq_scan = .{} };
+    var scan = RowNode{ .seq_scan = .{ .table_id = tid } };
     var ties = RowNode{ .sort = .{
         .child = &scan,
         .keys = &.{b_asc},
@@ -1021,7 +1039,7 @@ test "sql.exec: sort under max_rows holds and returns the first rows only" {
 
     // ORDER BY b, a DESC with LIMIT 3 OFFSET 4: the rows that win
     // arrive last, so every one held is pushed out on the way.
-    var scan2 = RowNode{ .seq_scan = .{} };
+    var scan2 = RowNode{ .seq_scan = .{ .table_id = tid } };
     var top = RowNode{ .sort = .{
         .child = &scan2,
         .keys = &.{ b_asc, a_desc },
@@ -1036,7 +1054,7 @@ test "sql.exec: sort under max_rows holds and returns the first rows only" {
         try testing.expectEqual(want, egidOf(items));
 
     // A max_rows past the table is the whole sort; LIMIT 0 reads nothing.
-    var scan3 = RowNode{ .seq_scan = .{} };
+    var scan3 = RowNode{ .seq_scan = .{ .table_id = tid } };
     var all = RowNode{ .sort = .{
         .child = &scan3,
         .keys = &.{a_desc},
@@ -1059,7 +1077,7 @@ test "sql.exec: sort under max_rows holds and returns the first rows only" {
     try testing.expect(ties.sort.row_arena.?.queryCapacity() < whole / 20);
     try testing.expect(top.sort.row_arena.?.queryCapacity() < whole / 20);
 
-    var scan4 = RowNode{ .seq_scan = .{} };
+    var scan4 = RowNode{ .seq_scan = .{ .table_id = tid } };
     var none = RowNode{ .sort = .{
         .child = &scan4,
         .keys = &.{a_desc},
@@ -1240,4 +1258,181 @@ fn itemOf(key: *const [8]u8, value: String) zdb.kv.Item {
         .key = .{ .namespace = 1, .table_id = tid, .primary = key },
         .versions = .{ .one = .{ .ts = 1, .meta = .raw, .value = value } },
     };
+}
+
+/// `u`, the inner table of the join tests: three rows under table
+/// `utid`, a = 10, 20, 30 (egids 1, 2, 3), with a posting index on a
+/// in tree `itid`, committed.
+fn innerTable(fx: *Fixture) !void {
+    const a = fx.arena.allocator();
+    fx.utbl = fx.tbl;
+    fx.utbl.name = "u";
+    fx.utbl.key.table_id = utid;
+    _ = try createTree(fx.forest, .{
+        .namespace = ns,
+        .table_id = utid,
+    }, .{}, .rows);
+    _ = try createTree(fx.forest, .{
+        .namespace = ns,
+        .table_id = itid,
+    }, .{}, .posting_index);
+    const items = try a.alloc(Item, 3);
+    for (items, 1..) |*it, egid| {
+        it.* = try row(a, &fx.tbl, egid, @intCast(egid * 10), "u");
+        it.key.table_id = utid;
+    }
+    try fx.forest.put(items);
+
+    var tx = fx.txn();
+    defer tx.deinit();
+    for (1..4) |egid| {
+        const key = try int4Key(a, @intCast(egid * 10));
+        try tx.putPosting(itid, key, egid, .add);
+    }
+    try commit(a, &fx.*, &tx, 300);
+}
+
+/// `t` in slot 0 and `u` in slot 1, the join tests' scope; the same
+/// schema under two table ids.
+fn joinSources(fx: *Fixture) [2]sql.scope.Source {
+    return .{
+        .{
+            .alias = "t",
+            .table = &fx.tbl,
+            .slot = 0,
+        },
+        .{
+            .alias = "u",
+            .table = &fx.utbl,
+            .slot = 1,
+        },
+    };
+}
+
+/// A pair's egids, outer then inner; 0 for an absent inner.
+const Pair = struct { outer: u64, inner: u64 };
+
+fn pairsOf(
+    a: std.mem.Allocator,
+    ctx: *exec.ExecCtx,
+    join: *RowNode,
+) ![]const Pair {
+    var b = try Batch.init(testing.allocator);
+    defer b.deinit();
+    var out: std.ArrayList(Pair) = .empty;
+    while (try join.next(ctx, &b)) {
+        var it = b.selected();
+        while (it.next()) |items| {
+            try testing.expectEqual(@as(usize, 2), items.len);
+            try out.append(a, .{
+                .outer = egidOf(items),
+                .inner = if (sql.expr.Row.present(&items[1]))
+                    egidOf(items[1..])
+                else
+                    0,
+            });
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+test "sql.exec: index join pairs outer rows with the rows their key names" {
+    var fx = try Fixture.setup(&alternatingRows);
+    defer fx.teardown();
+    try innerTable(&fx);
+    const a = fx.arena.allocator();
+
+    var tx = fx.txn();
+    defer tx.deinit();
+    const sources = joinSources(&fx);
+    var ctx = fx.ctx(&tx, false);
+    ctx.scope = .{ .sources = &sources };
+
+    // t.a = u.a over t's first 40 rows: 10, 20 and 30 have a partner.
+    const key = try a.create(sql.expr.Node);
+    key.* = .{ .column = .{ .slot = 0, .col = fx.col("a") } };
+    const upto40 = try sql.pred.colCmp(a, fx.col("a"), .le, .{ .int4 = 40 });
+    const inner = exec.IndexJoin.Inner{
+        .table_id = utid,
+        .slot = 1,
+        .index_table_id = itid,
+        .unique = false,
+    };
+    var outer = RowNode{ .seq_scan = .{ .table_id = tid, .pred = &upto40 } };
+    var join = RowNode{ .index_join = .{
+        .outer = &outer,
+        .key_expr = key,
+        .inner = inner,
+        .kind = .inner,
+    } };
+    defer join.deinit();
+    try testing.expectEqualSlices(Pair, &.{
+        .{ .outer = 10, .inner = 1 },
+        .{ .outer = 20, .inner = 2 },
+        .{ .outer = 30, .inner = 3 },
+    }, try pairsOf(a, &ctx, &join));
+
+    // LEFT keeps every outer row, the 37 without a partner once with
+    // the inner slot absent; a match term on the inner side turns the
+    // pairs it fails into unmatched rows.
+    const u_is_20 = try a.create(Pred);
+    const u_a = try a.create(sql.expr.Node);
+    u_a.* = .{ .column = .{ .slot = 1, .col = fx.col("a") } };
+    const twenty = try a.create(sql.expr.Node);
+    twenty.* = .{ .value = .{ .int4 = 20 } };
+    u_is_20.* = .{ .cmp = .{ .lhs = u_a, .op = .eq, .rhs = twenty } };
+    var outer2 = RowNode{ .seq_scan = .{ .table_id = tid, .pred = &upto40 } };
+    var left = RowNode{ .index_join = .{
+        .outer = &outer2,
+        .key_expr = key,
+        .inner = inner,
+        .kind = .left,
+        .match = u_is_20,
+    } };
+    defer left.deinit();
+    const pairs = try pairsOf(a, &ctx, &left);
+    try testing.expectEqual(@as(usize, 40), pairs.len);
+    for (pairs, 1..) |p, egid| {
+        try testing.expectEqual(egid, p.outer);
+        try testing.expectEqual(@as(u64, if (egid == 20) 2 else 0), p.inner);
+    }
+}
+
+test "sql.exec: index join resumes across batches and fills" {
+    var fx = try Fixture.setup(&alternatingRows);
+    defer fx.teardown();
+    try innerTable(&fx);
+    const a = fx.arena.allocator();
+
+    var tx = fx.txn();
+    defer tx.deinit();
+    const sources = joinSources(&fx);
+    var ctx = fx.ctx(&tx, false);
+    ctx.scope = .{ .sources = &sources };
+
+    // Every row of t under LEFT: 2500 rows over three outer fills,
+    // each row out once, in order, 3 of them paired.
+    const key = try a.create(sql.expr.Node);
+    key.* = .{ .column = .{ .slot = 0, .col = fx.col("a") } };
+    var outer = RowNode{ .seq_scan = .{ .table_id = tid } };
+    var left = RowNode{ .index_join = .{
+        .outer = &outer,
+        .key_expr = key,
+        .inner = .{
+            .table_id = utid,
+            .slot = 1,
+            .index_table_id = itid,
+            .unique = false,
+        },
+        .kind = .left,
+    } };
+    defer left.deinit();
+    const pairs = try pairsOf(a, &ctx, &left);
+    try testing.expectEqual(@as(usize, 2500), pairs.len);
+    var matched: usize = 0;
+    for (pairs, 1..) |p, egid| {
+        try testing.expectEqual(egid, p.outer);
+        if (p.inner != 0) matched += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), matched);
 }

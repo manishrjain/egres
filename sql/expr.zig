@@ -86,7 +86,7 @@ pub const Row = struct {
             const src = scope.sources[i];
             std.debug.assert(src.slot == i);
             slot.* = .{
-                .tbl = src.tbl,
+                .tbl = src.table,
                 .item = if (present(item)) item else null,
             };
         }
@@ -121,7 +121,7 @@ pub const Node = union(enum) {
     cast: CastNode,
 
     pub const CastNode = struct {
-        expr: *const Node,
+        node: *const Node,
         col: *const Column,
     };
     pub const BinOp = struct {
@@ -137,6 +137,24 @@ pub const Node = union(enum) {
         /// What the call yields (Func.resultType), fixed at bind.
         ty: ?Type,
     };
+
+    /// The slots the expression reads, bit i for slot i: what the
+    /// planner places a term by.
+    pub fn slots(self: *const Node) u16 {
+        return switch (self.*) {
+            .value, .param => 0,
+            .column => |at| @as(u16, 1) << @intCast(at.slot),
+            .binop => |b| b.lhs.slots() | b.rhs.slots(),
+            .call => |call| slotsOfAll(call.args),
+            .cast => |cast| cast.node.slots(),
+        };
+    }
+
+    fn slotsOfAll(nodes: []const *const Node) u16 {
+        var mask: u16 = 0;
+        for (nodes) |n| mask |= n.slots();
+        return mask;
+    }
 
     /// The type this node evaluates to, or null for a NULL-only
     /// subtree (which takes the other operand's type, and fits any
@@ -317,7 +335,7 @@ pub fn bind(
         .excluded => |name| {
             const cells = excluded orelse return error.UndefinedColumn;
             if (scope.sources.len == 0) return error.UndefinedColumn;
-            const t = scope.sources[0].tbl;
+            const t = scope.sources[0].table;
             const col = t.column(name) orelse return error.UndefinedColumn;
             node.* = .{ .value = cells[col.pos] };
         },
@@ -395,7 +413,7 @@ fn bindCast(
             const inner = try arloc.create(Node);
             inner.* = .{ .value = try literalValue(arloc, lit, null, params) };
             const none: Row = .{ .scratch = arloc };
-            const v = castCell(arloc, .{ .expr = inner, .col = col }, none) catch |err|
+            const v = castCell(arloc, .{ .node = inner, .col = col }, none) catch |err|
                 return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     error.IntOutOfRange,
@@ -414,7 +432,7 @@ fn bindCast(
 
         const inner = try arloc.create(Node);
         inner.* = .{ .value = v };
-        return .{ .cast = .{ .expr = inner, .col = col } };
+        return .{ .cast = .{ .node = inner, .col = col } };
     }
     const inner = try bind(arloc, scope, cast.expr.*, null, params, excluded);
     if (inner.ty()) |from| {
@@ -422,7 +440,7 @@ fn bindCast(
             (from.isNumeric() and (cast.ty.isNumeric() or cast.ty.isString()));
         if (!ok) return error.CannotCast;
     }
-    return .{ .cast = .{ .expr = inner, .col = col } };
+    return .{ .cast = .{ .node = inner, .col = col } };
 }
 
 /// A cast's cell: the operand's cell converted to `cast.col`
@@ -432,7 +450,7 @@ fn castCell(
     cast: Node.CastNode,
     row: Row,
 ) EvalError!Value {
-    const v = try cast.expr.cell(row);
+    const v = try cast.node.cell(row);
     if (v == .null_value) return v;
     // bind admits only a string or a number operand.
     return coerceScalar(arloc, scalarOf(v).?, cast.col);

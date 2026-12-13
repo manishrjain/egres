@@ -132,7 +132,11 @@ const Fixture = struct {
         const target = self.tbl.column(clause.column) orelse
             return error.UndefinedColumn;
         const sources = [_]sql.scope.Source{
-            .{ .alias = "t", .tbl = &self.tbl, .slot = 0 },
+            .{
+                .alias = "t",
+                .table = &self.tbl,
+                .slot = 0,
+            },
         };
         const root = try expr.bind(
             self.arloc,

@@ -33,8 +33,16 @@ const Fixture = struct {
             .{ .column_id = 2, .name = "c", .ty = .text },
         });
         self.sources = .{
-            .{ .alias = "t", .tbl = &self.t, .slot = 0 },
-            .{ .alias = "u", .tbl = &self.u, .slot = 1 },
+            .{
+                .alias = "t",
+                .table = &self.t,
+                .slot = 0,
+            },
+            .{
+                .alias = "u",
+                .table = &self.u,
+                .slot = 1,
+            },
         };
         return self;
     }
