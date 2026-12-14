@@ -450,6 +450,8 @@ test "sql.stats: a plan's rows estimate off the merged statistics" {
     const arloc = fx.arena.allocator();
     // No index: the estimator asks the table only for its unique ones.
     var tbl = sql.table.Table{
+        .name = "t",
+        .key = .{ .namespace = ns, .table_id = 1 },
         .columns = &[_]sql.table.Column{},
         .indexes = &[_]sql.table.Index{},
         .ps = fx.ps,

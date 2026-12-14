@@ -142,6 +142,8 @@ const Fixture = struct {
         return .{
             .arena = arena,
             .tbl = .{
+                .name = "t",
+                .key = .{ .namespace = 1, .table_id = 1 },
                 .columns = &columns,
                 .indexes = &indexes,
                 .ps = ps,

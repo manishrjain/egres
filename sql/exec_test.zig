@@ -99,6 +99,8 @@ const Fixture = struct {
             .pkey_position = null,
         };
         const tbl = Table{
+            .name = "t",
+            .key = .{ .namespace = ns, .table_id = tid },
             .columns = columns,
             .indexes = try a.alloc(sql.table.Index, 0),
             .ps = ps,

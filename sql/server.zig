@@ -242,11 +242,22 @@ pub const Server = struct {
     /// statement's lookup and not the apply fiber. `next_egid` stays 0
     /// until publishTable seeds it.
     fn loadTable(self: *Server, db: *Database, table_id: u32) !*_table.Table {
+        const key: zdb.kv.TableKey = .{
+            .namespace = db.ns,
+            .table_id = table_id,
+        };
+        // A table whose name is already gone is mid-drop: the same
+        // answer as one with no catalog rows.
+        const manifest = &self.engine.forest.ground.manifest;
+        const name = (try manifest.tableName(self.engine.allocator, key)) orelse
+            return error.UndefinedTable;
+        defer self.engine.allocator.free(name);
         var loaded = try _table.loadTableSchema(
             self.engine.allocator,
             self.engine.forest,
             &self.catalogs,
-            .{ .namespace = db.ns, .table_id = table_id },
+            key,
+            name,
         );
         errdefer loaded.deinit();
         const t = try self.engine.allocator.create(_table.Table);

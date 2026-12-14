@@ -47,6 +47,8 @@ const Fixture = struct {
             .pkey_position = null,
         };
         return .{ .arloc = arloc, .tbl = .{
+            .name = "t",
+            .key = .{ .namespace = 1, .table_id = 1 },
             .columns = columns,
             .indexes = try arloc.alloc(sql.table.Index, 0),
             .ps = ps,

@@ -103,6 +103,8 @@ const Fixture = struct {
             ),
             .arena = arena,
             .tbl = .{
+                .name = "t",
+                .key = .{ .namespace = ns, .table_id = base_tid },
                 .columns = columns,
                 .indexes = indexes,
                 .ps = ps,

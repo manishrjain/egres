@@ -336,6 +336,27 @@ pub const Manifest = struct {
         return ns.tables.get(name);
     }
 
+    /// A table's name back from its id, duped with `alloc` under the
+    /// lock: the map's own string goes when the table is dropped. Null
+    /// = no such table. Walks the map, as dropTable does: a Table is
+    /// loaded once per process, name resolution is the hot path.
+    pub fn tableName(
+        self: *Manifest,
+        alloc: std.mem.Allocator,
+        table_key: TableKey,
+    ) !?[]u8 {
+        self.mu.lockShared(@src());
+        defer self.mu.unlockShared();
+        const ns = self.namespaces.getPtr(table_key.namespace) orelse
+            return null;
+        var it = ns.tables.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.* != table_key.table_id) continue;
+            return try alloc.dupe(u8, kv.key_ptr.*);
+        }
+        return null;
+    }
+
     /// Forget a table's manifest state — today just its name entry
     /// (drop_tree apply path, all nodes). Safe because table_ids are never
     /// reused; freeing the name is by design (DROP TABLE then CREATE TABLE

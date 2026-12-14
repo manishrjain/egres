@@ -155,7 +155,6 @@ pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !voi
             self,
             state,
             &ctx,
-            ins.table,
             ins.alias orelse ins.table,
             oc,
             uniques,
@@ -171,8 +170,6 @@ pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !voi
         self,
         state,
         &ctx,
-        table_key,
-        ins.table,
         changes,
         uniques,
         ret != null,
@@ -248,7 +245,6 @@ pub fn explain(self: *Handler, state: *pgwire.ConnState, ex: _parse.Explain) !vo
     const lines = try _explain.render(
         arloc,
         tbl,
-        src.table,
         &plan,
         if (tstats) |*ts| ts else null,
     );
@@ -464,8 +460,6 @@ pub fn delete(self: *Handler, state: *pgwire.ConnState, del: _parse.Delete) !voi
         self,
         state,
         &ctx,
-        table_key,
-        del.table,
         changes,
         &.{},
         ret != null,
@@ -562,7 +556,6 @@ pub fn update(self: *Handler, state: *pgwire.ConnState, up: _parse.Update) !void
             state,
             arloc,
             tbl,
-            up.table,
             item,
             sets,
             &row,
@@ -573,8 +566,6 @@ pub fn update(self: *Handler, state: *pgwire.ConnState, up: _parse.Update) !void
         self,
         state,
         &ctx,
-        table_key,
-        up.table,
         changes,
         &.{},
         ret != null,
@@ -630,14 +621,13 @@ fn write(
     self: *Handler,
     state: *pgwire.ConnState,
     ctx: *const ExecCtx,
-    table_key: zdb.kv.TableKey,
-    table_name: String,
     changes: []Change,
     uniques: []const Unique,
     returning: bool,
 ) !?usize {
     const arloc = ctx.arloc;
     const tbl = ctx.tbl;
+    const table_key = tbl.key;
     const tx = ctx.tx;
 
     var keys: std.ArrayList(IndexKey) = .empty;
@@ -649,7 +639,7 @@ fn write(
         } else if (change.post != null) {
             change.egid = self.allocEgid(table_key) catch |err| {
                 log.err("write '{s}': alloc egid: {s}", .{
-                    table_name, @errorName(err),
+                    tbl.name, @errorName(err),
                 });
                 try replyStorageErr(state, err, "row id allocation failed");
                 return null;
@@ -676,7 +666,7 @@ fn write(
             // refused here, where it is the client's error, not at the
             // flush that could never write it.
             for (new) |key| if (key.len > zdb.kv.Key.max_primary_len) {
-                try replyIndexKeyTooLong(state, arloc, idx, table_name);
+                try replyIndexKeyTooLong(state, arloc, idx, tbl.name);
                 return null;
             };
             for (old) |key| if (!containsKey(new, key))
@@ -788,7 +778,6 @@ fn resolveConflicts(
     self: *Handler,
     state: *pgwire.ConnState,
     ctx: *ExecCtx,
-    table_name: String,
     alias: String,
     oc: _parse.OnConflict,
     uniques: []Unique,
@@ -829,7 +818,7 @@ fn resolveConflicts(
     const batch = try self.batch();
     const gather = &plan.root.materialize;
     const hits = gather.gatherAndLockRows(ctx, batch) catch |err| {
-        try replyRunErr(state, "insert", table_name, err);
+        try replyRunErr(state, "insert", tbl.name, err);
         return false;
     };
     fiber.ctx().record("{d} colliding rows locked", .{hits.len});
@@ -884,7 +873,6 @@ fn resolveConflicts(
             state,
             arloc,
             tbl,
-            table_name,
             &item,
             sets,
             &row,
@@ -1025,7 +1013,6 @@ fn evalSets(
     state: *pgwire.ConnState,
     arloc: std.mem.Allocator,
     tbl: *const _table.Table,
-    table_name: String,
     item: zdb.kv.ItemRef,
     sets: []const Set,
     row: *_value.Row,
@@ -1041,7 +1028,7 @@ fn evalSets(
             return null;
         };
         if (val == .null_value and col.not_null) {
-            try replyNullViolation(state, arloc, table_name, col);
+            try replyNullViolation(state, arloc, tbl.name, col);
             return null;
         }
         row.set(col.pos, val);

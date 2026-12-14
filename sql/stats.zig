@@ -170,14 +170,20 @@ const State = struct {
                 }
             }
         }
-        var tbl = try _table.loadTableSchema(
-            self.alloc,
+        // The catalog walk's merge state is a few tens of KB the
+        // State would otherwise keep; copySchema takes what it needs.
+        var walk_arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer walk_arena.deinit();
+        const all = try _table.loadColumnRows(
+            walk_arena.allocator(),
             sink.forest,
             sink.catalogs,
             key,
         );
-        defer tbl.deinit();
-        self.logical = try copySchema(self.arena.allocator(), tbl.logical);
+        self.logical = try copySchema(
+            self.arena.allocator(),
+            _catalog.reconstruct(all),
+        );
     }
 
     fn copySchema(

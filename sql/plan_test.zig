@@ -97,6 +97,8 @@ const Fixture = struct {
             .column = &columns[3],
         };
         return .{ .arena = arena, .tbl = .{
+            .name = "t",
+            .key = .{ .namespace = 1, .table_id = 7 },
             .columns = columns,
             .indexes = indexes,
             .ps = ps,

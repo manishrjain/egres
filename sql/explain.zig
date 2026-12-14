@@ -35,14 +35,12 @@ const log = std.log.scoped(.sql_explain);
 pub fn render(
     arloc: std.mem.Allocator,
     tbl: *const _table.Table,
-    table: String,
     plan: *const _plan.Plan,
     tstats: ?*const _stats.TableStats,
 ) ![]const String {
     var r = Renderer{
         .arloc = arloc,
         .tbl = tbl,
-        .table = table,
         .lines = .empty,
         .est = null,
     };
@@ -81,7 +79,6 @@ const Rows = union(enum) {
 const Renderer = struct {
     arloc: std.mem.Allocator,
     tbl: *const _table.Table,
-    table: String,
     lines: std.ArrayList(String),
     /// The rows the WHERE keeps; null when the statistics cannot say.
     est: ?u64,
@@ -136,7 +133,7 @@ const Renderer = struct {
                         const w = &aw.writer;
                         try w.print("Index walk using {s} on {s}", .{
                             try self.indexName(walk.range.index_table_id),
-                            self.table,
+                            self.tbl.name,
                         });
                         if (walk.dir == .reverse) try w.writeAll(" backward");
                         try self.line(depth, aw.written(), Rows.of(self.est));
@@ -146,7 +143,7 @@ const Renderer = struct {
                         const text = try std.fmt.allocPrint(
                             self.arloc,
                             "Fetch on {s} by bitmap",
-                            .{self.table},
+                            .{self.tbl.name},
                         );
                         try self.line(depth, text, Rows.of(self.est));
                         try self.filterLine(depth, f.pred);
@@ -158,7 +155,7 @@ const Renderer = struct {
                 const text = try std.fmt.allocPrint(
                     self.arloc,
                     "Seq scan on {s}",
-                    .{self.table},
+                    .{self.tbl.name},
                 );
                 try self.line(depth, text, Rows.of(self.est));
                 try self.filterLine(depth, s.pred);
@@ -242,7 +239,7 @@ const Renderer = struct {
     fn indexName(self: *Renderer, index_table_id: u32) ![]u8 {
         for (self.tbl.indexes) |*idx| {
             if (idx.index_table_id == index_table_id) {
-                return idx.nameFor(self.arloc, self.table);
+                return idx.nameFor(self.arloc, self.tbl.name);
             }
         }
         return std.fmt.allocPrint(self.arloc, "index {d}", .{index_table_id});

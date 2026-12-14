@@ -120,6 +120,8 @@ const Fixture = struct {
         return .{
             .arena = arena,
             .tbl = .{
+                .name = "t",
+                .key = .{ .namespace = 1, .table_id = 7 },
                 .columns = columns,
                 .indexes = indexes,
                 .ps = ps,
@@ -185,7 +187,6 @@ const Fixture = struct {
         return sql.explain.render(
             self.arena.allocator(),
             &self.tbl,
-            "t",
             &plan,
             if (stats) &self.stats else null,
         );

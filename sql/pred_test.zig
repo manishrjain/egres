@@ -32,6 +32,8 @@ const Fixture = struct {
         columns[0] = .{ .column_id = 1, .pos = 0, .name = "a", .ty = .int4, .pkey_position = null };
         columns[1] = .{ .column_id = 2, .pos = 1, .name = "b", .ty = .text, .pkey_position = null };
         return .{ .a = a, .tbl = .{
+            .name = "t",
+            .key = .{ .namespace = 1, .table_id = 1 },
             .columns = columns,
             .indexes = try a.alloc(sql.table.Index, 0),
             .ps = ps,
@@ -270,6 +272,8 @@ test "sql.pred: a literal longer than its char(n) column binds to never" {
     const columns = try a.alloc(sql.table.Column, 1);
     columns[0] = .{ .column_id = 1, .pos = 0, .name = "c", .ty = .bpchar, .pkey_position = null, .type_mod = 3 };
     var tbl = sql.table.Table{
+        .name = "t",
+        .key = .{ .namespace = 1, .table_id = 1 },
         .columns = columns,
         .indexes = try a.alloc(sql.table.Index, 0),
         .ps = ps,

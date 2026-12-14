@@ -24,11 +24,11 @@ const Fixture = struct {
         self.arena = std.heap.ArenaAllocator.init(testing.allocator);
         errdefer self.arena.deinit();
         const arloc = self.arena.allocator();
-        self.t = try table(arloc, &.{
+        self.t = try table(arloc, "t", 1, &.{
             .{ .column_id = 1, .name = "a", .ty = .int4 },
             .{ .column_id = 2, .name = "b", .ty = .int4 },
         });
-        self.u = try table(arloc, &.{
+        self.u = try table(arloc, "u", 2, &.{
             .{ .column_id = 1, .name = "b", .ty = .int4 },
             .{ .column_id = 2, .name = "c", .ty = .text },
         });
@@ -50,6 +50,8 @@ const Fixture = struct {
 
     fn table(
         arloc: std.mem.Allocator,
+        name: String,
+        table_id: u32,
         logical: []const sql.schema.LogicalColumn,
     ) !sql.table.Table {
         const ps = try sql.schema.compile(
@@ -68,6 +70,8 @@ const Fixture = struct {
             };
         }
         return .{
+            .name = name,
+            .key = .{ .namespace = 1, .table_id = table_id },
             .columns = columns,
             .indexes = try arloc.alloc(sql.table.Index, 0),
             .ps = ps,

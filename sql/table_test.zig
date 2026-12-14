@@ -109,7 +109,7 @@ test "sql.table: load reconstructs a user table's schema from catalog rows" {
     var t = try sql.table.loadTableSchema(alloc, f, &catalogs, .{
         .namespace = ns,
         .table_id = user_table_id,
-    });
+    }, "users");
     defer t.deinit();
 
     try testing.expectEqual(@as(usize, 2), t.columns.len);
@@ -227,5 +227,6 @@ test "sql.table: load returns UndefinedTable when no catalog rows exist" {
         f,
         &catalogs,
         .{ .namespace = ns, .table_id = 999 },
+        "ghost",
     ));
 }

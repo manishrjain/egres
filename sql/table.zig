@@ -179,6 +179,13 @@ pub const Index = struct {
 /// is runtime state (0 out of the load). Owns one arena — all of `columns`,
 /// their names, `indexes`, and `ps` live in it, so `deinit` frees everything.
 pub const Table = struct {
+    /// The name the manifest resolved when the Table was loaded, which
+    /// its indexes are named by, and the key it was loaded under. The
+    /// name lives in the manifest, not the catalog, so the loader is
+    /// handed it. There is no RENAME yet; one would evict the cached
+    /// Table (Server.forgetTable) the way a schema change does.
+    name: String,
+    key: TableKey,
     /// The user columns — what SELECT * and positional INSERT walk.
     columns: []Column,
     /// Every index of this table, columns resolved. The PRIMARY KEY's
@@ -360,13 +367,15 @@ pub fn loadColumnRows(
 }
 
 /// Load `table_key`'s schema from its namespace's catalogs, read with
-/// the caller's compiled layouts (Server.catalogs). Returns
-/// `error.UndefinedTable` if the table has no catalog rows.
+/// the caller's compiled layouts (Server.catalogs), under `name`, the
+/// manifest's for that key. Returns `error.UndefinedTable` if the
+/// table has no catalog rows.
 pub fn loadTableSchema(
     alloc: std.mem.Allocator,
     forest: *Forest,
     catalogs: *const _catalog.Layouts,
     table_key: TableKey,
+    name: String,
 ) !Table {
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
@@ -434,6 +443,8 @@ pub fn loadTableSchema(
     }
 
     return .{
+        .name = try a.dupe(u8, name),
+        .key = table_key,
         .columns = columns,
         .indexes = indexes,
         .ps = ps,
