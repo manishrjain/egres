@@ -139,7 +139,11 @@ pub const Insert = struct {
     /// WHERE matches instead of the table's name (borrowed).
     alias: ?String = null,
     columns: ?[]String, // borrowed target columns; null = positional (all columns)
-    rows: [][]Literal, // borrowed rows of literals
+    /// VALUES rows of literals (borrowed); empty under `query`.
+    rows: [][]Literal,
+    /// INSERT ... SELECT: the rows are the query's output, one target
+    /// column per output column, in order.
+    query: ?Select = null,
     on_conflict: ?OnConflict = null,
     /// RETURNING: the written rows, projected as a SELECT's are.
     returning: ?Projection = null,
@@ -963,12 +967,20 @@ fn parseInsert(
     is: *const c.InsertStmt,
 ) parser.ParseError!Stmt {
     // VALUES rows nest under a SelectStmt with `valuesLists`; an
-    // INSERT ... SELECT has one without.
+    // INSERT ... SELECT has one without, parsed as a SELECT is.
     const sel = parser.cast(c.SelectStmt, is.selectStmt) orelse
-        return invalid("INSERT requires VALUES");
+        return invalid("INSERT requires VALUES or a SELECT");
+
     const value_lists = parser.items(sel.valuesLists);
-    if (value_lists.len == 0)
-        return invalid("only INSERT ... VALUES is supported");
+    var query: ?Select = null;
+    if (value_lists.len == 0) {
+        query = switch (try parseSelect(alloc, sel)) {
+            .select => |q| q,
+            .select_row => return invalid("INSERT ... SELECT needs a FROM"),
+            .invalid => |msg| return .{ .invalid = msg },
+            else => return .unsupported,
+        };
+    }
 
     var columns: ?[]String = null;
     const col_cells = parser.items(is.cols);
@@ -1016,11 +1028,15 @@ fn parseInsert(
         .stmt => |rejected| return rejected,
     };
 
+    // `$n` numbers the whole statement, so the query's count is the
+    // same tally continued.
+    if (query) |q| params.count = @max(params.count, q.param_count);
     return .{ .insert = .{
         .table = try relname(alloc, is.relation),
         .alias = try aliasOf(alloc, is.relation),
         .columns = columns,
         .rows = rows,
+        .query = query,
         .on_conflict = on_conflict,
         .returning = returning,
         .param_count = params.count,

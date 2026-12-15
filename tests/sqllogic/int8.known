@@ -11,6 +11,8 @@ skip	pg/int8.sql:22	SELECT pg_input_is_valid('10000000000000000000', 'int8')	0A0
 skip	pg/int8.sql:23	SELECT * FROM pg_input_error_info('10000000000000000000', 'int8')	0A000 only tables are supported in FROM
 skip	pg/int8.sql:75	SELECT q1, float8(q1) FROM INT8_TBL	0A000 function float8() is not supported
 skip	pg/int8.sql:76	SELECT q2, float8(q2) FROM INT8_TBL	0A000 function float8() is not supported
+skip	pg/int8.sql:94	SELECT min(q1), min(q2) FROM INT8_TBL	0A000 only count(*) is supported among aggregates
+skip	pg/int8.sql:95	SELECT max(q1), max(q2) FROM INT8_TBL	0A000 only count(*) is supported among aggregates
 skip	pg/int8.sql:100	SELECT to_char(q1, '9G999G999G999G999G999'), to_char(q2, '9,999,999,999,999,999')	0A000 function to_char() is not supported
 skip	pg/int8.sql:103	SELECT to_char(q1, '9G999G999G999G999G999D999G999'), to_char(q2, '9,999,999,999,999,999.999,999')	0A000 function to_char() is not supported
 skip	pg/int8.sql:106	SELECT to_char( (q1 * -1), '9999999999999999PR'), to_char( (q2 * -1), '9999999999999999.999PR')	0A000 function to_char() is not supported

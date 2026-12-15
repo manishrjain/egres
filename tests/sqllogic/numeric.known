@@ -21,26 +21,23 @@ skip	pg/numeric.sql:503	VACUUM ANALYZE num_exp_sqrt	0A000 unsupported statement
 skip	pg/numeric.sql:504	VACUUM ANALYZE num_exp_ln	0A000 unsupported statement
 skip	pg/numeric.sql:505	VACUUM ANALYZE num_exp_log10	0A000 unsupported statement
 skip	pg/numeric.sql:506	VACUUM ANALYZE num_exp_power_10_ln	0A000 unsupported statement
-skip	pg/numeric.sql:516	INSERT INTO num_result SELECT t1.id, t2.id, t1.val + t2.val	0A000 only INSERT ... VALUES is supported
+skip	pg/numeric.sql:516	INSERT INTO num_result SELECT t1.id, t2.id, t1.val + t2.val	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:518	SELECT t1.id1, t1.id2, t1.result, t2.expected	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
-skip	pg/numeric.sql:524	INSERT INTO num_result SELECT t1.id, t2.id, round(t1.val + t2.val, 10)	0A000 only INSERT ... VALUES is supported
+skip	pg/numeric.sql:524	INSERT INTO num_result SELECT t1.id, t2.id, round(t1.val + t2.val, 10)	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:526	SELECT t1.id1, t1.id2, t1.result, round(t2.expected, 10) as expected	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
-skip	pg/numeric.sql:535	INSERT INTO num_result SELECT t1.id, t2.id, t1.val - t2.val	0A000 only INSERT ... VALUES is supported
+skip	pg/numeric.sql:535	INSERT INTO num_result SELECT t1.id, t2.id, t1.val - t2.val	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:537	SELECT t1.id1, t1.id2, t1.result, t2.expected	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
-skip	pg/numeric.sql:543	INSERT INTO num_result SELECT t1.id, t2.id, round(t1.val - t2.val, 40)	0A000 only INSERT ... VALUES is supported
+skip	pg/numeric.sql:543	INSERT INTO num_result SELECT t1.id, t2.id, round(t1.val - t2.val, 40)	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:545	SELECT t1.id1, t1.id2, t1.result, round(t2.expected, 40)	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
-skip	pg/numeric.sql:554	INSERT INTO num_result SELECT t1.id, t2.id, t1.val * t2.val	0A000 only INSERT ... VALUES is supported
+skip	pg/numeric.sql:554	INSERT INTO num_result SELECT t1.id, t2.id, t1.val * t2.val	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:556	SELECT t1.id1, t1.id2, t1.result, t2.expected	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
-skip	pg/numeric.sql:562	INSERT INTO num_result SELECT t1.id, t2.id, round(t1.val * t2.val, 30)	0A000 only INSERT ... VALUES is supported
+skip	pg/numeric.sql:562	INSERT INTO num_result SELECT t1.id, t2.id, round(t1.val * t2.val, 30)	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:564	SELECT t1.id1, t1.id2, t1.result, round(t2.expected, 30) as expected	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
-skip	pg/numeric.sql:573	INSERT INTO num_result SELECT t1.id, t2.id, t1.val / t2.val	0A000 only INSERT ... VALUES is supported
+skip	pg/numeric.sql:573	INSERT INTO num_result SELECT t1.id, t2.id, t1.val / t2.val	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:576	SELECT t1.id1, t1.id2, t1.result, t2.expected	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
-skip	pg/numeric.sql:582	INSERT INTO num_result SELECT t1.id, t2.id, round(t1.val / t2.val, 80)	0A000 only INSERT ... VALUES is supported
+skip	pg/numeric.sql:582	INSERT INTO num_result SELECT t1.id, t2.id, round(t1.val / t2.val, 80)	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:585	SELECT t1.id1, t1.id2, t1.result, round(t2.expected, 80) as expected	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
-skip	pg/numeric.sql:594	INSERT INTO num_result SELECT id, 0, SQRT(ABS(val))	0A000 only INSERT ... VALUES is supported
-skip	pg/numeric.sql:605	INSERT INTO num_result SELECT id, 0, LN(ABS(val))	0A000 only INSERT ... VALUES is supported
-skip	pg/numeric.sql:617	INSERT INTO num_result SELECT id, 0, LOG(numeric '10', ABS(val))	0A000 only INSERT ... VALUES is supported
-skip	pg/numeric.sql:629	INSERT INTO num_result SELECT id, 0, POWER(numeric '10', LN(ABS(round(val,200))))	0A000 only INSERT ... VALUES is supported
+skip	pg/numeric.sql:629	INSERT INTO num_result SELECT id, 0, POWER(numeric '10', LN(ABS(round(val,200))))	22003 numeric field overflow
 skip	pg/numeric.sql:643	WITH v(x) AS	0A000 column aliases in FROM are not supported
 skip	pg/numeric.sql:651	WITH v(x) AS	0A000 column aliases in FROM are not supported
 skip	pg/numeric.sql:672	WITH v(x) AS	0A000 function numeric_inc() is not supported
@@ -50,6 +47,9 @@ skip	pg/numeric.sql:690	WITH v(x) AS	42P01 table does not exist
 skip	pg/numeric.sql:698	WITH v(x) AS	42P01 table does not exist
 skip	pg/numeric.sql:710	WITH v(x) AS	0A000 column aliases in FROM are not supported
 skip	pg/numeric.sql:724	WITH v(x) AS	0A000 column aliases in FROM are not supported
+skip	pg/numeric.sql:754	SELECT AVG(val) FROM num_data	0A000 only count(*) is supported among aggregates
+skip	pg/numeric.sql:755	SELECT MAX(val) FROM num_data	0A000 only count(*) is supported among aggregates
+skip	pg/numeric.sql:756	SELECT MIN(val) FROM num_data	0A000 only count(*) is supported among aggregates
 skip	pg/numeric.sql:757	SELECT STDDEV(val) FROM num_data	0A000 function stddev() is not supported
 skip	pg/numeric.sql:758	SELECT VARIANCE(val) FROM num_data	0A000 function variance() is not supported
 skip	pg/numeric.sql:827	SELECT i as pow,	0A000 only tables are supported in FROM
@@ -237,7 +237,7 @@ skip	pg/numeric.sql:1503	INSERT INTO num_variance VALUES (4e-500 - 1e-16383)	0A0
 skip	pg/numeric.sql:1504	INSERT INTO num_variance VALUES (-4e-500 + 1e-16383)	0A000 unsupported value or column type
 skip	pg/numeric.sql:1507	SELECT trim_scale(variance(a) * 1e1000) FROM num_variance	0A000 function variance() is not supported
 skip	pg/numeric.sql:1511	ALTER TABLE num_variance SET (parallel_workers = 4)	0A000 unsupported statement
-skip	pg/numeric.sql:1519	INSERT INTO num_variance SELECT 9e131071 + x FROM generate_series(1, 5) x	0A000 only INSERT ... VALUES is supported
+skip	pg/numeric.sql:1519	INSERT INTO num_variance SELECT 9e131071 + x FROM generate_series(1, 5) x	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1520	SELECT variance(a) FROM num_variance	0A000 function variance() is not supported
 skip	pg/numeric.sql:1524	ALTER TABLE num_variance SET (parallel_workers = 4)	0A000 unsupported statement
 skip	pg/numeric.sql:1535	SELECT a, b, gcd(a, b), gcd(a, -b), gcd(-b, a), gcd(-b, -a)	0A000 only tables are supported in FROM

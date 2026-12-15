@@ -480,13 +480,34 @@ test "sql.parse: INSERT rejections carry a reason" {
     const alloc = arena.allocator();
     const cases = [_]struct { sql: String, needle: String }{
         .{ .sql = "INSERT INTO t VALUES (1) RETURNING count(*);", .needle = "RETURNING" },
-        .{ .sql = "INSERT INTO t SELECT * FROM u;", .needle = "VALUES" },
+        .{ .sql = "INSERT INTO t SELECT 1, 2;", .needle = "FROM" },
     };
     for (cases) |case| {
         const stmt = try parse.statement(alloc, case.sql);
         try testing.expect(stmt == .invalid);
         try testing.expect(std.mem.indexOf(u8, stmt.invalid, case.needle) != null);
     }
+}
+
+test "sql.parse: INSERT ... SELECT carries the query and its parameters" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const stmt = try parse.statement(
+        alloc,
+        "INSERT INTO t (a, b) SELECT u.x, $2 FROM u WHERE u.y = $1 " ++
+            "ORDER BY u.x LIMIT 5 ON CONFLICT (a) DO NOTHING RETURNING a;",
+    );
+    const ins = stmt.insert;
+    try testing.expectEqual(@as(usize, 0), ins.rows.len);
+    try testing.expectEqual(@as(usize, 2), ins.columns.?.len);
+    const q = ins.query.?;
+    try testing.expectEqualStrings("u", q.from.sole().?.table);
+    try testing.expectEqual(@as(usize, 2), q.projection.targets.len);
+    try testing.expect(q.where != null and q.order_by.len == 1);
+    try testing.expectEqual(@as(i64, 5), q.limit.?.literal.int);
+    try testing.expectEqual(@as(u16, 2), ins.param_count);
+    try testing.expect(ins.on_conflict != null and ins.returning != null);
 }
 
 test "sql.parse: SELECT parses projection, table, and an equality filter" {

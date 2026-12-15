@@ -58,7 +58,8 @@ The default SQL port is `3210`. The database `egres` exists from the first boot,
 | `INSERT ... VALUES` | Yes | Multi-row `VALUES` and an explicit column list. |
 | `INSERT ... ON CONFLICT (column) DO NOTHING \| DO UPDATE SET ... [WHERE ...]` | Yes | The column must carry a `PRIMARY KEY` or `UNIQUE` constraint. `DO NOTHING` without a target takes any unique constraint. The `SET` values may name the existing row's columns (through the table name or its `AS` alias) and `EXCLUDED.column`, the proposed row's; the `WHERE` reads the existing row and skips it when false. The tag counts updated rows with inserted ones. Not yet: `ON CONSTRAINT`, a partial-index `WHERE` on the target, `EXCLUDED` in the `WHERE`. |
 | `INSERT ... RETURNING`, `UPDATE ... RETURNING`, `DELETE ... RETURNING` | Yes | Any target a `SELECT` takes: columns, `*`, expressions with `AS`. `UPDATE` returns the rows as rewritten, `DELETE` the rows as they were, `ON CONFLICT DO UPDATE` the updated row and `DO NOTHING` nothing for a skipped row. Aggregates are refused. |
-| `INSERT ... SELECT`, `DEFAULT VALUES`, `DEFAULT` as a value | Not&nbsp;yet | |
+| `INSERT ... SELECT` | Yes | Any `SELECT` with a `FROM`, joins, `WHERE`, `ORDER BY`, `LIMIT` and parameters included; each output column goes into the target column at its position, coerced as a `VALUES` literal is. `ON CONFLICT` and `RETURNING` apply as for `VALUES`. The query's rows are all read before the first write, so a query over the target table sees it as it was, and they are held in the statement's memory until then. |
+| `DEFAULT VALUES`, `DEFAULT` as a value | Not&nbsp;yet | |
 | `SELECT` | Partial | See [Queries](#queries). |
 | `UPDATE ... SET ... [WHERE]` | Yes | `SET` takes a literal, a parameter, a column, a call of a [supported function](#functions-and-operators), or `+ - * / % \|\|` over them. |
 | `UPDATE ... FROM`, `WITH` | Not&nbsp;yet | |

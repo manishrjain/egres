@@ -105,6 +105,34 @@ expect "EXPLAIN shows the index join" "Index join using u_pkey on u" q "EXPLAIN 
 expect "a join without an index is refused" "not supported yet" q "SELECT * FROM t JOIN t x ON t.id = x.id;"
 expect "FULL JOIN is refused for now" "not supported yet" q "SELECT * FROM t FULL JOIN u ON t.id = u.tid;"
 expect "a table named twice" "specified more than once" q "SELECT * FROM t JOIN t ON t.id = t.id;"
+# --- INSERT ... SELECT: the query's rows, coerced as VALUES would be ----
+q "CREATE TABLE cp (id int8 PRIMARY KEY, label text, n int4);" >/dev/null
+expect "INSERT ... SELECT from a join" "INSERT 0 1" \
+    q "INSERT INTO cp SELECT t.id, u.v, u.tid FROM t JOIN u ON t.id = u.tid;"
+expect "the copied row" "1|one|1" v "SELECT id, label, n FROM cp;"
+expect "INSERT ... SELECT with a column list and expressions" "INSERT 0 2" \
+    q "INSERT INTO cp (id, label) SELECT id + 10, upper(name) FROM t ORDER BY id;"
+expect "expressions landed, n is NULL" "11|A|" v "SELECT id, label, n FROM cp WHERE id = 11;"
+expect "INSERT ... SELECT with WHERE and LIMIT" "INSERT 0 1" \
+    q "INSERT INTO cp (id, label) SELECT id + 20, name FROM t WHERE id > 0 ORDER BY id LIMIT 1;"
+expect "INSERT ... SELECT RETURNING" "32|b" \
+    v "INSERT INTO cp (id, label) SELECT id + 30, name FROM t WHERE id = 2 RETURNING id, label;"
+expect "INSERT ... SELECT ON CONFLICT DO NOTHING" "INSERT 0 0" \
+    q "INSERT INTO cp (id, label) SELECT id + 30, name FROM t WHERE id = 2 ON CONFLICT (id) DO NOTHING;"
+expect "INSERT ... SELECT from the target table reads it as it was" "INSERT 0 5" \
+    q "INSERT INTO cp (id, label) SELECT id + 100, label FROM cp;"
+expect "ten rows now" "10" v "SELECT count(*) FROM cp;"
+expect "too many expressions refused" "more expressions" \
+    q "INSERT INTO cp (id) SELECT id, name FROM t;"
+expect "too few expressions refused" "more target columns" \
+    q "INSERT INTO cp (id, label) SELECT id FROM t;"
+expect "a value the column cannot hold" "out of range" \
+    q "INSERT INTO cp (id, n) SELECT id, 3000000000 FROM t;"
+q "CREATE TABLE nn2 (id int4 NOT NULL, s text);" >/dev/null
+expect "a NOT NULL violation from a query" "null value" \
+    q "INSERT INTO nn2 (s) SELECT name FROM t;"
+expect "DROP TABLE cp" "DROP TABLE" q "DROP TABLE cp;"
+q "DROP TABLE nn2;" >/dev/null
 expect "DROP TABLE u" "DROP TABLE" q "DROP TABLE u;"
 
 # --- boolean WHERE: AND / OR / NOT, precedence, egid conjunct --------------
@@ -1143,6 +1171,10 @@ expect "LIMIT a negative parameter" "negative" \
 expect "LIMIT a parameter that is no number" "invalid input" \
     xq 'SELECT id FROM pt LIMIT $1 \bind abc \g'
 expect "SELECT 1 LIMIT a parameter" "(0 rows)" xq 'SELECT 1 LIMIT $1 \bind 0 \g'
+expect "INSERT ... SELECT with a parameter" "INSERT 0 1" \
+    xq 'INSERT INTO pt (id, name) SELECT id + 200, $1 FROM pt WHERE id = 1 \bind p \g'
+expect "the parameter landed" "p" x 'SELECT name FROM pt WHERE id = 201 \bind \g'
+q "DELETE FROM pt WHERE id = 201;" >/dev/null # the counts below predate it
 expect "LIKE a parameter" "a" \
     x 'SELECT name FROM pt WHERE name LIKE $1 \bind a% \g'
 expect "extended SET" "SET" xq 'SET application_name = e2e \bind \g'

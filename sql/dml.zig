@@ -102,10 +102,15 @@ pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !voi
         break :blk list;
     };
 
-    // Every VALUES row coerced into the cells of one Change, before
-    // any lock or write: a Restart re-runs the whole statement.
-    const changes = try arloc.alloc(Change, ins.rows.len);
-    for (ins.rows, changes) |row_lits, *change| {
+    // Every row coerced into the cells of one Change, before any lock
+    // or write: a Restart re-runs the whole statement, and a query
+    // over the target table reads it as it was.
+    const changes = if (ins.query) |*query|
+        (try queryChanges(self, state, arloc, query, tbl, target_cols)) orelse
+            return
+    else
+        try arloc.alloc(Change, ins.rows.len);
+    for (ins.rows, changes[0..ins.rows.len]) |row_lits, *change| {
         try fiber.ctx().meter();
 
         if (row_lits.len != target_cols.len)
@@ -192,6 +197,94 @@ pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !voi
     // Postgres counts the updated rows in the tag too.
     const tag = try std.fmt.allocPrint(arloc, "INSERT 0 {d}", .{affected});
     try state.sendCommandComplete(tag);
+}
+
+/// INSERT ... SELECT: the query bound and planned as `select` is
+/// (bindQuery), in the target table's namespace and under the
+/// statement's transaction (dmlTxn hands every table the session's),
+/// each output row coerced into the target columns as a VALUES row's
+/// literals are and checked for NOT NULL. Every row is gathered before
+/// the first write, so a query over the target table sees it as it
+/// was, and the gathered rows live on the statement arena until then.
+/// Null = the error was sent.
+fn queryChanges(
+    self: *Handler,
+    state: *pgwire.ConnState,
+    arloc: std.mem.Allocator,
+    sel: *const _parse.Select,
+    tbl: *const _table.Table,
+    target_cols: []const _table.Column,
+) !?[]Change {
+    var query = (try bindQuery(
+        self,
+        state,
+        arloc,
+        tbl.key.namespace,
+        sel,
+    )) orelse return null;
+    defer query.deinit();
+
+    const scope = query.scope;
+    const proj = query.proj;
+    if (proj.outs.len != target_cols.len) {
+        const msg = if (proj.outs.len > target_cols.len)
+            "INSERT has more expressions than target columns"
+        else
+            "INSERT has more target columns than expressions";
+        try replyErrorCode(state, pgwire.sqlstate.syntax_error, msg);
+        return null;
+    }
+
+    var ctx = query.execCtx(arloc, sel.for_update);
+    defer ctx.deinit();
+
+    const batch = try self.batch();
+    var changes: std.ArrayList(Change) = .empty;
+    while (true) {
+        const valid = query.plan.root.next(&ctx, batch) catch |err| {
+            const name = scope.sources[0].table.name;
+            try replyRunErr(state, "insert from", name, err);
+            return null;
+        };
+        if (!valid) break;
+
+        var it = batch.selected();
+        while (it.next()) |items| {
+            try fiber.ctx().meter();
+
+            const row = ctx.row(items);
+            const cells = try arloc.alloc(_value.Value, tbl.columns.len);
+            @memset(cells, .null_value);
+
+            for (proj.outs, target_cols) |node, col| {
+                const v = node.cell(row) catch |err| {
+                    try replyEmitErr(state, err);
+                    return null;
+                };
+                // A text cell borrows the batch, which the next fill
+                // reuses; the change outlives it.
+                const fitted = _value.valueToColumn(
+                    arloc,
+                    v,
+                    &col,
+                ) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+
+                    try replyCoerceErr(state, arloc, &col, err);
+                    return null;
+                };
+                cells[col.pos] = try dupeValue(arloc, fitted);
+            }
+            for (tbl.columns) |*col| {
+                if (cells[col.pos] == .null_value and col.not_null) {
+                    try replyNullViolation(state, arloc, tbl.name, col);
+                    return null;
+                }
+            }
+            try changes.append(arloc, .{ .post = cells });
+        }
+    }
+    return changes.items;
 }
 
 /// EXPLAIN SELECT: the SELECT bound and planned as `select` plans it,
@@ -1802,32 +1895,47 @@ fn coerceLiteral(
             },
         };
     }
-    return litToValue(a, lit, &col, params) catch |err| switch (err) {
-        error.OutOfMemory => return err,
+    return litToValue(a, lit, &col, params) catch |err| {
+        if (err == error.OutOfMemory) return err;
+
+        try replyCoerceErr(state, a, &col, err);
+        return null;
+    };
+}
+
+/// A cell that outlives the batch it came from: text and bytea
+/// borrow the row's bytes, so they are copied; the rest are values.
+fn dupeValue(arloc: std.mem.Allocator, v: _value.Value) !_value.Value {
+    return switch (v) {
+        .text => |s| .{ .text = try arloc.dupe(u8, s) },
+        .bytea => |s| .{ .bytea = try arloc.dupe(u8, s) },
+        else => v,
+    };
+}
+
+/// A value that would not go into `col`, on the wire: a VALUES
+/// literal (coerceLiteral) or a query's cell (queryChanges).
+fn replyCoerceErr(
+    state: *pgwire.ConnState,
+    a: std.mem.Allocator,
+    col: *const _table.Column,
+    err: anyerror,
+) !void {
+    switch (err) {
         error.UnsupportedLiteral, error.UnsupportedType => {
             try replyErrorCode(
                 state,
                 pgwire.sqlstate.feature_not_supported,
                 "unsupported value or column type",
             );
-            return null;
         },
-        error.StringTooLong => {
-            try replyStringTooLong(state, a, &col);
-            return null;
-        },
-        error.InvalidUtf8 => {
-            try replyInvalidUtf8(state);
-            return null;
-        },
-        error.TypeMismatch => {
-            try replyErrorCode(
-                state,
-                pgwire.sqlstate.datatype_mismatch,
-                "parameter type does not match column type",
-            );
-            return null;
-        },
+        error.StringTooLong => try replyStringTooLong(state, a, col),
+        error.InvalidUtf8 => try replyInvalidUtf8(state),
+        error.TypeMismatch => try replyErrorCode(
+            state,
+            pgwire.sqlstate.datatype_mismatch,
+            "value type does not match column type",
+        ),
         // A number the column cannot hold: parsed from text (Overflow)
         // or cast from a wider binary parameter.
         error.Overflow,
@@ -1840,7 +1948,6 @@ fn coerceLiteral(
                 pgwire.sqlstate.numeric_value_out_of_range,
                 "value is out of range for column type",
             );
-            return null;
         },
         else => {
             try replyErrorCode(
@@ -1848,9 +1955,8 @@ fn coerceLiteral(
                 pgwire.sqlstate.invalid_text_representation,
                 "invalid value for column type",
             );
-            return null;
         },
-    };
+    }
 }
 
 const replyStringTooLong = _expr.replyStringTooLong;
