@@ -339,9 +339,18 @@ pub fn bind(
             const col = t.column(name) orelse return error.UndefinedColumn;
             node.* = .{ .value = cells[col.pos] };
         },
+        // A quoted literal beside a number is that number's type, as
+        // Postgres resolves an unknown literal by its partner: `2 *
+        // '3'` is 6 and `'nan'::numeric / '0'` is NaN.
         .binop => |b| {
-            const lhs = try bind(arloc, scope, b.lhs.*, null, params, excluded);
-            const rhs = try bind(arloc, scope, b.rhs.*, null, params, excluded);
+            var lhs = try bind(arloc, scope, b.lhs.*, null, params, excluded);
+            var rhs = try bind(arloc, scope, b.rhs.*, null, params, excluded);
+            if (b.op != .concat) {
+                if (partnerType(b.lhs.*, rhs)) |ty|
+                    lhs = try literalAs(arloc, b.lhs.literal, ty);
+                if (partnerType(b.rhs.*, lhs)) |ty|
+                    rhs = try literalAs(arloc, b.rhs.literal, ty);
+            }
             node.* = .{ .binop = .{
                 .op = b.op,
                 .lhs = lhs,
@@ -349,10 +358,17 @@ pub fn bind(
                 .ty = try resultType(b.op, lhs.ty(), rhs.ty()),
             } };
         },
+        // A quoted literal where the function takes a number reads as
+        // one, as Postgres types an unknown by the parameter:
+        // `power(2, '3')` is 8.
         .call => |call| {
             const args = try arloc.alloc(*const Node, call.args.len);
-            for (call.args, args) |arg, *slot|
+            for (call.args, args, 0..) |arg, *slot, pos| {
                 slot.* = try bind(arloc, scope, arg, null, params, excluded);
+                if (arg == .literal and arg.literal == .str and
+                    call.func.wantsNumber(pos))
+                    slot.* = try numberLiteral(arloc, arg.literal.str);
+            }
             const tys = try arloc.alloc(?Type, args.len);
             for (args, tys) |arg, *t| t.* = arg.ty();
             node.* = .{ .call = .{
@@ -373,6 +389,58 @@ pub fn bind(
         if (!node.fits(col)) return error.TypeMismatch;
     }
     return node;
+}
+
+/// The type a quoted literal takes from the other operand: the
+/// partner's, when the literal is a string and the partner a number;
+/// null leaves the literal as it was bound.
+fn partnerType(lit: _parse.Expr, partner: *const Node) ?Type {
+    if (lit != .literal or lit.literal != .str) return null;
+
+    const ty = partner.ty() orelse return null;
+    return if (ty.isNumber()) ty else null;
+}
+
+/// A quoted literal read as a cell of `ty`, as it would be for a
+/// column of that type: `'3'` as int8 is 3, `'inf'` as numeric is
+/// Infinity, `'x'` as any number is InvalidValue.
+pub fn literalAs(
+    arloc: std.mem.Allocator,
+    lit: _parse.Literal,
+    ty: Type,
+) BindError!*const Node {
+    const node = try arloc.create(Node);
+    const col = try columnOf(arloc, ty);
+    node.* = .{ .value = try literalValue(arloc, lit, col, params_none) };
+    return node;
+}
+
+const params_none: pgwire.Params = .{};
+
+/// A quoted literal as the number it spells, int8, numeric or float8
+/// by its text (numberFromText), with NaN and the infinities as
+/// numerics; a word is InvalidValue, Postgres's 22P02.
+fn numberLiteral(arloc: std.mem.Allocator, text: String) BindError!*const Node {
+    const node = try arloc.create(Node);
+    node.* = .{ .value = numberFromText(text) catch blk: {
+        const d = Numeric.parse(text) catch return error.InvalidValue;
+        break :blk .{ .numeric = d };
+    } };
+    return node;
+}
+
+/// A column of `ty` and nothing else, for reading a literal as the
+/// type or casting a cell to it.
+pub fn columnOf(arloc: std.mem.Allocator, ty: Type) !*const Column {
+    const col = try arloc.create(Column);
+    col.* = .{
+        .column_id = std.math.maxInt(u32),
+        .pos = std.math.maxInt(usize),
+        .name = "",
+        .ty = ty,
+        .pkey_position = null,
+    };
+    return col;
 }
 
 /// `expr::type`. A literal is read as the type, as it is read as the

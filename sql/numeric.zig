@@ -403,11 +403,13 @@ pub const Numeric = struct {
     /// Remainder with the dividend's sign, at the wider scale, as
     /// Postgres's numeric `%`.
     pub fn mod(a: Numeric, b: Numeric) Error!Numeric {
-        if (a.isSpecial() or b.isSpecial()) {
-            if (a.isNaN() or b.isNaN() or a.isInf()) return nan;
-            return a;
-        }
-        if (b.coef == 0) return error.DivisionByZero;
+        // A zero divisor is refused before any infinity rule, as in
+        // Postgres: Infinity % 0 is division by zero, not NaN.
+        if (a.isNaN() or b.isNaN()) return nan;
+        if (!b.isSpecial() and b.coef == 0) return error.DivisionByZero;
+        if (a.isInf()) return nan;
+        if (b.isInf()) return a;
+
         const s = @max(a.scale, b.scale);
         const x = @as(i256, a.coef) * pow10(s - a.scale);
         const y = @as(i256, b.coef) * pow10(s - b.scale);

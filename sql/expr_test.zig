@@ -247,7 +247,9 @@ test "sql.expr: bind — literals, columns, operators, and the type rules" {
     try testing.expectError(error.TypeMismatch, fx.bind("b = 1 + 2"));
     try testing.expectError(error.TypeMismatch, fx.bind("a = b || 'x'"));
     try testing.expectError(error.NoSuchOperator, fx.bind("b = b + 1"));
-    try testing.expectError(error.NoSuchOperator, fx.bind("a = 'x' + 1"));
+    // A quoted literal beside a number is read as the number's type,
+    // so a word there is a bad value, not a missing operator.
+    try testing.expectError(error.InvalidValue, fx.bind("a = 'x' + 1"));
     try testing.expectError(error.NoSuchOperator, fx.bind("a = true + 1"));
     try testing.expectError(error.NoSuchOperator, fx.bind("c = c % 2"));
     try testing.expectError(error.NoSuchOperator, fx.bind("b = a || 'x'"));
@@ -658,6 +660,18 @@ test "sql.expr: the function table's string, number and NULL forms" {
     try expectEval(&fx, &row, .{ .int4 = 36 }, "a = lcm(12, 18)");
     try expectEval(&fx, &row, .{ .int4 = 0 }, "a = gcd(0, 0)");
     try numeric(&fx, &row, "0.5", "c = gcd(1.5, 2)");
+    // Quoted literals typed by their partner: an operand or a
+    // number-taking parameter.
+    try expectEval(&fx, &row, .{ .int4 = 6 }, "a = 2 * '3'");
+    try expectEval(&fx, &row, .{ .int4 = 7 }, "a = '2' + a");
+    try numeric(&fx, &row, "NaN", "c = 'nan'::numeric / '0'");
+    try numeric(&fx, &row, "2.5", "c = 1.5 + '1'");
+    try expectEval(&fx, &row, .{ .float8 = 8 }, "c = power(2, '3')");
+    try numeric(&fx, &row, "8.000", "c = power(2.0, '3')");
+    try numeric(&fx, &row, "Infinity", "c = power(2.0, 'inf')");
+    try numeric(&fx, &row, "-0.5", "c = power('-2'::numeric, '-1')");
+    try text(&fx, &row, "ab3", "b = concat(b, '3')");
+    try testing.expectError(error.InvalidValue, fx.bind("c = power(2, 'x')"));
 
     try expectEval(&fx, &row, .null_value, "a = nullif(a, 5)");
     try expectEval(&fx, &row, .{ .int4 = 5 }, "a = nullif(a, 6)");
@@ -681,6 +695,12 @@ test "sql.expr: the function table's string, number and NULL forms" {
     const wb = error.WidthBucketArgument;
     try expectEvalErr(&fx, &row, wb, "a = width_bucket(1, 0, 10, 0)");
     try expectEvalErr(&fx, &row, wb, "a = width_bucket(1, 5, 5, 3)");
+    try expectEvalErr(
+        &fx,
+        &row,
+        wb,
+        "a = width_bucket('NaN'::numeric, 0, 1, 2)",
+    );
     try expectEvalErr(&fx, &row, error.NumericOutOfRange, "c = factorial(-1)");
     try expectEvalErr(&fx, &row, error.NumericOutOfRange, "c = factorial(40)");
     try expectEvalErr(&fx, &row, error.DivisionByZero, "a = mod(a, 0)");

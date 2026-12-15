@@ -43,9 +43,6 @@ skip	pg/numeric.sql:617	INSERT INTO num_result SELECT id, 0, LOG(numeric '10', A
 skip	pg/numeric.sql:629	INSERT INTO num_result SELECT id, 0, POWER(numeric '10', LN(ABS(round(val,200))))	0A000 only INSERT ... VALUES is supported
 skip	pg/numeric.sql:643	WITH v(x) AS	0A000 column aliases in FROM are not supported
 skip	pg/numeric.sql:651	WITH v(x) AS	0A000 column aliases in FROM are not supported
-skip	pg/numeric.sql:661	SELECT 'nan'::numeric / '0'	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:665	SELECT 'nan'::numeric % '0'	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:669	SELECT div('nan'::numeric, '0')	42883 operator does not exist for these operand types
 skip	pg/numeric.sql:672	WITH v(x) AS	0A000 function numeric_inc() is not supported
 skip	pg/numeric.sql:677	WITH v(x) AS	42P01 table does not exist
 skip	pg/numeric.sql:683	WITH v(x) AS	42P01 table does not exist
@@ -53,20 +50,6 @@ skip	pg/numeric.sql:690	WITH v(x) AS	42P01 table does not exist
 skip	pg/numeric.sql:698	WITH v(x) AS	42P01 table does not exist
 skip	pg/numeric.sql:710	WITH v(x) AS	0A000 column aliases in FROM are not supported
 skip	pg/numeric.sql:724	WITH v(x) AS	0A000 column aliases in FROM are not supported
-skip	pg/numeric.sql:732	SELECT power('-1'::numeric, 'inf')	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:733	SELECT power('-2'::numeric, '3')	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:735	SELECT power('-2'::numeric, '-1')	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:737	SELECT power('-2'::numeric, 'inf')	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:738	SELECT power('-2'::numeric, '-inf')	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:739	SELECT power('inf'::numeric, '-2')	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:740	SELECT power('inf'::numeric, '-inf')	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:741	SELECT power('-inf'::numeric, '2')	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:742	SELECT power('-inf'::numeric, '3')	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:744	SELECT power('-inf'::numeric, '-2')	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:745	SELECT power('-inf'::numeric, '-3')	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:746	SELECT power('-inf'::numeric, '0')	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:747	SELECT power('-inf'::numeric, 'inf')	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:748	SELECT power('-inf'::numeric, '-inf')	42883 operator does not exist for these operand types
 skip	pg/numeric.sql:757	SELECT STDDEV(val) FROM num_data	0A000 function stddev() is not supported
 skip	pg/numeric.sql:758	SELECT VARIANCE(val) FROM num_data	0A000 function variance() is not supported
 skip	pg/numeric.sql:827	SELECT i as pow,	0A000 only tables are supported in FROM

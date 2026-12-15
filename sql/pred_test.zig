@@ -387,6 +387,10 @@ test "sql.pred: expressions on either side compute per row" {
         .{ .where = "5 > 6", .r1 = F, .r2 = F },
         .{ .where = "nullif(a, 2) IS NULL", .r1 = F, .r2 = T },
         .{ .where = "coalesce(b, 'z') <> 'z'", .r1 = T, .r2 = F },
+        // A quoted literal against a computed number reads as one.
+        .{ .where = "a * 2 > '1'", .r1 = T, .r2 = T },
+        .{ .where = "'3' < a + 1", .r1 = F, .r2 = F },
+        .{ .where = "a + 0.5 = '1.5'", .r1 = T, .r2 = F },
     };
     for (cases) |case| {
         const text = try std.fmt.allocPrint(a, "SELECT * FROM t WHERE {s};", .{case.where});

@@ -298,6 +298,10 @@ test "sql.numeric: NaN and the infinities parse, print, order and compute" {
         Numeric.div(Numeric.inf, Numeric.zero),
     );
     try testing.expect((try Numeric.mod(Numeric.nan, Numeric.zero)).isNaN());
+    try testing.expectError(
+        error.DivisionByZero,
+        Numeric.mod(Numeric.inf, Numeric.zero),
+    );
     try testing.expect((try Numeric.mod(Numeric.inf, one)).isNaN());
     try testing.expect((try Numeric.mod(one, Numeric.inf)).eql(one));
     try testing.expect((try Numeric.neg_inf.negated()).eql(Numeric.inf));

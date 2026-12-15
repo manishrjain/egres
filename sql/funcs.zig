@@ -124,6 +124,16 @@ pub const Func = struct {
         };
     }
 
+    /// Whether the argument at `pos` is a number by the signature
+    /// alone: a numbers-only position of `.each`. A `.scalar` or
+    /// `.one_kind` function reads a quoted literal as text.
+    pub fn wantsNumber(self: *const Func, pos: usize) bool {
+        return switch (self.args) {
+            .each => |kinds| kinds[@min(pos, kinds.len - 1)] == .number,
+            .scalar, .one_kind => false,
+        };
+    }
+
     /// Whether a call with `n` arguments has a form.
     pub fn takes(self: *const Func, n: usize) bool {
         const max = self.max_args orelse return n >= self.min_args;
@@ -1127,9 +1137,8 @@ fn evalTrimScale(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
 /// WIDTH_BUCKET(operand, low, high, count): which of `count` equal
 /// buckets between the bounds the operand falls in, 1-based; 0 below
 /// them and count + 1 past them, the bounds either way round. The
-/// bounds must differ and be finite, the count positive, and no
-/// argument but the operand may be NaN; a NaN operand is past the
-/// end.
+/// bounds must differ and be finite, the count positive, and nothing
+/// may be NaN.
 pub const width_bucket: Func = .{
     .name = "width_bucket",
     .min_args = 4,
@@ -1148,14 +1157,14 @@ fn evalWidthBucket(
     const high = toFloat(args[2]);
     const count = try intArg(args[3]);
     if (count <= 0 or count > std.math.maxInt(i32) or low == high or
-        !std.math.isFinite(low) or !std.math.isFinite(high))
+        !std.math.isFinite(low) or !std.math.isFinite(high) or
+        std.math.isNan(x))
         return error.WidthBucketArgument;
     // Past the end is count + 1, which must still be an int4.
     const past: i128 = if (count == std.math.maxInt(i32))
         return error.IntOutOfRange
     else
         count + 1;
-    if (std.math.isNan(x)) return .{ .int = past };
     const n: f64 = @floatFromInt(count);
     // Bounds either way round: which end is "before" follows them.
     const ascending = low < high;

@@ -202,12 +202,20 @@ pub fn bind(
             // '0'`: the cast is dropped, and the leaf stays a column
             // against a cell of its type, the shape the planner answers
             // from an index.
+            // A quoted literal against a computed number takes the
+            // number's type the same way: `price * 2 > '10'`.
             var rhs_expr = f.rhs;
             var target: ?*const _table.Column = null;
-            if (lhs.* == .column) if (literalUnderCasts(f.rhs)) |lit| {
-                rhs_expr = lit;
-                target = lhs.column.col;
-            };
+            if (lhs.* == .column) {
+                if (literalUnderCasts(f.rhs)) |lit| {
+                    rhs_expr = lit;
+                    target = lhs.column.col;
+                }
+            } else if (f.rhs.* == .literal and f.rhs.literal == .str) {
+                if (lhs.ty()) |ty| if (ty.isNumber()) {
+                    target = try _expr.columnOf(arloc, ty);
+                };
+            }
             const rhs = _expr.bind(
                 arloc,
                 scope,
@@ -234,7 +242,14 @@ pub fn bind(
                 else => return err,
             };
 
-            if (!_expr.comparable(lhs.ty(), rhs.ty())) {
+            // The literal on the left, `'10' < a * 2`, likewise.
+            var left = lhs;
+            if (f.lhs.* == .literal and f.lhs.literal == .str) {
+                if (rhs.ty()) |ty| if (ty.isNumber()) {
+                    left = try _expr.literalAs(arloc, f.lhs.literal, ty);
+                };
+            }
+            if (!_expr.comparable(left.ty(), rhs.ty())) {
                 return error.NoSuchOperator;
             }
             // The egid IS the row key. Its column is uint8, so a
@@ -244,7 +259,7 @@ pub fn bind(
             if (lhs.* == .column and lhs.column.col.isEgid() and f.op == .eq and
                 rhs.* == .value and rhs.value == .uint8 and
                 rhs.value.uint8 == 0) return error.EgidZero;
-            return .{ .cmp = .{ .lhs = lhs, .op = f.op, .rhs = rhs } };
+            return .{ .cmp = .{ .lhs = left, .op = f.op, .rhs = rhs } };
         },
         // Both sides strings, as Postgres has no LIKE over a number;
         // a NULL-only side fits.

@@ -770,6 +770,16 @@ expect "constants with aliases" "1|a|t||1.5" v \
 expect "constants keep their aliases" "one | b |" q \
     "SELECT 1 AS one, 'a' b, true, NULL, 1.5;"
 expect "SELECT 1 LIMIT 0" "(0 rows)" q "SELECT 1 LIMIT 0;"
+expect "a quoted literal beside a number is a number" "6|2.5|NaN" \
+    v "SELECT 2 * '3', 1.5 + '1', 'nan'::numeric / '0';"
+expect "a quoted literal where a function takes a number" "8|-0.5|Infinity" \
+    v "SELECT power(2, '3'), power('-2'::numeric, '-1'), power(2.0, 'inf');"
+expect "a word beside a number is 22P02" "invalid" q "SELECT 1 + 'x';"
+if [ "$(v "SELECT count(*) FROM t WHERE egid * 1 >= '1';")" = "$(v "SELECT count(*) FROM t;")" ]; then
+    ok "a quoted literal against a computed number in WHERE"
+else
+    bad "a quoted literal against a computed number in WHERE"
+fi
 # Expressions without FROM: computed as a SELECT's targets are, typed
 # by what they compute, with nothing read.
 expect "arithmetic without FROM" "7" v "SELECT 1 + 2 * 3;"
