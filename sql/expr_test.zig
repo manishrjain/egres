@@ -188,6 +188,17 @@ fn expectEval(
     try testing.expectEqual(want, try fx.eval(sql_set, row));
 }
 
+/// The SET's expression as it computes, before the target column
+/// coerces it: a numeric, compared by text.
+fn numeric(fx: *Fixture, row: ItemRef, want: String, sql_set: String) !void {
+    const set = try fx.bind(sql_set);
+    const v = try set.root.cell(fx.row(row));
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try v.numeric.format(&aw.writer);
+    try testing.expectEqualStrings(want, aw.written());
+}
+
 fn expectEvalErr(
     fx: *Fixture,
     row: ItemRef,
@@ -617,6 +628,36 @@ test "sql.expr: the function table's string, number and NULL forms" {
     try expectEval(&fx, &row, .{ .int4 = -1 }, "a = mod(-7, 3)");
     try expectEval(&fx, &row, .{ .float8 = 1024 }, "c = power(2, 10)");
     try expectEval(&fx, &row, .{ .float8 = 4 }, "c = sqrt(16)");
+    // A numeric argument makes the result a numeric, exact for a
+    // whole power; `^` over integers is a numeric power, as in PG.
+    try numeric(&fx, &row, "1024.0000000000", "c = power(2.0, 10)");
+    try numeric(&fx, &row, "-0.5", "c = power(-2, -1.0)");
+    try numeric(&fx, &row, "8", "c = 2 ^ 3");
+    try numeric(&fx, &row, "0.25", "c = 2 ^ -2");
+    try numeric(&fx, &row, "4", "c = sqrt(16.0)");
+    try expectEval(&fx, &row, .{ .float8 = 8 }, "c = 2.0::float8 ^ 3");
+    try expectEval(&fx, &row, .{ .float8 = 1 }, "c = exp(0)");
+    try expectEval(&fx, &row, .{ .float8 = 0 }, "c = ln(1)");
+    try expectEval(&fx, &row, .{ .float8 = 2 }, "c = log(100)");
+    try expectEval(&fx, &row, .{ .float8 = 3 }, "c = log(2, 8)");
+    try expectEval(&fx, &row, .{ .float8 = 2 }, "c = log10(100)");
+    try numeric(&fx, &row, "2.7182818285", "c = round(exp(1.0), 10)");
+    try numeric(&fx, &row, "-2", "c = div(-7, 3)");
+    try numeric(&fx, &row, "-2", "c = div(-7.0, 3)");
+    try numeric(&fx, &row, "0", "c = div(999999999999999999999, 1e21)");
+    try expectEval(&fx, &row, .{ .int4 = 2 }, "a = scale(1.50)");
+    try expectEval(&fx, &row, .{ .int4 = 1 }, "a = min_scale(1.50)");
+    try numeric(&fx, &row, "1.5", "c = trim_scale(1.50)");
+    try expectEval(&fx, &row, .null_value, "a = scale('NaN'::numeric)");
+    try expectEval(&fx, &row, .{ .int4 = 3 }, "a = width_bucket(5, 0, 10, 5)");
+    try expectEval(&fx, &row, .{ .int4 = 0 }, "a = width_bucket(-1, 0, 10, 5)");
+    try expectEval(&fx, &row, .{ .int4 = 6 }, "a = width_bucket(10, 0, 10, 5)");
+    try expectEval(&fx, &row, .{ .int4 = 1 }, "a = width_bucket(9, 10, 0, 5)");
+    try numeric(&fx, &row, "120", "c = factorial(5)");
+    try expectEval(&fx, &row, .{ .int4 = 6 }, "a = gcd(12, -18)");
+    try expectEval(&fx, &row, .{ .int4 = 36 }, "a = lcm(12, 18)");
+    try expectEval(&fx, &row, .{ .int4 = 0 }, "a = gcd(0, 0)");
+    try numeric(&fx, &row, "0.5", "c = gcd(1.5, 2)");
 
     try expectEval(&fx, &row, .null_value, "a = nullif(a, 5)");
     try expectEval(&fx, &row, .{ .int4 = 5 }, "a = nullif(a, 6)");
@@ -633,6 +674,15 @@ test "sql.expr: the function table's string, number and NULL forms" {
     try expectEvalErr(&fx, &row, error.SubstringLength, "b = substr(b, 1, -1)");
     try expectEvalErr(&fx, &row, error.PowerArgument, "c = sqrt(-1)");
     try expectEvalErr(&fx, &row, error.PowerArgument, "c = power(0, -1)");
+    try expectEvalErr(&fx, &row, error.PowerArgument, "c = (-2.0) ^ 0.5");
+    try expectEvalErr(&fx, &row, error.LogArgument, "c = ln(0)");
+    try expectEvalErr(&fx, &row, error.LogArgument, "c = log(-1.0)");
+    try expectEvalErr(&fx, &row, error.DivisionByZero, "c = log(1, 8)");
+    const wb = error.WidthBucketArgument;
+    try expectEvalErr(&fx, &row, wb, "a = width_bucket(1, 0, 10, 0)");
+    try expectEvalErr(&fx, &row, wb, "a = width_bucket(1, 5, 5, 3)");
+    try expectEvalErr(&fx, &row, error.NumericOutOfRange, "c = factorial(-1)");
+    try expectEvalErr(&fx, &row, error.NumericOutOfRange, "c = factorial(40)");
     try expectEvalErr(&fx, &row, error.DivisionByZero, "a = mod(a, 0)");
     // Argument kinds are checked at bind, per position or across.
     try testing.expectError(error.NoSuchOperator, fx.bind("b = lower(a)"));

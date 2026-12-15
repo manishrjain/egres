@@ -1179,7 +1179,7 @@ test "sql.parse: UPDATE rejections carry a reason" {
         .{ .sql = "UPDATE t SET a = (SELECT 1);", .needle = "an expression" },
         .{ .sql = "UPDATE t SET (a, b) = (1, 2);", .needle = "an expression" },
         .{ .sql = "UPDATE t SET a = a AND b;", .needle = "an expression" },
-        .{ .sql = "UPDATE t SET a = a ^ 2;", .needle = "supported" },
+        .{ .sql = "UPDATE t SET a = a & 2;", .needle = "supported" },
         .{ .sql = "UPDATE t SET a = a + 1, a = 2;", .needle = "duplicate" },
         .{ .sql = "UPDATE t SET a = 1 WHERE b > (SELECT 1);", .needle = "an expression" },
     };

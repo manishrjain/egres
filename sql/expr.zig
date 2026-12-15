@@ -581,7 +581,9 @@ fn resultType(op: Op, lhs: ?Type, rhs: ?Type) BindError!?Type {
         if (op == .mod) return error.NoSuchOperator;
         return .float8;
     }
-    if (l == .numeric or r == .numeric) return .numeric;
+    // Postgres has no integer `^`: two integers raise as numerics.
+    if (l == .numeric or r == .numeric or op == .pow) return .numeric;
+
     return .int8;
 }
 
@@ -705,6 +707,11 @@ pub const EvalError = error{
     DivisionByZero,
     SubstringLength,
     PowerArgument,
+    /// ln or log of zero or a negative, or a log base of one.
+    LogArgument,
+    /// width_bucket with no buckets, equal bounds, a NaN or an
+    /// infinite bound.
+    WidthBucketArgument,
     FieldPosition,
     LengthTooLarge,
     StringTooLong,
@@ -775,7 +782,7 @@ fn applyOp(
         const joined = try std.mem.concat(arloc, u8, &.{ lhs.text, rhs.text });
         return .{ .text = joined };
     }
-    if (lhs == .int and rhs == .int)
+    if (lhs == .int and rhs == .int and op != .pow)
         return .{ .int = try intOp(op, lhs.int, rhs.int) };
     if (lhs == .float or rhs == .float)
         return .{ .float = try floatOp(op, toFloat(lhs), toFloat(rhs)) };
@@ -810,10 +817,12 @@ fn numericOp(op: Op, x: Numeric, y: Numeric) EvalError!Numeric {
         .mul => x.mul(y),
         .div => x.div(y),
         .mod => x.mod(y),
+        .pow => x.pow(y),
         .concat => unreachable,
     };
     return r catch |err| switch (err) {
         error.DivisionByZero => error.DivisionByZero,
+        error.PowerArgument => error.PowerArgument,
         error.NumericOutOfRange,
         error.InvalidNumeric,
         => error.NumericOutOfRange,
@@ -848,7 +857,7 @@ fn intOp(op: Op, x: i128, y: i128) EvalError!i128 {
             if (y == -1) return if (op == .div) intOp(.sub, 0, x) else 0;
             return if (op == .div) @divTrunc(x, y) else @rem(x, y);
         },
-        .concat => unreachable,
+        .pow, .concat => unreachable,
     }
 }
 
@@ -861,10 +870,26 @@ fn floatOp(op: Op, x: f64, y: f64) EvalError!f64 {
         .sub => x - y,
         .mul => x * y,
         .div => if (y == 0) return error.DivisionByZero else x / y,
+        .pow => try floatPow(x, y),
         .mod, .concat => unreachable,
     };
     if (std.math.isInf(r) and !std.math.isInf(x) and !std.math.isInf(y))
         return error.FloatOutOfRange;
+    return r;
+}
+
+/// x to the y in float8, with Postgres's refusals: zero to a negative
+/// power, and a negative base to a fractional power, have no real
+/// value. Infinities and NaN follow pow's own rules.
+pub fn floatPow(x: f64, y: f64) EvalError!f64 {
+    if (x == 0 and y < 0) return error.PowerArgument;
+    if (x < 0 and std.math.isFinite(y) and @trunc(y) != y)
+        return error.PowerArgument;
+
+    const r = std.math.pow(f64, x, y);
+    if (std.math.isInf(r) and std.math.isFinite(x) and std.math.isFinite(y))
+        return error.FloatOutOfRange;
+
     return r;
 }
 

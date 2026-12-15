@@ -423,7 +423,7 @@ pub const Expr = union(enum) {
     /// (expr.bind); anything else is converted at eval.
     cast: Cast,
 
-    pub const Op = enum { add, sub, mul, div, mod, concat };
+    pub const Op = enum { add, sub, mul, div, mod, pow, concat };
     pub const BinOp = struct { op: Op, lhs: *const Expr, rhs: *const Expr };
     pub const Call = struct { func: *const _funcs.Func, args: []const Expr };
     pub const Cast = struct {
@@ -1548,6 +1548,7 @@ fn opFrom(name: String) ?Expr.Op {
         '*' => .mul,
         '/' => .div,
         '%' => .mod,
+        '^' => .pow,
         else => null,
     };
 }
@@ -1643,7 +1644,7 @@ fn parseExpr(
             parser.asNode(ae.lexpr), parser.asNode(ae.rexpr),
         });
     }
-    const bad_op = "only the + - * / % || operators are supported";
+    const bad_op = "only the + - * / % ^ || operators are supported";
     const op = opFrom(operatorOf(ae) orelse "") orelse
         return ParsedExpr.reject(bad_op);
 

@@ -45,12 +45,12 @@ skip	pg/numeric.sql:643	WITH v(x) AS	0A000 column aliases in FROM are not suppor
 skip	pg/numeric.sql:651	WITH v(x) AS	0A000 column aliases in FROM are not supported
 skip	pg/numeric.sql:661	SELECT 'nan'::numeric / '0'	42883 operator does not exist for these operand types
 skip	pg/numeric.sql:665	SELECT 'nan'::numeric % '0'	42883 operator does not exist for these operand types
-skip	pg/numeric.sql:669	SELECT div('nan'::numeric, '0')	0A000 function div() is not supported
+skip	pg/numeric.sql:669	SELECT div('nan'::numeric, '0')	42883 operator does not exist for these operand types
 skip	pg/numeric.sql:672	WITH v(x) AS	0A000 function numeric_inc() is not supported
 skip	pg/numeric.sql:677	WITH v(x) AS	42P01 table does not exist
 skip	pg/numeric.sql:683	WITH v(x) AS	42P01 table does not exist
 skip	pg/numeric.sql:690	WITH v(x) AS	42P01 table does not exist
-skip	pg/numeric.sql:698	WITH v(x) AS	0A000 function log() is not supported
+skip	pg/numeric.sql:698	WITH v(x) AS	42P01 table does not exist
 skip	pg/numeric.sql:710	WITH v(x) AS	0A000 column aliases in FROM are not supported
 skip	pg/numeric.sql:724	WITH v(x) AS	0A000 column aliases in FROM are not supported
 skip	pg/numeric.sql:732	SELECT power('-1'::numeric, 'inf')	42883 operator does not exist for these operand types
@@ -70,33 +70,28 @@ skip	pg/numeric.sql:748	SELECT power('-inf'::numeric, '-inf')	42883 operator doe
 skip	pg/numeric.sql:757	SELECT STDDEV(val) FROM num_data	0A000 function stddev() is not supported
 skip	pg/numeric.sql:758	SELECT VARIANCE(val) FROM num_data	0A000 function variance() is not supported
 skip	pg/numeric.sql:827	SELECT i as pow,	0A000 only tables are supported in FROM
-skip	pg/numeric.sql:837	SELECT round(4.4e131071, -131071) = 4e131071	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:838	SELECT round(4.5e131071, -131071) = 5e131071	0A000 only the + - * / % || operators are supported
+skip	pg/numeric.sql:837	SELECT round(4.4e131071, -131071) = 4e131071	0A000 only the + - * / % ^ || operators are supported
+skip	pg/numeric.sql:838	SELECT round(4.5e131071, -131071) = 5e131071	0A000 only the + - * / % ^ || operators are supported
 accepted	pg/numeric.sql:839	SELECT round(4.5e131071, -131072)	numeric holds 38 digits; a wider value computes in float8
 accepted	pg/numeric.sql:840	SELECT round(5.5e131071, -131072)	numeric holds 38 digits; a wider value computes in float8
 accepted	pg/numeric.sql:841	SELECT round(5.5e131071, -131073)	numeric holds 38 digits; a wider value computes in float8
 accepted	pg/numeric.sql:842	SELECT round(5.5e131071, -1000000)	numeric holds 38 digits; a wider value computes in float8
-skip	pg/numeric.sql:845	SELECT round(5e-16383, 1000000) = 5e-16383	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:846	SELECT round(5e-16383, 16383) = 5e-16383	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:847	SELECT round(5e-16383, 16382) = 1e-16382	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:848	SELECT round(5e-16383, 16381) = 0	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:851	SELECT trunc(9.9e131071, -131071) = 9e131071	0A000 only the + - * / % || operators are supported
+skip	pg/numeric.sql:845	SELECT round(5e-16383, 1000000) = 5e-16383	0A000 only the + - * / % ^ || operators are supported
+skip	pg/numeric.sql:846	SELECT round(5e-16383, 16383) = 5e-16383	0A000 only the + - * / % ^ || operators are supported
+skip	pg/numeric.sql:847	SELECT round(5e-16383, 16382) = 1e-16382	0A000 only the + - * / % ^ || operators are supported
+skip	pg/numeric.sql:848	SELECT round(5e-16383, 16381) = 0	0A000 only the + - * / % ^ || operators are supported
+skip	pg/numeric.sql:851	SELECT trunc(9.9e131071, -131071) = 9e131071	0A000 only the + - * / % ^ || operators are supported
 accepted	pg/numeric.sql:852	SELECT trunc(9.9e131071, -131072)	numeric holds 38 digits; a wider value computes in float8
 accepted	pg/numeric.sql:853	SELECT trunc(9.9e131071, -131073)	numeric holds 38 digits; a wider value computes in float8
 accepted	pg/numeric.sql:854	SELECT trunc(9.9e131071, -1000000)	numeric holds 38 digits; a wider value computes in float8
-skip	pg/numeric.sql:857	SELECT trunc(5e-16383, 1000000) = 5e-16383	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:858	SELECT trunc(5e-16383, 16383) = 5e-16383	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:859	SELECT trunc(5e-16383, 16382) = 0	0A000 only the + - * / % || operators are supported
+skip	pg/numeric.sql:857	SELECT trunc(5e-16383, 1000000) = 5e-16383	0A000 only the + - * / % ^ || operators are supported
+skip	pg/numeric.sql:858	SELECT trunc(5e-16383, 16383) = 5e-16383	0A000 only the + - * / % ^ || operators are supported
+skip	pg/numeric.sql:859	SELECT trunc(5e-16383, 16382) = 0	0A000 only the + - * / % ^ || operators are supported
 skip	pg/numeric.sql:879	COPY width_bucket_test (operand_num) FROM stdin	0A000 unsupported statement
-skip	pg/numeric.sql:903	SELECT	0A000 function width_bucket() is not supported
-skip	pg/numeric.sql:921	SELECT width_bucket('Infinity'::numeric, 1, 10, 10),	0A000 function width_bucket() is not supported
-skip	pg/numeric.sql:925	SELECT width_bucket('Infinity'::float8, 1, 10, 10),	0A000 function width_bucket() is not supported
 skip	pg/numeric.sql:931	SELECT x, width_bucket(x::float8, 10, 100, 9) as flt,	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:934	SELECT x, width_bucket(x::float8, 100, 10, 9) as flt,	0A000 only tables are supported in FROM
-skip	pg/numeric.sql:938	SELECT width_bucket(0, -1e100::numeric, 1, 10)	0A000 function width_bucket() is not supported
-skip	pg/numeric.sql:939	SELECT width_bucket(0, -1e100::float8, 1, 10)	0A000 function width_bucket() is not supported
-skip	pg/numeric.sql:940	SELECT width_bucket(1, 1e100::numeric, 0, 10)	0A000 function width_bucket() is not supported
-skip	pg/numeric.sql:941	SELECT width_bucket(1, 1e100::float8, 0, 10)	0A000 function width_bucket() is not supported
+skip	pg/numeric.sql:938	SELECT width_bucket(0, -1e100::numeric, 1, 10)	22003 numeric field overflow
+skip	pg/numeric.sql:940	SELECT width_bucket(1, 1e100::numeric, 0, 10)	22003 numeric field overflow
 skip	pg/numeric.sql:944	SELECT oper, low, high, cnt, width_bucket(oper, low, high, cnt)	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:968	SELECT to_char(val, '9G999G999G999G999G999')	0A000 function to_char() is not supported
 skip	pg/numeric.sql:971	SELECT to_char(val, '9G999G999G999G999G999D999G999G999G999G999')	0A000 function to_char() is not supported
@@ -192,75 +187,41 @@ skip	pg/numeric.sql:1192	SELECT pg_input_is_valid('1234.567', 'numeric(7,4)')	0A
 skip	pg/numeric.sql:1193	SELECT * FROM pg_input_error_info('1234.567', 'numeric(7,4)')	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1194	SELECT * FROM pg_input_error_info('0x1234.567', 'numeric')	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1200	CREATE TABLE num_typemod_test (	0A000 NUMERIC scale -6 must be between 0 and precision 3
-skip	pg/numeric.sql:1220	SELECT scale(millions), * FROM num_typemod_test ORDER BY millions	0A000 function scale() is not supported
 accepted	pg/numeric.sql:1234	select 4790999999999999999999999999999999999999999999999999999999999999999999999999999999999999 * 9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999	numeric holds 38 digits; a wider value computes in float8
 accepted	pg/numeric.sql:1236	select 4789999999999999999999999999999999999999999999999999999999999999999999999999999999999999 * 9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999	numeric holds 38 digits; a wider value computes in float8
 accepted	pg/numeric.sql:1238	select 4770999999999999999999999999999999999999999999999999999999999999999999999999999999999999 * 9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999	numeric holds 38 digits; a wider value computes in float8
 accepted	pg/numeric.sql:1240	select 4769999999999999999999999999999999999999999999999999999999999999999999999999999999999999 * 9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999	numeric holds 38 digits; a wider value computes in float8
-skip	pg/numeric.sql:1242	select trim_scale((0.1 - 2e-16383) * (0.1 - 3e-16383))	0A000 function trim_scale() is not supported
-skip	pg/numeric.sql:1249	select div(999999999999999999999::numeric,1000000000000000000000)	0A000 function div() is not supported
-skip	pg/numeric.sql:1251	select div(-9999999999999999999999::numeric,1000000000000000000000)	0A000 function div() is not supported
-skip	pg/numeric.sql:1253	select div(-9999999999999999999999::numeric,1000000000000000000000)*1000000000000000000000 + mod(-9999999999999999999999::numeric,1000000000000000000000)	0A000 function div() is not supported
-skip	pg/numeric.sql:1255	select div (70.0,70)	0A000 function div() is not supported
+accepted	pg/numeric.sql:1242	select trim_scale((0.1 - 2e-16383) * (0.1 - 3e-16383))	numeric holds 38 digits; a wider value computes in float8
 bug	pg/numeric.sql:1258	select 12345678901234567890 / 123	numeric division scale: PG keeps 16 significant digits, egres 16 fractional
-skip	pg/numeric.sql:1259	select div(12345678901234567890, 123)	0A000 function div() is not supported
-skip	pg/numeric.sql:1260	select div(12345678901234567890, 123) * 123 + 12345678901234567890 % 123	0A000 function div() is not supported
-skip	pg/numeric.sql:1261	select 8e9000 - div(8e18000 - 1, 9e9000 - 1) * 9	0A000 function div() is not supported
-skip	pg/numeric.sql:1262	select 7328412092 - div(53705623790171816464 - 1, 7328412092)	0A000 function div() is not supported
-skip	pg/numeric.sql:1263	select div(539913372912345678, 539913372912345678)	0A000 function div() is not supported
+accepted	pg/numeric.sql:1261	select 8e9000 - div(8e18000 - 1, 9e9000 - 1) * 9	numeric holds 38 digits; a wider value computes in float8
 bug	pg/numeric.sql:1269	select sqrt(1.000000000000003::numeric)	sqrt(numeric) computes in float8; PG returns a numeric
-bug	pg/numeric.sql:1270	select sqrt(1.000000000000004::numeric)	sqrt(numeric) computes in float8; PG returns a numeric
 bug	pg/numeric.sql:1271	select sqrt(96627521408608.56340355805::numeric)	sqrt(numeric) computes in float8; PG returns a numeric
 bug	pg/numeric.sql:1272	select sqrt(96627521408608.56340355806::numeric)	sqrt(numeric) computes in float8; PG returns a numeric
 bug	pg/numeric.sql:1273	select sqrt(515549506212297735.073688290367::numeric)	sqrt(numeric) computes in float8; PG returns a numeric
 bug	pg/numeric.sql:1274	select sqrt(515549506212297735.073688290368::numeric)	sqrt(numeric) computes in float8; PG returns a numeric
 bug	pg/numeric.sql:1275	select sqrt(8015491789940783531003294973900306::numeric)	sqrt(numeric) computes in float8; PG returns a numeric
 bug	pg/numeric.sql:1276	select sqrt(8015491789940783531003294973900307::numeric)	sqrt(numeric) computes in float8; PG returns a numeric
-skip	pg/numeric.sql:1282	select 10.0 ^ -2147483648 as rounds_to_zero	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1283	select 10.0 ^ -2147483647 as rounds_to_zero	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1288	select 3.789 ^ 21.0000000000000000	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1289	select 3.789 ^ 35.0000000000000000	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1290	select 1.2 ^ 345	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1291	select 0.12 ^ (-20)	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1292	select 1.000000000123 ^ (-2147483648)	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1293	select coalesce(nullif(0.9999999999 ^ 23300000000000, 0), 0) as rounds_to_zero	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1294	select round(((1 - 1.500012345678e-1000) ^ 1.45e1003) * 1e1000)	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1297	select 0.12 ^ (-25)	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1298	select 0.5678 ^ (-85)	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1299	select coalesce(nullif(0.9999999999 ^ 70000000000000, 0), 0) as underflows	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1302	select (-1.0) ^ 2147483646	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1303	select (-1.0) ^ 2147483647	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1304	select (-1.0) ^ 2147483648	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1305	select (-1.0) ^ 1000000000000000	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1306	select (-1.0) ^ 1000000000000001	0A000 only the + - * / % || operators are supported
+accepted	pg/numeric.sql:1288	select 3.789 ^ 21.0000000000000000	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1289	select 3.789 ^ 35.0000000000000000	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1290	select 1.2 ^ 345	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1291	select 0.12 ^ (-20)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1292	select 1.000000000123 ^ (-2147483648)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1294	select round(((1 - 1.500012345678e-1000) ^ 1.45e1003) * 1e1000)	numeric holds 38 digits; a wider value computes in float8
+accepted	pg/numeric.sql:1297	select 0.12 ^ (-25)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1298	select 0.5678 ^ (-85)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
 skip	pg/numeric.sql:1309	select n, 10.0 ^ n as "10^n", (10.0 ^ n) * (10.0 ^ (-n)) = 1 as ok	0A000 only tables are supported in FROM
-skip	pg/numeric.sql:1317	select 0.0 ^ 0.0	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1318	select (-12.34) ^ 0.0	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1319	select 12.34 ^ 0.0	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1320	select 0.0 ^ 12.34	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1323	select 'NaN'::numeric ^ 'NaN'::numeric	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1324	select 'NaN'::numeric ^ 0	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1325	select 'NaN'::numeric ^ 1	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1326	select 0 ^ 'NaN'::numeric	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1327	select 1 ^ 'NaN'::numeric	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1334	select 32.1 ^ 9.8	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1335	select 32.1 ^ (-9.8)	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1336	select 12.3 ^ 45.6	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1337	select 12.3 ^ (-45.6)	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1340	select 1.234 ^ 5678	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1347	select exp(0.0)	0A000 function exp() is not supported
-skip	pg/numeric.sql:1348	select exp(1.0)	0A000 function exp() is not supported
-skip	pg/numeric.sql:1349	select exp(1.0::numeric(71,70))	0A000 function exp() is not supported
-skip	pg/numeric.sql:1350	select exp('nan'::numeric)	0A000 function exp() is not supported
-skip	pg/numeric.sql:1351	select exp('inf'::numeric)	0A000 function exp() is not supported
-skip	pg/numeric.sql:1352	select exp('-inf'::numeric)	0A000 function exp() is not supported
-skip	pg/numeric.sql:1353	select coalesce(nullif(exp(-5000::numeric), 0), 0) as rounds_to_zero	0A000 function exp() is not supported
-skip	pg/numeric.sql:1354	select coalesce(nullif(exp(-10000::numeric), 0), 0) as underflows	0A000 function exp() is not supported
-skip	pg/numeric.sql:1357	select exp(32.999)	0A000 function exp() is not supported
-skip	pg/numeric.sql:1358	select exp(-32.999)	0A000 function exp() is not supported
-skip	pg/numeric.sql:1359	select exp(123.456)	0A000 function exp() is not supported
-skip	pg/numeric.sql:1360	select exp(-123.456)	0A000 function exp() is not supported
-skip	pg/numeric.sql:1363	select exp(1234.5678)	0A000 function exp() is not supported
+accepted	pg/numeric.sql:1334	select 32.1 ^ 9.8	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1335	select 32.1 ^ (-9.8)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+skip	pg/numeric.sql:1336	select 12.3 ^ 45.6	22003 numeric field overflow
+skip	pg/numeric.sql:1337	select 12.3 ^ (-45.6)	22003 numeric field overflow
+skip	pg/numeric.sql:1340	select 1.234 ^ 5678	22003 numeric field overflow
+accepted	pg/numeric.sql:1348	select exp(1.0)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+skip	pg/numeric.sql:1349	select exp(1.0::numeric(71,70))	22003 numeric field overflow
+accepted	pg/numeric.sql:1357	select exp(32.999)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1358	select exp(-32.999)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+skip	pg/numeric.sql:1359	select exp(123.456)	22003 numeric field overflow
+skip	pg/numeric.sql:1360	select exp(-123.456)	22003 numeric field overflow
+skip	pg/numeric.sql:1363	select exp(1234.5678)	22003 value out of range: overflow
 skip	pg/numeric.sql:1368	select * from generate_series(0.0::numeric, 4.0::numeric)	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1369	select * from generate_series(0.1::numeric, 4.0::numeric, 1.3::numeric)	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1370	select * from generate_series(4.0::numeric, -1.5::numeric, -2.2::numeric)	0A000 only tables are supported in FROM
@@ -268,72 +229,36 @@ skip	pg/numeric.sql:1380	select (i / (10::numeric ^ 131071))::numeric(1,0)	0A000
 skip	pg/numeric.sql:1385	select * from generate_series(1::numeric, 3::numeric) i, generate_series(i,3) j	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1386	select * from generate_series(1::numeric, 3::numeric) i, generate_series(1,i) j	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1387	select * from generate_series(1::numeric, 3::numeric) i, generate_series(1,5,i) j	0A000 only tables are supported in FROM
-skip	pg/numeric.sql:1398	select ln(1.2345678e-28)	0A000 function ln() is not supported
-skip	pg/numeric.sql:1399	select ln(0.0456789)	0A000 function ln() is not supported
-skip	pg/numeric.sql:1400	select ln(0.349873948359354029493948309745709580730482050975)	0A000 function ln() is not supported
-skip	pg/numeric.sql:1401	select ln(0.99949452)	0A000 function ln() is not supported
-skip	pg/numeric.sql:1402	select ln(1.00049687395)	0A000 function ln() is not supported
-skip	pg/numeric.sql:1403	select ln(1234.567890123456789)	0A000 function ln() is not supported
-skip	pg/numeric.sql:1404	select ln(5.80397490724e5)	0A000 function ln() is not supported
-skip	pg/numeric.sql:1405	select ln(9.342536355e34)	0A000 function ln() is not supported
-skip	pg/numeric.sql:1416	select log(1.234567e-89)	0A000 function log() is not supported
-skip	pg/numeric.sql:1417	select log(3.4634998359873254962349856073435545)	0A000 function log() is not supported
-skip	pg/numeric.sql:1418	select log(9.999999999999999999)	0A000 function log() is not supported
-skip	pg/numeric.sql:1419	select log(10.00000000000000000)	0A000 function log() is not supported
-skip	pg/numeric.sql:1420	select log(10.00000000000000001)	0A000 function log() is not supported
-skip	pg/numeric.sql:1421	select log(590489.45235237)	0A000 function log() is not supported
-skip	pg/numeric.sql:1436	select log(1.23e-89, 6.4689e45)	0A000 function log() is not supported
-skip	pg/numeric.sql:1437	select log(0.99923, 4.58934e34)	0A000 function log() is not supported
-skip	pg/numeric.sql:1438	select log(1.000016, 8.452010e18)	0A000 function log() is not supported
-skip	pg/numeric.sql:1439	select log(3.1954752e47, 9.4792021e-73)	0A000 function log() is not supported
-skip	pg/numeric.sql:1445	select scale(numeric 'NaN')	0A000 function scale() is not supported
-skip	pg/numeric.sql:1446	select scale(numeric 'inf')	0A000 function scale() is not supported
-skip	pg/numeric.sql:1447	select scale(NULL::numeric)	0A000 function scale() is not supported
-skip	pg/numeric.sql:1448	select scale(1.12)	0A000 function scale() is not supported
-skip	pg/numeric.sql:1449	select scale(0)	0A000 function scale() is not supported
-skip	pg/numeric.sql:1450	select scale(0.00)	0A000 function scale() is not supported
-skip	pg/numeric.sql:1451	select scale(1.12345)	0A000 function scale() is not supported
-skip	pg/numeric.sql:1452	select scale(110123.12475871856128)	0A000 function scale() is not supported
-skip	pg/numeric.sql:1453	select scale(-1123.12471856128)	0A000 function scale() is not supported
-skip	pg/numeric.sql:1454	select scale(-13.000000000000000)	0A000 function scale() is not supported
+accepted	pg/numeric.sql:1398	select ln(1.2345678e-28)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1399	select ln(0.0456789)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1400	select ln(0.349873948359354029493948309745709580730482050975)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1401	select ln(0.99949452)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1402	select ln(1.00049687395)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1403	select ln(1234.567890123456789)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1405	select ln(9.342536355e34)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1416	select log(1.234567e-89)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1417	select log(3.4634998359873254962349856073435545)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1436	select log(1.23e-89, 6.4689e45)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1437	select log(0.99923, 4.58934e34)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1438	select log(1.000016, 8.452010e18)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
+accepted	pg/numeric.sql:1439	select log(3.1954752e47, 9.4792021e-73)	power, exp, ln and log compute in float8, or to 38 digits for a whole power; PG keeps about 16 significant digits of its own rounding
 skip	pg/numeric.sql:1460	select min_scale(numeric 'NaN') is NULL	0A000 an expression must be a literal, a column, a function call, or an operator expression over them
 skip	pg/numeric.sql:1461	select min_scale(numeric 'inf') is NULL	0A000 an expression must be a literal, a column, a function call, or an operator expression over them
-skip	pg/numeric.sql:1462	select min_scale(0)	0A000 function min_scale() is not supported
-skip	pg/numeric.sql:1463	select min_scale(0.00)	0A000 function min_scale() is not supported
-skip	pg/numeric.sql:1464	select min_scale(1.0)	0A000 function min_scale() is not supported
-skip	pg/numeric.sql:1465	select min_scale(1.1)	0A000 function min_scale() is not supported
-skip	pg/numeric.sql:1466	select min_scale(1.12)	0A000 function min_scale() is not supported
-skip	pg/numeric.sql:1467	select min_scale(1.123)	0A000 function min_scale() is not supported
-skip	pg/numeric.sql:1468	select min_scale(1.1234)	0A000 function min_scale() is not supported
-skip	pg/numeric.sql:1469	select min_scale(1.12345)	0A000 function min_scale() is not supported
-skip	pg/numeric.sql:1470	select min_scale(1.1000)	0A000 function min_scale() is not supported
-skip	pg/numeric.sql:1471	select min_scale(1e100)	0A000 function min_scale() is not supported
-skip	pg/numeric.sql:1477	select trim_scale(numeric 'NaN')	0A000 function trim_scale() is not supported
-skip	pg/numeric.sql:1478	select trim_scale(numeric 'inf')	0A000 function trim_scale() is not supported
-skip	pg/numeric.sql:1479	select trim_scale(1.120)	0A000 function trim_scale() is not supported
-skip	pg/numeric.sql:1480	select trim_scale(0)	0A000 function trim_scale() is not supported
-skip	pg/numeric.sql:1481	select trim_scale(0.00)	0A000 function trim_scale() is not supported
-skip	pg/numeric.sql:1482	select trim_scale(1.1234500)	0A000 function trim_scale() is not supported
-skip	pg/numeric.sql:1483	select trim_scale(110123.12475871856128000)	0A000 function trim_scale() is not supported
-skip	pg/numeric.sql:1484	select trim_scale(-1123.124718561280000000)	0A000 function trim_scale() is not supported
-skip	pg/numeric.sql:1485	select trim_scale(-13.00000000000000000000)	0A000 function trim_scale() is not supported
-skip	pg/numeric.sql:1486	select trim_scale(1e100)	0A000 function trim_scale() is not supported
+skip	pg/numeric.sql:1471	select min_scale(1e100)	22003 numeric field overflow
+skip	pg/numeric.sql:1486	select trim_scale(1e100)	22003 numeric field overflow
 skip	pg/numeric.sql:1493	SELECT SUM(9999::numeric) FROM generate_series(1, 100000)	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1494	SELECT SUM((-9999)::numeric) FROM generate_series(1, 100000)	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1501	INSERT INTO num_variance VALUES (3e-500)	22003 value is out of range for column type
 skip	pg/numeric.sql:1502	INSERT INTO num_variance VALUES (-3e-500)	22003 value is out of range for column type
 skip	pg/numeric.sql:1503	INSERT INTO num_variance VALUES (4e-500 - 1e-16383)	0A000 unsupported value or column type
 skip	pg/numeric.sql:1504	INSERT INTO num_variance VALUES (-4e-500 + 1e-16383)	0A000 unsupported value or column type
-skip	pg/numeric.sql:1507	SELECT trim_scale(variance(a) * 1e1000) FROM num_variance	0A000 function trim_scale() is not supported
+skip	pg/numeric.sql:1507	SELECT trim_scale(variance(a) * 1e1000) FROM num_variance	0A000 function variance() is not supported
 skip	pg/numeric.sql:1511	ALTER TABLE num_variance SET (parallel_workers = 4)	0A000 unsupported statement
 skip	pg/numeric.sql:1519	INSERT INTO num_variance SELECT 9e131071 + x FROM generate_series(1, 5) x	0A000 only INSERT ... VALUES is supported
 skip	pg/numeric.sql:1520	SELECT variance(a) FROM num_variance	0A000 function variance() is not supported
 skip	pg/numeric.sql:1524	ALTER TABLE num_variance SET (parallel_workers = 4)	0A000 unsupported statement
 skip	pg/numeric.sql:1535	SELECT a, b, gcd(a, b), gcd(a, -b), gcd(-b, a), gcd(-b, -a)	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1550	SELECT a,b, lcm(a, b), lcm(a, -b), lcm(-b, a), lcm(-b, -a)	0A000 only tables are supported in FROM
-skip	pg/numeric.sql:1568	SELECT factorial(4)	0A000 function factorial() is not supported
-skip	pg/numeric.sql:1569	SELECT factorial(15)	0A000 function factorial() is not supported
-skip	pg/numeric.sql:1571	SELECT factorial(0)	0A000 function factorial() is not supported
 skip	pg/numeric.sql:1577	SELECT pg_lsn(23783416::numeric)	0A000 function pg_lsn() is not supported
 skip	pg/numeric.sql:1578	SELECT pg_lsn(0::numeric)	0A000 function pg_lsn() is not supported
 skip	pg/numeric.sql:1579	SELECT pg_lsn(18446744073709551615::numeric)	0A000 function pg_lsn() is not supported

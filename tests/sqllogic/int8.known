@@ -36,12 +36,12 @@ skip	pg/int8.sql:130	SELECT to_char(-1234::int8, '9.99eeee')	0A000 function to_c
 skip	pg/int8.sql:131	SELECT to_char(1234, '99999V99')	0A000 function to_char() is not supported
 skip	pg/int8.sql:132	SELECT to_char(1234::int8, '99999V99')	0A000 function to_char() is not supported
 skip	pg/int8.sql:189	SELECT oid::int8 FROM pg_class WHERE relname = 'pg_class'	42P01 table does not exist
-skip	pg/int8.sql:194	SELECT q1, q2, q1 & q2 AS "and", q1 | q2 AS "or", q1 # q2 AS "xor", ~q1 AS "not" FROM INT8_TBL	0A000 only the + - * / % || operators are supported
-skip	pg/int8.sql:195	SELECT q1, q1 << 2 AS "shl", q1 >> 3 AS "shr" FROM INT8_TBL	0A000 only the + - * / % || operators are supported
+skip	pg/int8.sql:194	SELECT q1, q2, q1 & q2 AS "and", q1 | q2 AS "or", q1 # q2 AS "xor", ~q1 AS "not" FROM INT8_TBL	0A000 only the + - * / % ^ || operators are supported
+skip	pg/int8.sql:195	SELECT q1, q1 << 2 AS "shl", q1 >> 3 AS "shr" FROM INT8_TBL	0A000 only the + - * / % ^ || operators are supported
 skip	pg/int8.sql:200	SELECT * FROM generate_series('+4567890123456789'::int8, '+4567890123456799'::int8)	0A000 only tables are supported in FROM
 skip	pg/int8.sql:202	SELECT * FROM generate_series('+4567890123456789'::int8, '+4567890123456799'::int8, 2)	0A000 only tables are supported in FROM
-skip	pg/int8.sql:205	SELECT (-1::int8<<63)::text	0A000 only the + - * / % || operators are supported
-skip	pg/int8.sql:206	SELECT ((-1::int8<<63)+1)::text	0A000 only the + - * / % || operators are supported
+skip	pg/int8.sql:205	SELECT (-1::int8<<63)::text	0A000 only the + - * / % ^ || operators are supported
+skip	pg/int8.sql:206	SELECT ((-1::int8<<63)+1)::text	0A000 only the + - * / % ^ || operators are supported
 skip	pg/int8.sql:220	SELECT x, x::int8 AS int8_value	0A000 only tables are supported in FROM
 skip	pg/int8.sql:230	SELECT x, x::int8 AS int8_value	0A000 only tables are supported in FROM
 skip	pg/int8.sql:240	SELECT a, b, gcd(a, b), gcd(a, -b), gcd(b, a), gcd(-b, a)	0A000 only tables are supported in FROM

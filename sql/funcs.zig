@@ -53,6 +53,9 @@ pub const Func = struct {
         /// The widest type of the arguments' kind, text, float8 or
         /// int8, as an operator yields.
         widest,
+        /// numeric when an argument is one, else float8: how Postgres
+        /// resolves exp, ln, log, power and sqrt over its two forms.
+        numeric_or_float8,
     };
 
     /// Postgres's strictness: a `strict` function is NULL on any NULL
@@ -109,6 +112,7 @@ pub const Func = struct {
         return switch (self.result) {
             .fixed => |t| t,
             .widest => ty,
+            .numeric_or_float8 => if (ty == .numeric) .numeric else .float8,
         };
     }
 
@@ -856,25 +860,25 @@ fn rounded(args: []const Scalar, mode: Rounding) EvalError!Scalar {
     switch (args[0]) {
         .float => |f| {
             if (places == 0) return .{ .float = roundFloat(f, mode) };
-            const scale = std.math.pow(f64, 10, @floatFromInt(places));
-            return .{ .float = roundFloat(f * scale, mode) / scale };
+            const unit = std.math.pow(f64, 10, @floatFromInt(places));
+            return .{ .float = roundFloat(f * unit, mode) / unit };
         },
         .int => |n| {
             if (places >= 0) return args[0];
-            const scale = std.math.powi(i128, 10, @intCast(-places)) catch
+            const unit = std.math.powi(i128, 10, @intCast(-places)) catch
                 return error.IntOutOfRange;
-            const quot = @divTrunc(n, scale);
-            const rem = @rem(n, scale);
+            const quot = @divTrunc(n, unit);
+            const rem = @rem(n, unit);
             const adjust: i128 = switch (mode) {
                 .trunc => 0,
-                .round => if (2 * @abs(rem) >= @as(u128, @intCast(scale)))
+                .round => if (2 * @abs(rem) >= @as(u128, @intCast(unit)))
                     std.math.sign(rem)
                 else
                     0,
                 .floor => if (rem < 0) -1 else 0,
                 .ceil => if (rem > 0) 1 else 0,
             };
-            const r = @mulWithOverflow(quot + adjust, scale);
+            const r = @mulWithOverflow(quot + adjust, unit);
             if (r[1] != 0) return error.IntOutOfRange;
             return .{ .int = r[0] };
         },
@@ -925,14 +929,16 @@ fn evalMod(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
     return .{ .numeric = r };
 }
 
-/// POWER and SQRT compute in float8, as Postgres does for
-/// double precision.
+/// POWER, SQRT, EXP, LN and LOG compute in float8 and, for a numeric
+/// argument, convert the result back to a numeric, which agrees with
+/// Postgres's exact numeric forms to about 15 digits; a whole power
+/// of a numeric is exact (Numeric.pow).
 pub const power: Func = .{
     .name = "power",
     .min_args = 2,
     .max_args = 2,
     .args = .{ .each = num_args },
-    .result = .{ .fixed = .float8 },
+    .result = .numeric_or_float8,
     .eval = .{ .strict = evalPower },
 };
 pub const pow = alias("pow", power);
@@ -941,25 +947,320 @@ pub const sqrt: Func = .{
     .min_args = 1,
     .max_args = 1,
     .args = .{ .each = num_arg },
-    .result = .{ .fixed = .float8 },
+    .result = .numeric_or_float8,
     .eval = .{ .strict = evalSqrt },
 };
+pub const exp: Func = .{
+    .name = "exp",
+    .min_args = 1,
+    .max_args = 1,
+    .args = .{ .each = num_arg },
+    .result = .numeric_or_float8,
+    .eval = .{ .strict = evalExp },
+};
+pub const ln: Func = .{
+    .name = "ln",
+    .min_args = 1,
+    .max_args = 1,
+    .args = .{ .each = num_arg },
+    .result = .numeric_or_float8,
+    .eval = .{ .strict = evalLn },
+};
+/// LOG(x) is base 10; LOG(b, x) is base b.
+pub const log: Func = .{
+    .name = "log",
+    .min_args = 1,
+    .max_args = 2,
+    .args = .{ .each = num_args },
+    .result = .numeric_or_float8,
+    .eval = .{ .strict = evalLog },
+};
+pub const log10: Func = .{
+    .name = "log10",
+    .min_args = 1,
+    .max_args = 1,
+    .args = .{ .each = num_arg },
+    .result = .numeric_or_float8,
+    .eval = .{ .strict = evalLog },
+};
+
+/// The float8 result as the kind the arguments ask for (Result
+/// .numeric_or_float8): back to a numeric when one was given.
+fn numericOrFloat(args: []const Scalar, r: f64) EvalError!Scalar {
+    for (args) |arg| if (arg == .numeric) return .{
+        .numeric = Numeric.fromFloat(r) catch return error.NumericOutOfRange,
+    };
+    return .{ .float = r };
+}
 
 fn evalPower(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
-    const x = toFloat(args[0]);
-    const y = toFloat(args[1]);
-    // Undefined in the reals, as Postgres reports them.
-    if (x == 0 and y < 0) return error.PowerArgument;
-    if (x < 0 and @trunc(y) != y) return error.PowerArgument;
-    const r = std.math.pow(f64, x, y);
-    if (!std.math.isFinite(r)) return error.FloatOutOfRange;
-    return .{ .float = r };
+    if (args[0] == .numeric or args[1] == .numeric) {
+        const base = _expr.toNumeric(args[0]);
+        const r = base.pow(_expr.toNumeric(args[1])) catch |err|
+            return switch (err) {
+                error.PowerArgument => error.PowerArgument,
+                error.DivisionByZero => error.DivisionByZero,
+                else => error.NumericOutOfRange,
+            };
+        return .{ .numeric = r };
+    }
+    return .{ .float = try _expr.floatPow(toFloat(args[0]), toFloat(args[1])) };
 }
 
 fn evalSqrt(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
     const x = toFloat(args[0]);
     if (x < 0) return error.PowerArgument;
-    return .{ .float = @sqrt(x) };
+    return try numericOrFloat(args, @sqrt(x));
+}
+
+fn evalExp(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
+    const r = @exp(toFloat(args[0]));
+    if (std.math.isInf(r) and std.math.isFinite(toFloat(args[0])))
+        return error.FloatOutOfRange;
+
+    return try numericOrFloat(args, r);
+}
+
+/// The natural log, Postgres's refusals: zero and a negative have
+/// none; NaN and an infinity go through as the float does.
+fn lnOf(x: f64) EvalError!f64 {
+    if (std.math.isNan(x)) return x;
+    if (x < 0 or x == 0) return error.LogArgument;
+
+    return @log(x);
+}
+
+fn evalLn(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
+    return try numericOrFloat(args, try lnOf(toFloat(args[0])));
+}
+
+fn evalLog(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
+    if (args.len == 1) {
+        const x = toFloat(args[0]);
+        _ = try lnOf(x);
+        return try numericOrFloat(args, @log10(x));
+    }
+    const base = try lnOf(toFloat(args[0]));
+    const x = try lnOf(toFloat(args[1]));
+    // log base 1 divides by zero: no base, as Postgres says.
+    if (base == 0) return error.DivisionByZero;
+
+    return try numericOrFloat(args, x / base);
+}
+
+/// DIV(y, x): the quotient truncated toward zero, exact, a numeric
+/// whatever the arguments, as Postgres has only the numeric form.
+pub const div: Func = .{
+    .name = "div",
+    .min_args = 2,
+    .max_args = 2,
+    .args = .{ .each = num_args },
+    .result = .{ .fixed = .numeric },
+    .eval = .{ .strict = evalDiv },
+};
+
+fn evalDiv(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
+    const a = try numericArg(args[0]);
+    const b = try numericArg(args[1]);
+    const q = a.divTrunc(b) catch |err| return switch (err) {
+        error.DivisionByZero => error.DivisionByZero,
+        else => error.NumericOutOfRange,
+    };
+    return .{ .numeric = q };
+}
+
+/// SCALE, MIN_SCALE and TRIM_SCALE read a numeric's fractional
+/// digits: as stored, as few as the value needs, and the value with
+/// only those. NaN and the infinities have no scale (NULL).
+pub const scale: Func = .{
+    .name = "scale",
+    .min_args = 1,
+    .max_args = 1,
+    .args = .{ .each = num_arg },
+    .result = .{ .fixed = .int4 },
+    .eval = .{ .strict = evalScale },
+};
+pub const min_scale: Func = .{
+    .name = "min_scale",
+    .min_args = 1,
+    .max_args = 1,
+    .args = .{ .each = num_arg },
+    .result = .{ .fixed = .int4 },
+    .eval = .{ .strict = evalMinScale },
+};
+pub const trim_scale: Func = .{
+    .name = "trim_scale",
+    .min_args = 1,
+    .max_args = 1,
+    .args = .{ .each = num_arg },
+    .result = .{ .fixed = .numeric },
+    .eval = .{ .strict = evalTrimScale },
+};
+
+/// The argument as a numeric: a numeric as it is, an integer at
+/// scale 0, a float through its shortest text.
+fn numericArg(s: Scalar) EvalError!Numeric {
+    return switch (s) {
+        .float => |f| Numeric.fromFloat(f) catch error.NumericOutOfRange,
+        else => _expr.toNumeric(s),
+    };
+}
+
+fn evalScale(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
+    const d = try numericArg(args[0]);
+    if (d.isSpecial()) return null;
+
+    return .{ .int = d.scale };
+}
+
+fn evalMinScale(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
+    const d = try numericArg(args[0]);
+    if (d.isSpecial()) return null;
+
+    return .{ .int = d.normalized().scale };
+}
+
+fn evalTrimScale(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
+    return .{ .numeric = (try numericArg(args[0])).normalized() };
+}
+
+/// WIDTH_BUCKET(operand, low, high, count): which of `count` equal
+/// buckets between the bounds the operand falls in, 1-based; 0 below
+/// them and count + 1 past them, the bounds either way round. The
+/// bounds must differ and be finite, the count positive, and no
+/// argument but the operand may be NaN; a NaN operand is past the
+/// end.
+pub const width_bucket: Func = .{
+    .name = "width_bucket",
+    .min_args = 4,
+    .max_args = 4,
+    .args = .{ .each = num_args },
+    .result = .{ .fixed = .int4 },
+    .eval = .{ .strict = evalWidthBucket },
+};
+
+fn evalWidthBucket(
+    _: std.mem.Allocator,
+    args: []const Scalar,
+) EvalError!?Scalar {
+    const x = toFloat(args[0]);
+    const low = toFloat(args[1]);
+    const high = toFloat(args[2]);
+    const count = try intArg(args[3]);
+    if (count <= 0 or count > std.math.maxInt(i32) or low == high or
+        !std.math.isFinite(low) or !std.math.isFinite(high))
+        return error.WidthBucketArgument;
+    // Past the end is count + 1, which must still be an int4.
+    const past: i128 = if (count == std.math.maxInt(i32))
+        return error.IntOutOfRange
+    else
+        count + 1;
+    if (std.math.isNan(x)) return .{ .int = past };
+    const n: f64 = @floatFromInt(count);
+    // Bounds either way round: which end is "before" follows them.
+    const ascending = low < high;
+    if (if (ascending) x < low else x > low) return .{ .int = 0 };
+    if (if (ascending) x >= high else x <= high) return .{ .int = past };
+
+    const frac = if (ascending)
+        (x - low) / (high - low)
+    else
+        (low - x) / (low - high);
+    // The quotient can round up to 1 for a bound far wider than the
+    // operand, which would name a bucket past the last: clamp, as
+    // Postgres does.
+    const bucket = @as(i128, @intFromFloat(@floor(frac * n))) + 1;
+    return .{ .int = @min(bucket, count) };
+}
+
+/// FACTORIAL(n) as a numeric; 33! is the largest that fits 38 digits.
+pub const factorial: Func = .{
+    .name = "factorial",
+    .min_args = 1,
+    .max_args = 1,
+    .args = .{ .each = num_arg },
+    .result = .{ .fixed = .numeric },
+    .eval = .{ .strict = evalFactorial },
+};
+
+fn evalFactorial(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
+    const n = try intArg(args[0]);
+    if (n < 0) return error.NumericOutOfRange;
+
+    var acc: i128 = 1;
+    var i: i128 = 2;
+    while (i <= n) : (i += 1) {
+        const r = @mulWithOverflow(acc, i);
+        if (r[1] != 0 or r[0] >= std.math.powi(i128, 10, 38) catch unreachable)
+            return error.NumericOutOfRange;
+
+        acc = r[0];
+    }
+    return .{ .numeric = Numeric.fromInt(acc) };
+}
+
+/// GCD and LCM over integers or numerics, Euclid's way; the result
+/// is never negative, and gcd(0, 0) is 0.
+pub const gcd: Func = .{
+    .name = "gcd",
+    .min_args = 2,
+    .max_args = 2,
+    .args = .{ .each = num_args },
+    .result = .widest,
+    .eval = .{ .strict = evalGcd },
+};
+pub const lcm: Func = .{
+    .name = "lcm",
+    .min_args = 2,
+    .max_args = 2,
+    .args = .{ .each = num_args },
+    .result = .widest,
+    .eval = .{ .strict = evalLcm },
+};
+
+fn gcdOf(a: Numeric, b: Numeric) EvalError!Numeric {
+    var x = a;
+    var y = b;
+    if (x.isSpecial() or y.isSpecial()) return error.NumericOutOfRange;
+
+    while (!y.eql(Numeric.zero)) {
+        const r = x.mod(y) catch return error.NumericOutOfRange;
+        x = y;
+        y = r;
+    }
+    if (x.coef < 0) return x.negated() catch error.NumericOutOfRange;
+
+    return x;
+}
+
+fn evalGcd(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
+    if (args[0] == .float or args[1] == .float) return error.NumericOutOfRange;
+
+    const g = try gcdOf(try numericArg(args[0]), try numericArg(args[1]));
+    if (args[0] == .int and args[1] == .int) return .{ .int = g.coef };
+
+    return .{ .numeric = g };
+}
+
+fn evalLcm(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
+    if (args[0] == .float or args[1] == .float) return error.NumericOutOfRange;
+
+    const a = try numericArg(args[0]);
+    const b = try numericArg(args[1]);
+    const g = try gcdOf(a, b);
+    if (g.eql(Numeric.zero)) {
+        if (args[0] == .int) return .{ .int = 0 };
+
+        return .{ .numeric = Numeric.zero };
+    }
+    var l = (a.div(g) catch return error.NumericOutOfRange).mul(b) catch
+        return error.NumericOutOfRange;
+
+    if (l.coef < 0) l = l.negated() catch return error.NumericOutOfRange;
+    if (args[0] == .int and args[1] == .int)
+        return .{ .int = l.normalized().coef };
+
+    return .{ .numeric = l };
 }
 
 fn toFloat(s: Scalar) f64 {
@@ -1036,16 +1337,19 @@ fn evalCurrentSchema(
 // ---- lookup ---------------------------------------------------------
 
 const table = [_]*const Func{
-    &coalesce, &nullif,      &greatest,         &least,
-    &concat,   &concat_ws,   &lower,            &upper,
-    &length,   &char_length, &character_length, &substring,
-    &substr,   &replace,     &btrim,            &ltrim,
-    &rtrim,    &left,        &right,            &abs,
-    &floor,    &ceil,        &ceiling,          &sign,
-    &round,    &trunc,       &mod,              &power,
-    &pow,      &sqrt,        &md5,              &strpos,
-    &position, &reverse,     &repeat,           &lpad,
-    &rpad,     &split_part,  &version,          &current_schema,
+    &coalesce,  &nullif,      &greatest,         &least,
+    &concat,    &concat_ws,   &lower,            &upper,
+    &length,    &char_length, &character_length, &substring,
+    &substr,    &replace,     &btrim,            &ltrim,
+    &rtrim,     &left,        &right,            &abs,
+    &floor,     &ceil,        &ceiling,          &sign,
+    &round,     &trunc,       &mod,              &power,
+    &pow,       &sqrt,        &exp,              &ln,
+    &log,       &log10,       &div,              &scale,
+    &min_scale, &trim_scale,  &width_bucket,     &factorial,
+    &gcd,       &lcm,         &md5,              &strpos,
+    &position,  &reverse,     &repeat,           &lpad,
+    &rpad,      &split_part,  &version,          &current_schema,
 };
 
 const by_name = std.StaticStringMap(*const Func).initComptime(blk: {

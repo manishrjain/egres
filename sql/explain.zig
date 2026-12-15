@@ -378,6 +378,7 @@ pub fn writeNode(
                 .mul => "*",
                 .div => "/",
                 .mod => "%",
+                .pow => "^",
                 .concat => "||",
             }});
             try writeNode(w, b.rhs, scope);

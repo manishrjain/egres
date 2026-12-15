@@ -26,7 +26,12 @@ pub const max_digits: u8 = 38;
 /// the wire spell them their own way (encodeKey, decodeBinary).
 pub const special_scale: u8 = 0xFF;
 
-pub const Error = error{ InvalidNumeric, NumericOutOfRange, DivisionByZero };
+pub const Error = error{
+    InvalidNumeric,
+    NumericOutOfRange,
+    DivisionByZero,
+    PowerArgument,
+};
 
 /// How a value is brought to fewer fractional digits. `round` is
 /// Postgres's: half away from zero.
@@ -382,6 +387,19 @@ pub const Numeric = struct {
         };
     }
 
+    /// The quotient truncated toward zero, exact: DIV(). A special
+    /// operand follows `div`.
+    pub fn divTrunc(a: Numeric, b: Numeric) Error!Numeric {
+        if (a.isSpecial() or b.isSpecial())
+            return (try a.div(b)).rescale(0, .trunc);
+
+        if (b.coef == 0) return error.DivisionByZero;
+
+        const x = @as(i256, a.coef) * pow10(b.scale);
+        const y = @as(i256, b.coef) * pow10(a.scale);
+        return .{ .coef = try fit(@divTrunc(x, y)), .scale = 0 };
+    }
+
     /// Remainder with the dividend's sign, at the wider scale, as
     /// Postgres's numeric `%`.
     pub fn mod(a: Numeric, b: Numeric) Error!Numeric {
@@ -394,6 +412,31 @@ pub const Numeric = struct {
         const x = @as(i256, a.coef) * pow10(s - a.scale);
         const y = @as(i256, b.coef) * pow10(s - b.scale);
         return .{ .coef = try fit(@rem(x, y)), .scale = s };
+    }
+
+    /// `self` to the `exp`: exact by repeated multiplication for a
+    /// whole exponent whose result fits, else through float8 and back,
+    /// which agrees with Postgres to about 15 digits. Zero to a
+    /// negative power and a negative base to a fraction have no value.
+    pub fn pow(self: Numeric, exp: Numeric) Error!Numeric {
+        if (self.isSpecial() or exp.isSpecial()) {
+            return fromFloat(
+                try floatPowChecked(self.toFloat(), exp.toFloat()),
+            );
+        }
+        const whole = exp.normalized();
+        if (whole.scale == 0 and @abs(whole.coef) <= 256) {
+            if (self.coef == 0 and whole.coef < 0) return error.PowerArgument;
+
+            var acc = fromInt(1);
+            for (0..@intCast(@abs(whole.coef))) |_| acc = try acc.mul(self);
+            if (whole.coef >= 0) return acc;
+            // 1/4 is 0.25, not 0.2500000000000000; 1/3 keeps its 16.
+            return (try fromInt(1).div(acc)).normalized();
+        }
+        return fromFloat(
+            try floatPowChecked(self.toFloat(), exp.toFloat()),
+        );
     }
 
     pub fn negated(self: Numeric) Error!Numeric {
@@ -486,6 +529,19 @@ pub const Numeric = struct {
         return .{ .coef = try fit(acc), .scale = @intCast(dscale) };
     }
 };
+
+/// expr.floatPow's rules, in this module's error set.
+fn floatPowChecked(x: f64, y: f64) Error!f64 {
+    if (x == 0 and y < 0) return error.PowerArgument;
+    if (x < 0 and std.math.isFinite(y) and @trunc(y) != y)
+        return error.PowerArgument;
+
+    const r = std.math.pow(f64, x, y);
+    if (std.math.isInf(r) and std.math.isFinite(x) and std.math.isFinite(y))
+        return error.NumericOutOfRange;
+
+    return r;
+}
 
 /// `x / div` brought to a whole number by `mode`; `div` is positive.
 /// `x` is an i256 or an i512, the widths the arithmetic computes in.

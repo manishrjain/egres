@@ -376,6 +376,19 @@ expect "power and sqrt" "UPDATE 1" \
 expect "power visible" "32" v "SELECT f FROM ex WHERE n = 4;"
 expect "sqrt of a negative refused" "power function" \
     q "UPDATE ex SET f = sqrt(-1);"
+expect "exp, ln and log" "1|0|2|3" v "SELECT exp(0), ln(1), log(100), log(2, 8);"
+expect "a numeric argument gives a numeric result" "2.7182818285|1024.0000000000|8" \
+    v "SELECT round(exp(1.0), 10), power(2.0, 10), 2 ^ 3;"
+expect "the ^ operator on floats" "8" v "SELECT 2.0::float8 ^ 3;"
+expect "ln of zero refused" "logarithm" q "SELECT ln(0);"
+expect "div truncates toward zero" "-2|-2" v "SELECT div(-7, 3), div(-7.0, 3);"
+expect "scale, min_scale and trim_scale" "2|1|1.5" \
+    v "SELECT scale(1.50), min_scale(1.50), trim_scale(1.50);"
+expect "width_bucket" "3|0|6" \
+    v "SELECT width_bucket(5, 0, 10, 5), width_bucket(-1, 0, 10, 5), width_bucket(10, 0, 10, 5);"
+expect "width_bucket without buckets refused" "width_bucket" \
+    q "SELECT width_bucket(1, 0, 10, 0);"
+expect "factorial, gcd and lcm" "120|6|36" v "SELECT factorial(5), gcd(12, -18), lcm(12, 18);"
 expect "negative substring length refused" "negative substring length" \
     q "UPDATE ex SET s = substring(s, 1, -1);"
 expect "wrong argument kind refused" "operator does not exist" \

@@ -15,8 +15,8 @@ skip	pg/int2.sql:29	SELECT * FROM pg_input_error_info('50000', 'int2vector')	0A0
 accepted	pg/int2.sql:65	SELECT i.f1, i.f1 * int2 '2' AS x FROM INT2_TBL i	arithmetic yields int8 whatever the operands' width; PG keeps the width and overflows
 accepted	pg/int2.sql:72	SELECT i.f1, i.f1 + int2 '2' AS x FROM INT2_TBL i	arithmetic yields int8 whatever the operands' width; PG keeps the width and overflows
 accepted	pg/int2.sql:79	SELECT i.f1, i.f1 - int2 '2' AS x FROM INT2_TBL i	arithmetic yields int8 whatever the operands' width; PG keeps the width and overflows
-skip	pg/int2.sql:91	SELECT (-1::int2<<15)::text	0A000 only the + - * / % || operators are supported
-skip	pg/int2.sql:92	SELECT ((-1::int2<<15)+1::int2)::text	0A000 only the + - * / % || operators are supported
+skip	pg/int2.sql:91	SELECT (-1::int2<<15)::text	0A000 only the + - * / % ^ || operators are supported
+skip	pg/int2.sql:92	SELECT ((-1::int2<<15)+1::int2)::text	0A000 only the + - * / % ^ || operators are supported
 accepted	pg/int2.sql:95	SELECT (-32768)::int2 * (-1)::int2	arithmetic yields int8 whatever the operands' width; PG keeps the width and overflows
 accepted	pg/int2.sql:96	SELECT (-32768)::int2 / (-1)::int2	arithmetic yields int8 whatever the operands' width; PG keeps the width and overflows
 skip	pg/int2.sql:100	SELECT x, x::int2 AS int2_value	0A000 only tables are supported in FROM

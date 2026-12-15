@@ -332,6 +332,26 @@ test "sql.numeric: NaN and the infinities parse, print, order and compute" {
     );
 }
 
+test "sql.numeric: a whole power is exact, a fraction goes through float8" {
+    const two = Numeric.fromInt(2);
+    try testing.expect((try two.pow(Numeric.fromInt(100))).eql(
+        try Numeric.parse("1267650600228229401496703205376"),
+    ));
+    try testing.expect((try two.pow(Numeric.fromInt(-2))).eql(
+        try Numeric.parse("0.25"),
+    ));
+    try testing.expect((try (try Numeric.parse("1.1")).pow(two)).eql(
+        try Numeric.parse("1.21"),
+    ));
+    try testing.expect((try two.pow(try Numeric.parse("0.5"))).eql(
+        try Numeric.parse("1.4142135623730951"),
+    ));
+    try testing.expect((try Numeric.nan.pow(two)).isNaN());
+    try testing.expect((try two.pow(Numeric.inf)).eql(Numeric.inf));
+    try testing.expectError(error.PowerArgument, Numeric.zero.pow(Numeric.fromInt(-1)));
+    try testing.expectError(error.NumericOutOfRange, two.pow(Numeric.fromInt(200)));
+}
+
 test "sql.numeric: the index key orders as the values do" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
