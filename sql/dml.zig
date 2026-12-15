@@ -207,39 +207,16 @@ pub fn explain(self: *Handler, state: *pgwire.ConnState, ex: _parse.Explain) !vo
     defer arena.deinit();
     const arloc = arena.allocator();
 
-    const bound = (try fromOrReply(self, state, arloc, ns, &sel.from)) orelse
-        return;
-    const tx = bound.tx;
-    const scope = bound.scope;
-
-    const is_count = sel.projection == .count_star;
-    const keys = (try sortKeysOrReply(
-        state,
-        arloc,
-        scope,
-        sel.order_by,
-        self.portal.params,
-    )) orelse return;
-    const counts = (try countsOrReply(self, state, arloc, .{
-        .limit = sel.limit,
-        .offset = sel.offset,
-    })) orelse return;
-    var plan = (try planFor(self, state, arloc, scope, bound.from, sel.where, .{
-        .read_ts = tx.read_ts,
-        .keep_value = !is_count,
-        .limit = if (is_count) null else counts.limit,
-        .count_only = is_count,
-        .order_by = keys,
-        .offset = if (is_count) 0 else counts.offset,
-    })) orelse return;
-    defer plan.deinit();
+    var query = (try bindQuery(self, state, arloc, ns, &sel)) orelse return;
+    defer query.deinit();
 
     // Each source's statistics, by slot; null for a table without any.
+    const scope = query.scope;
     const stats = try arloc.alloc(?_stats.TableStats, scope.sources.len);
     for (scope.sources, stats) |src, *st| {
-        st.* = try _stats.tableStats(arloc, tx.forest, src.table.key);
+        st.* = try _stats.tableStats(arloc, query.tx.forest, src.table.key);
     }
-    const lines = try _explain.render(arloc, scope, &plan, stats);
+    const lines = try _explain.render(arloc, scope, &query.plan, stats);
 
     if (self.mode == .simple) try describeExplain(state);
     for (lines) |line| {
@@ -263,24 +240,18 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
     defer arena.deinit();
     const arloc = arena.allocator();
 
-    const bound = (try fromOrReply(self, state, arloc, ns, &sel.from)) orelse
-        return;
-    const tx = bound.tx;
-    const scope = bound.scope;
+    var query = (try bindQuery(self, state, arloc, ns, &sel)) orelse return;
+    defer query.deinit();
 
-    const is_count = sel.projection == .count_star;
-    const proj = (try projectionOrReply(
-        self,
-        state,
-        arloc,
-        scope,
-        sel.projection,
-    )) orelse return;
+    const scope = query.scope;
+    const proj = query.proj;
+    const is_count = query.is_count;
+    const counts = query.counts;
     var emitter = RowEmitter{
         .state = state,
         .scope = scope,
         .proj = proj,
-        .scratch = .init(tx.allocator),
+        .scratch = .init(query.tx.allocator),
         .limit = self.portal.max_rows,
     };
     defer emitter.scratch.deinit();
@@ -293,35 +264,7 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
     // frozen by our locks.
     // count(*) counts every match and keeps no row bytes; its LIMIT
     // bounds the one output row, not the rows counted.
-    const keys = (try sortKeysOrReply(
-        state,
-        arloc,
-        scope,
-        sel.order_by,
-        self.portal.params,
-    )) orelse return;
-    const counts = (try countsOrReply(self, state, arloc, .{
-        .limit = sel.limit,
-        .offset = sel.offset,
-    })) orelse return;
-    var plan = (try planFor(self, state, arloc, scope, bound.from, sel.where, .{
-        .read_ts = tx.read_ts,
-        .keep_value = !is_count,
-        .limit = if (is_count) null else counts.limit,
-        .count_only = is_count,
-        .order_by = keys,
-        .offset = if (is_count) 0 else counts.offset,
-    })) orelse return;
-    defer plan.deinit();
-
-    var ctx = ExecCtx{
-        .arloc = arloc,
-        .scratch = .init(tx.allocator),
-        .tx = tx,
-        .tbl = scope.sources[0].table,
-        .scope = scope,
-        .lock = sel.for_update,
-    };
+    var ctx = query.execCtx(arloc, sel.for_update);
     defer ctx.deinit();
     const batch = try self.batch();
     // The row description goes out after the first fill — after
@@ -343,7 +286,7 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
     outer: while (true) {
         // An executor error is a read failure — replied; an emit
         // error is a wire error — surfaced to the serve loop.
-        const valid = plan.root.next(&ctx, batch) catch |err|
+        const valid = query.plan.root.next(&ctx, batch) catch |err|
             return replyRunErr(
                 state,
                 "select from",
@@ -1541,6 +1484,99 @@ fn bumpToIndexes(
 
 /// Bind the WHERE (null: every row) and plan it. null = bind already
 /// sent the error reply (the pred.bindOrReply convention).
+/// A SELECT bound and planned, ready to run: the part select, EXPLAIN
+/// and any statement that runs a query share before each does its
+/// own thing with the rows.
+const Query = struct {
+    tx: *_txn.Txn,
+    scope: Scope,
+    proj: Outputs,
+    counts: Counts,
+    /// count(*) alone: the plan counts and keeps no row bytes, and
+    /// LIMIT and OFFSET apply to the one output row, not the count.
+    is_count: bool,
+    plan: _plan.Plan,
+
+    fn deinit(self: *Query) void {
+        self.plan.deinit();
+    }
+
+    /// What a run of the plan needs; `lock` under FOR UPDATE.
+    fn execCtx(
+        self: *const Query,
+        arloc: std.mem.Allocator,
+        lock: bool,
+    ) ExecCtx {
+        return .{
+            .arloc = arloc,
+            .scratch = .init(self.tx.allocator),
+            .tx = self.tx,
+            .tbl = self.scope.sources[0].table,
+            .scope = self.scope,
+            .lock = lock,
+        };
+    }
+};
+
+/// The statement's FROM, targets, ORDER BY, LIMIT and OFFSET bound and
+/// its plan built, in that order so the first error is the one
+/// Postgres would give. Null = the error was sent.
+fn bindQuery(
+    self: *Handler,
+    state: *pgwire.ConnState,
+    arloc: std.mem.Allocator,
+    ns: u64,
+    sel: *const _parse.Select,
+) !?Query {
+    const bound = (try fromOrReply(self, state, arloc, ns, &sel.from)) orelse
+        return null;
+
+    const scope = bound.scope;
+    const is_count = sel.projection == .count_star;
+    const proj = (try projectionOrReply(
+        self,
+        state,
+        arloc,
+        scope,
+        sel.projection,
+    )) orelse return null;
+    const keys = (try sortKeysOrReply(
+        state,
+        arloc,
+        scope,
+        sel.order_by,
+        self.portal.params,
+    )) orelse return null;
+    const counts = (try countsOrReply(self, state, arloc, .{
+        .limit = sel.limit,
+        .offset = sel.offset,
+    })) orelse return null;
+    const plan = (try planFor(
+        self,
+        state,
+        arloc,
+        scope,
+        bound.from,
+        sel.where,
+        .{
+            .read_ts = bound.tx.read_ts,
+            .keep_value = !is_count,
+            .limit = if (is_count) null else counts.limit,
+            .count_only = is_count,
+            .order_by = keys,
+            .offset = if (is_count) 0 else counts.offset,
+        },
+    )) orelse return null;
+    return .{
+        .tx = bound.tx,
+        .scope = scope,
+        .proj = proj,
+        .counts = counts,
+        .is_count = is_count,
+        .plan = plan,
+    };
+}
+
 fn planFor(
     self: *Handler,
     state: *pgwire.ConnState,
