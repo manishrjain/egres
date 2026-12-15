@@ -135,6 +135,23 @@ expect "IN with an expression" "a" v "SELECT name FROM t WHERE id IN (0 + 1, 5);
 expect "BETWEEN" "(2 rows)" q "SELECT name FROM t WHERE id BETWEEN 1 AND 2;"
 expect "NOT BETWEEN" "b" v "SELECT name FROM t WHERE id NOT BETWEEN 0 AND 1;"
 expect "IS DISTINCT FROM" "b" v "SELECT name FROM t WHERE id IS DISTINCT FROM 1;"
+expect "LIKE prefix" "a" v "SELECT name FROM t WHERE name LIKE 'a%';"
+expect "LIKE one char" "(2 rows)" q "SELECT name FROM t WHERE name LIKE '_';"
+expect "NOT LIKE" "b" v "SELECT name FROM t WHERE name NOT LIKE 'a%';"
+expect "ILIKE folds case" "a" v "SELECT name FROM t WHERE name ILIKE 'A';"
+expect "ILIKE folds case beyond ASCII" "a" \
+    v "SELECT name FROM t WHERE name ILIKE 'A' AND 'Ärzte' ILIKE 'ärz%';"
+expect "lower maps beyond ASCII" "straße äöü" v "SELECT lower('STRAßE ÄÖÜ');"
+expect "upper maps beyond ASCII" "ÄÖÜ" v "SELECT upper('äöü');"
+expect "LIKE is case-sensitive" "(0 rows)" q "SELECT name FROM t WHERE name LIKE 'A';"
+expect "LIKE with an index term" "a" \
+    v "SELECT name FROM t WHERE id = 1 AND name LIKE '%';"
+expect "LIKE on a number is no operator" "does not exist" \
+    q "SELECT name FROM t WHERE id LIKE '1%';"
+expect "LIKE ESCAPE refused" "ESCAPE" \
+    q "SELECT name FROM t WHERE name LIKE 'a' ESCAPE '#';"
+expect "EXPLAIN prints LIKE" "NOT ILIKE 'a%'" \
+    q "EXPLAIN SELECT name FROM t WHERE name NOT ILIKE 'a%';"
 expect "IS NOT DISTINCT FROM" "a" v "SELECT name FROM t WHERE 1 IS NOT DISTINCT FROM id;"
 expect "IS NOT DISTINCT FROM NULL matches nothing" "0" \
     v "SELECT count(*) FROM t WHERE id IS NOT DISTINCT FROM NULL;"
@@ -1079,6 +1096,8 @@ expect "LIMIT a negative parameter" "negative" \
 expect "LIMIT a parameter that is no number" "invalid input" \
     xq 'SELECT id FROM pt LIMIT $1 \bind abc \g'
 expect "SELECT 1 LIMIT a parameter" "(0 rows)" xq 'SELECT 1 LIMIT $1 \bind 0 \g'
+expect "LIKE a parameter" "a" \
+    x 'SELECT name FROM pt WHERE name LIKE $1 \bind a% \g'
 expect "extended SET" "SET" xq 'SET application_name = e2e \bind \g'
 expect "extended UPDATE, param under an operator" "UPDATE 1" \
     xq 'UPDATE pt SET n = n + $1 WHERE name = $2 \bind 5 a \g'

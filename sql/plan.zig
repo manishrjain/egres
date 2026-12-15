@@ -533,7 +533,8 @@ fn bitmapFor(
         .and_ => |kids| return try andOf(arloc, tbl, read_ts, kids),
         .or_ => |kids| return try orOf(arloc, tbl, read_ts, kids),
         // NOT of an index set would need the rows outside it: a scan.
-        .not => return null,
+        // LIKE too, until a literal prefix reads the index as a range.
+        .not, .like => return null,
         .never => return try emptySet(arloc),
     }
 }

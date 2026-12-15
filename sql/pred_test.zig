@@ -410,6 +410,53 @@ test "sql.pred: expressions on either side compute per row" {
     try testing.expectError(error.DivisionByZero, pb.eval(fx.row(&r1)));
 }
 
+test "sql.pred: LIKE and ILIKE match per row, unknown on NULL" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fx = try Fixture.init(a);
+    defer fx.tbl.deinit();
+    const T: ?bool = true;
+    const F: ?bool = false;
+    const U: ?bool = null;
+
+    const r1 = try fx.item(1, &.{ .{ .int4 = 1 }, .{ .text = "Ab" } });
+    const r2 = try fx.item(2, &.{ .{ .int4 = 2 }, .null_value });
+
+    const Case = struct { where: String, r1: ?bool, r2: ?bool };
+    const cases = [_]Case{
+        .{ .where = "b LIKE 'A%'", .r1 = T, .r2 = U },
+        .{ .where = "b LIKE 'a%'", .r1 = F, .r2 = U },
+        .{ .where = "b ILIKE 'a%'", .r1 = T, .r2 = U },
+        .{ .where = "b NOT LIKE 'A%'", .r1 = F, .r2 = U },
+        .{ .where = "b NOT ILIKE '_b'", .r1 = F, .r2 = U },
+        .{ .where = "b LIKE NULL", .r1 = U, .r2 = U },
+        .{ .where = "lower(b) LIKE 'a' || '%'", .r1 = T, .r2 = U },
+        .{ .where = "b LIKE 'A%' AND a = 1", .r1 = T, .r2 = F },
+    };
+    for (cases) |case| {
+        const text = try std.fmt.allocPrint(
+            a,
+            "SELECT * FROM t WHERE {s};",
+            .{case.where},
+        );
+        const stmt = try sql.parse.statement(a, text);
+        const p = try pred.bind(a, fx.scope(), stmt.select.where.?, .{});
+        try testing.expectEqual(case.r1, try p.eval(fx.row(&r1)));
+        try testing.expectEqual(case.r2, try p.eval(fx.row(&r2)));
+    }
+
+    // LIKE over a number has no operator, as in Postgres.
+    const bad = try sql.parse.statement(
+        a,
+        "SELECT * FROM t WHERE a LIKE '1%';",
+    );
+    try testing.expectError(
+        error.NoSuchOperator,
+        pred.bind(a, fx.scope(), bad.select.where.?, .{}),
+    );
+}
+
 test "sql.pred: NaN is equal to itself and above every number" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

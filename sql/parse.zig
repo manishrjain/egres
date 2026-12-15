@@ -261,12 +261,21 @@ pub const Cmp = struct {
 /// Everything borrows the arena.
 pub const Where = union(enum) {
     cmp: Cmp,
+    like: Like,
     is_null: NullTest,
     bool_test: BoolTest,
     and_: []const Where,
     or_: []const Where,
     not: *const Where,
 
+    /// `expr [NOT] LIKE pattern`, `ignore_case` for ILIKE. The default
+    /// escape, `\`; an ESCAPE clause is refused at parse.
+    pub const Like = struct {
+        expr: *const Expr,
+        pattern: *const Expr,
+        ignore_case: bool,
+        negate: bool,
+    };
     /// `expr IS NULL` (negate = false) / `expr IS NOT NULL`.
     pub const NullTest = struct {
         expr: *const Expr,
@@ -1301,12 +1310,13 @@ fn operatorOf(ae: *const c.A_Expr) ?String {
 
 /// Parse a WHERE tree, shared by SELECT, DELETE, and UPDATE: `expr op
 /// expr` leaves (`= <> < <= > >=`, `IS [NOT] DISTINCT FROM`, each
-/// side a parseExpr expression), `expr IS [NOT] NULL`, `expr IS [NOT]
-/// TRUE | FALSE | UNKNOWN`, a bare boolean column, and AND / OR / NOT
-/// over them. `IN (...)` and `BETWEEN` become those: `id IN (1, 2)`
-/// is `id = 1 OR id = 2` and `n BETWEEN 2 AND 5` is `n >= 2 AND n <=
-/// 5`, as Postgres rewrites BETWEEN itself. Anything else (another
-/// operator, a subquery, LIKE) yields a clean `.invalid` reason; only
+/// side a parseExpr expression), `expr [NOT] LIKE | ILIKE pattern`,
+/// `expr IS [NOT] NULL`, `expr IS [NOT] TRUE | FALSE | UNKNOWN`, a
+/// bare boolean column, and AND / OR / NOT over them. `IN (...)` and
+/// `BETWEEN` become those: `id IN (1, 2)` is `id = 1 OR id = 2` and
+/// `n BETWEEN 2 AND 5` is `n >= 2 AND n <= 5`, as Postgres rewrites
+/// BETWEEN itself. Anything else (another operator, a subquery,
+/// SIMILAR TO) yields a clean `.invalid` reason; only
 /// OOM propagates. AND/OR children land in one arena slice, NOT's in
 /// one arena cell. Postgres flattens `a AND b AND c` into one node
 /// with three args; NOT always carries exactly one.
@@ -1438,6 +1448,28 @@ fn parseWhere(
             not.* = any;
             return .{ .where = .{ .not = not } };
         },
+        // `!~~` is NOT LIKE, `~~*` ILIKE. An ESCAPE clause arrives as
+        // a like_escape() call around the pattern.
+        c.AEXPR_LIKE, c.AEXPR_ILIKE => {
+            const name = operatorOf(ae) orelse "";
+            if (parser.cast(c.FuncCall, ae.rexpr) != null)
+                return ParsedWhere.reject("LIKE ... ESCAPE is not supported");
+
+            const right = parser.asNode(ae.rexpr);
+            const pattern = switch (try leafExpr(alloc, params, right)) {
+                .expr => |e| e,
+                .invalid => |msg| return .{ .invalid = msg },
+            };
+            return .{ .where = .{ .like = .{
+                .expr = lhs,
+                .pattern = pattern,
+                .ignore_case = ae.kind == c.AEXPR_ILIKE,
+                .negate = name.len > 0 and name[0] == '!',
+            } } };
+        },
+        c.AEXPR_SIMILAR => return ParsedWhere.reject(
+            "SIMILAR TO is not supported",
+        ),
         // `n BETWEEN 2 AND 5` is `n >= 2 AND n <= 5`; NOT BETWEEN is
         // `n < 2 OR n > 5`, as Postgres rewrites both.
         c.AEXPR_BETWEEN, c.AEXPR_NOT_BETWEEN => {

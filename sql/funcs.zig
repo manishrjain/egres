@@ -12,6 +12,7 @@ const pgwire = @import("pgwire");
 
 const _expr = @import("expr.zig");
 const _value = @import("value.zig");
+const _unicode = @import("unicode.zig");
 const String = _value.String;
 const Type = _value.Type;
 const Scalar = _expr.Scalar;
@@ -282,8 +283,9 @@ fn evalConcatWs(
     return .{ .text = out.items };
 }
 
-/// LOWER and UPPER fold ASCII letters only; Postgres folds by the
-/// collation (docs/postgres-compatibility.md).
+/// LOWER and UPPER map case as Postgres's built-in collation does
+/// (sql/unicode.zig); a libc or ICU collation can differ on a few
+/// characters (docs/postgres-compatibility.md).
 pub const lower: Func = .{
     .name = "lower",
     .min_args = 1,
@@ -305,16 +307,14 @@ fn evalLower(
     arloc: std.mem.Allocator,
     args: []const Scalar,
 ) EvalError!?Scalar {
-    const buf = try arloc.alloc(u8, args[0].text.len);
-    return .{ .text = std.ascii.lowerString(buf, args[0].text) };
+    return .{ .text = try _unicode.lower(arloc, args[0].text) };
 }
 
 fn evalUpper(
     arloc: std.mem.Allocator,
     args: []const Scalar,
 ) EvalError!?Scalar {
-    const buf = try arloc.alloc(u8, args[0].text.len);
-    return .{ .text = std.ascii.upperString(buf, args[0].text) };
+    return .{ .text = try _unicode.upper(arloc, args[0].text) };
 }
 
 /// LENGTH counts characters, not bytes.

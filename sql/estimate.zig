@@ -40,6 +40,9 @@ const log = std.log.scoped(.sql_estimate);
 pub const default_eq_sel: f64 = 0.005;
 pub const default_ineq_sel: f64 = 1.0 / 3.0;
 pub const default_range_sel: f64 = 0.005;
+/// A LIKE pattern, Postgres's DEFAULT_MATCH_SEL: no statistic reads
+/// a pattern yet.
+pub const default_like_sel: f64 = 0.005;
 pub const default_null_sel: f64 = 0.005;
 pub const default_sel: f64 = 0.5;
 
@@ -94,6 +97,10 @@ const Estimator = struct {
             .is_null => |t| self.nullTestSel(t),
             .bool_test => |t| try self.boolTestSel(t),
             .cmp => |c| try self.cmpSel(c),
+            .like => |l| if (l.negate)
+                1 - default_like_sel
+            else
+                default_like_sel,
         };
         return std.math.clamp(sel, 0, 1);
     }

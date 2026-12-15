@@ -297,6 +297,12 @@ pub fn writePred(
             try w.print(" {s} ", .{cmpSymbol(c.op)});
             try writeNode(w, c.rhs, scope);
         },
+        .like => |l| {
+            try writeNode(w, l.node, scope);
+            try w.writeAll(if (l.negate) " NOT" else "");
+            try w.writeAll(if (l.ignore_case) " ILIKE " else " LIKE ");
+            try writeNode(w, l.pattern, scope);
+        },
         .is_null => |t| {
             try writeNode(w, t.node, scope);
             try w.writeAll(if (t.negate) " IS NOT NULL" else " IS NULL");

@@ -12,6 +12,7 @@ const pgwire = @import("pgwire");
 const zdb = @import("zdb");
 
 const _expr = @import("expr.zig");
+const _like = @import("like.zig");
 const _parse = @import("parse.zig");
 const _table = @import("table.zig");
 const _value = @import("value.zig");
@@ -26,6 +27,7 @@ const EvalError = _expr.EvalError;
 /// only because a union cannot contain itself by value.
 pub const Pred = union(enum) {
     cmp: Cmp,
+    like: Like,
     is_null: NullTest,
     bool_test: BoolTest,
     and_: []const Pred,
@@ -45,6 +47,14 @@ pub const Pred = union(enum) {
         op: _parse.CmpOp = .eq,
         rhs: *const Node,
     };
+    /// `expr [NOT] LIKE pattern` over strings (like.matches), `ignore_case`
+    /// for ILIKE; unknown when either side is NULL.
+    pub const Like = struct {
+        node: *const Node,
+        pattern: *const Node,
+        ignore_case: bool,
+        negate: bool,
+    };
     /// `expr IS NULL` (negate = false) / `expr IS NOT NULL`.
     pub const NullTest = struct { node: *const Node, negate: bool };
     /// `expr IS [NOT] TRUE | FALSE | UNKNOWN` over a boolean.
@@ -59,6 +69,7 @@ pub const Pred = union(enum) {
     pub fn slots(self: *const Pred) u16 {
         return switch (self.*) {
             .cmp => |c| c.lhs.slots() | c.rhs.slots(),
+            .like => |l| l.node.slots() | l.pattern.slots(),
             .is_null => |t| t.node.slots(),
             .bool_test => |b| b.node.slots(),
             .and_, .or_ => |kids| slotsOfAll(kids),
@@ -107,6 +118,15 @@ pub const Pred = union(enum) {
                     };
                 }
                 return c.op.holds(_expr.compare(lhs, rhs));
+            },
+            .like => |l| {
+                const text = try l.node.cell(row);
+                const pattern = try l.pattern.cell(row);
+                if (text == .null_value or pattern == .null_value) return null;
+
+                const hit =
+                    _like.matches(text.text, pattern.text, l.ignore_case);
+                return hit != l.negate;
             },
             .is_null => |n| {
                 const v = try n.node.cell(row);
@@ -225,6 +245,24 @@ pub fn bind(
                 rhs.* == .value and rhs.value == .uint8 and
                 rhs.value.uint8 == 0) return error.EgidZero;
             return .{ .cmp = .{ .lhs = lhs, .op = f.op, .rhs = rhs } };
+        },
+        // Both sides strings, as Postgres has no LIKE over a number;
+        // a NULL-only side fits.
+        .like => |l| {
+            const node =
+                try _expr.bind(arloc, scope, l.expr.*, null, params, null);
+            const pattern =
+                try _expr.bind(arloc, scope, l.pattern.*, null, params, null);
+            for ([_]*const Node{ node, pattern }) |side| {
+                const ty = side.ty() orelse continue;
+                if (!ty.isString()) return error.NoSuchOperator;
+            }
+            return .{ .like = .{
+                .node = node,
+                .pattern = pattern,
+                .ignore_case = l.ignore_case,
+                .negate = l.negate,
+            } };
         },
         .is_null => |nt| return .{ .is_null = .{
             .node = try _expr.bind(arloc, scope, nt.expr.*, null, params, null),

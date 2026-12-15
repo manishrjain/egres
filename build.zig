@@ -331,6 +331,9 @@ fn makeModules(
     // engine never imports sql. sql also references zdb key types directly
     // (Key/KeyRange/Item) to build catalog + data scans against the forest.
     const sql = makeModule(b, target, optimize, "sql.zig");
+    // sql/unicode.zig @cImports Postgres's case-mapping header, which
+    // reaches into libpg_query's copy of the Postgres headers.
+    addPgUnicodeIncludePaths(b, sql);
     sql.addImport("pgwire", pgwire);
     sql.addImport("engine", engine);
     sql.addImport("zdb", zdb);
@@ -913,6 +916,14 @@ fn addCheckIncludePaths(b: *std.Build, compile: *std.Build.Step.Compile) void {
     m.addIncludePath(b.path("third_party/libpg_query/vendor"));
     m.addIncludePath(b.path("third_party/libpg_query/src/include"));
     m.addIncludePath(b.path("third_party/libpg_query/src/postgres/include"));
+    m.addIncludePath(b.path("third_party/pg_unicode"));
+}
+
+/// What sql/unicode.zig's @cImport and third_party/pg_unicode's C need:
+/// the pg_unicode headers and the Postgres headers they include.
+fn addPgUnicodeIncludePaths(b: *std.Build, m: *std.Build.Module) void {
+    m.addIncludePath(b.path("third_party/pg_unicode"));
+    m.addIncludePath(b.path("third_party/libpg_query/src/postgres/include"));
 }
 
 /// "prefix" ++ path with '/' and '.' turned into '-', for a Compile step name.
@@ -930,6 +941,7 @@ fn addLibpgQuerySources(b: *std.Build, compile: *std.Build.Step.Compile) void {
     compile.root_module.addIncludePath(b.path("third_party/libpg_query/src/include"));
     compile.root_module.addIncludePath(b.path("third_party/libpg_query/src/postgres/include"));
 
+    addPgUnicodeIncludePaths(b, compile.root_module);
     compile.root_module.addCSourceFiles(.{
         .root = b.path("."),
         .files = collectLibpgQuerySources(b),
@@ -958,6 +970,8 @@ fn collectLibpgQuerySources(b: *std.Build) [][]const u8 {
         "third_party/libpg_query/src",
         "third_party/libpg_query/src/postgres",
         "third_party/libpg_query/vendor/xxhash",
+        // Postgres's Unicode case mapping, built the same way.
+        "third_party/pg_unicode",
     };
     for (roots) |root_path| {
         var dir = std.Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true }) catch

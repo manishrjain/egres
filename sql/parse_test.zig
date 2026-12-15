@@ -577,7 +577,14 @@ test "sql.parse: WHERE parses AND / OR / NOT and IS [NOT] NULL" {
     // Rejections anywhere in the tree surface the leaf's reason.
     const cases = [_]struct { sql: String, needle: String }{
         .{ .sql = "SELECT * FROM t WHERE a = 1 AND b ~ 'x';", .needle = "comparisons" },
-        .{ .sql = "SELECT * FROM t WHERE a = 1 OR b LIKE 'x';", .needle = "unsupported WHERE" },
+        .{
+            .sql = "SELECT * FROM t WHERE b LIKE 'x' ESCAPE '#';",
+            .needle = "ESCAPE",
+        },
+        .{
+            .sql = "SELECT * FROM t WHERE b SIMILAR TO 'x';",
+            .needle = "SIMILAR",
+        },
         .{ .sql = "SELECT * FROM t WHERE a BETWEEN SYMMETRIC 1 AND 2;", .needle = "unsupported WHERE" },
         .{ .sql = "SELECT * FROM t WHERE (a = 1) IS NULL;", .needle = "operators" },
     };
@@ -586,6 +593,45 @@ test "sql.parse: WHERE parses AND / OR / NOT and IS [NOT] NULL" {
         try testing.expect(stmt == .invalid);
         try testing.expect(std.mem.indexOf(u8, stmt.invalid, case.needle) != null);
     }
+}
+
+test "sql.parse: LIKE, ILIKE and their NOT forms are one leaf each" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const Case = struct { where: String, ignore_case: bool, negate: bool };
+    const cases = [_]Case{
+        .{ .where = "b LIKE 'x%'", .ignore_case = false, .negate = false },
+        .{ .where = "b NOT LIKE 'x%'", .ignore_case = false, .negate = true },
+        .{ .where = "b ILIKE 'x%'", .ignore_case = true, .negate = false },
+        .{ .where = "b NOT ILIKE $1", .ignore_case = true, .negate = true },
+    };
+    for (cases) |case| {
+        const text = try std.fmt.allocPrint(
+            alloc,
+            "SELECT * FROM t WHERE {s};",
+            .{case.where},
+        );
+        const stmt = try parse.statement(alloc, text);
+        const l = stmt.select.where.?.like;
+        try testing.expectEqualStrings("b", l.expr.column.name);
+        try testing.expectEqual(case.ignore_case, l.ignore_case);
+        try testing.expectEqual(case.negate, l.negate);
+    }
+    // The pattern is any expression; a $n counts for Bind.
+    const p = try parse.statement(
+        alloc,
+        "SELECT * FROM t WHERE b NOT ILIKE $1;",
+    );
+    const pl = p.select.where.?.like;
+    try testing.expectEqual(@as(u16, 1), pl.pattern.literal.param);
+    try testing.expectEqual(@as(u16, 1), p.select.param_count);
+    const e = try parse.statement(
+        alloc,
+        "SELECT * FROM t WHERE lower(b) LIKE 'a' || '%';",
+    );
+    const el = e.select.where.?.like;
+    try testing.expect(el.expr.* == .call and el.pattern.* == .binop);
 }
 
 test "sql.parse: IN and BETWEEN are ORs and ANDs of comparisons" {
