@@ -88,7 +88,7 @@ SELECT expression [AS name], ... | * | count(*)
 FROM one_table
 [WHERE predicate]
 [FOR UPDATE]
-[LIMIT n]
+[LIMIT count] [OFFSET count]
 ```
 
 | Clause | Status | Notes |
@@ -104,9 +104,9 @@ FROM one_table
 | `WHERE` | Partial | See below. |
 | `FOR UPDATE` | Yes | Locks every matching row for the rest of the transaction. Not with `count(*)`. |
 | `FOR SHARE`, `NOWAIT`, `SKIP LOCKED`, `FOR UPDATE OF` | Not&nbsp;yet | |
-| `LIMIT n` with an integer literal, `LIMIT ALL`, `OFFSET n` | Yes | Applied after `ORDER BY`. |
+| `LIMIT count`, `OFFSET count`, `LIMIT ALL` | Yes | Applied after `ORDER BY`. The count is a literal, a parameter (`LIMIT $1`) or an expression over them, read as an `int8`; `NULL` means no limit. A negative count is `2201W` or `2201X`. |
 | `ORDER BY` | Yes | Any target expression, an ordinal, or an output name, each `ASC` or `DESC` with `NULLS FIRST` or `NULLS LAST`; the defaults are Postgres's. One key on an indexed column, `ASC` (NULLs last) or `DESC` (NULLs first), with the `WHERE` on that column or absent, is read from the index in order with no sort; everything else sorts the matched rows in memory: with a `LIMIT` it holds only the `LIMIT` plus `OFFSET` rows that come first, and without one a sort larger than the statement memory pool is refused with `53200`. |
-| `LIMIT` with a parameter or expression, `FETCH ... WITH TIES`, `ORDER BY ... USING` | Not&nbsp;yet | |
+| `FETCH ... WITH TIES`, `ORDER BY ... USING` | Not&nbsp;yet | |
 | `GROUP BY`, `DISTINCT`, `HAVING` | Not&nbsp;yet | |
 
 Rows come back in `egid` order, which is insertion order, whether a scan or an index produced them.

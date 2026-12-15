@@ -524,7 +524,7 @@ test "sql.parse: SELECT parses projection, table, and an equality filter" {
     );
     try testing.expect(c2.select.projection == .count_star);
     try testing.expectEqualStrings("id", c2.select.where.?.cmp.lhs.column.name);
-    try testing.expectEqual(@as(?usize, 0), c2.select.limit);
+    try testing.expectEqual(@as(i64, 0), c2.select.limit.?.literal.int);
 }
 
 test "sql.parse: WHERE parses AND / OR / NOT and IS [NOT] NULL" {
@@ -687,7 +687,7 @@ test "sql.parse: ORDER BY keys, ordinals, output names and OFFSET" {
     try testing.expect(keys[1].desc and keys[1].nulls_first);
     try testing.expect(!keys[2].desc and keys[2].nulls_first);
     try testing.expect(keys[3].desc and !keys[3].nulls_first);
-    try testing.expectEqual(@as(usize, 3), s.select.offset);
+    try testing.expectEqual(@as(i64, 3), s.select.offset.?.literal.int);
 
     // ORDER BY 2 is the second target; ORDER BY who the target named
     // who; a name that is no target's is the row's column; an
@@ -712,8 +712,6 @@ test "sql.parse: ORDER BY keys, ordinals, output names and OFFSET" {
         },
         .{ .sql = "SELECT 1 ORDER BY 1;", .needle = "need a FROM" },
         .{ .sql = "SELECT a FROM t ORDER BY a USING <;", .needle = "USING" },
-        .{ .sql = "SELECT a FROM t OFFSET -1;", .needle = "negative" },
-        .{ .sql = "SELECT a FROM t OFFSET $1;", .needle = "literal OFFSET" },
     };
     for (cases) |case| {
         const stmt = try parse.statement(alloc, case.sql);
@@ -723,12 +721,12 @@ test "sql.parse: ORDER BY keys, ordinals, output names and OFFSET" {
     }
 }
 
-test "sql.parse: LIMIT takes an integer literal; ALL and NULL mean none" {
+test "sql.parse: LIMIT is an expression; ALL and NULL mean none" {
     const gpa = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const cases = [_]struct { sql: String, limit: ?usize }{
+    const cases = [_]struct { sql: String, limit: ?i64 }{
         .{ .sql = "SELECT * FROM t;", .limit = null },
         .{ .sql = "SELECT * FROM t LIMIT 3;", .limit = 3 },
         .{ .sql = "SELECT * FROM t LIMIT 0;", .limit = 0 },
@@ -741,8 +739,24 @@ test "sql.parse: LIMIT takes an integer literal; ALL and NULL mean none" {
     for (cases) |case| {
         const stmt = try parse.statement(alloc, case.sql);
         try testing.expect(stmt == .select);
-        try testing.expectEqual(case.limit, stmt.select.limit);
+        if (case.limit) |n| {
+            try testing.expectEqual(n, stmt.select.limit.?.literal.int);
+        } else {
+            try testing.expect(stmt.select.limit == null);
+        }
     }
+
+    // A parameter, an expression and a negative literal are the
+    // executor's to evaluate and judge; the $n counts for Bind.
+    const p = try parse.statement(alloc, "SELECT * FROM t LIMIT $1 OFFSET $2;");
+    try testing.expectEqual(@as(u16, 1), p.select.limit.?.literal.param);
+    try testing.expectEqual(@as(u16, 2), p.select.offset.?.literal.param);
+    try testing.expectEqual(@as(u16, 2), p.select.param_count);
+    const e = try parse.statement(alloc, "SELECT * FROM t LIMIT 1 + 1;");
+    try testing.expect(e.select.limit.? == .binop);
+    const r = try parse.statement(alloc, "SELECT 1 LIMIT $1;");
+    try testing.expectEqual(@as(u16, 1), r.select_row.limit.?.literal.param);
+    try testing.expectEqual(@as(u16, 1), r.select_row.param_count);
 }
 
 test "sql.parse: SELECT rejections carry a reason" {
@@ -753,10 +767,6 @@ test "sql.parse: SELECT rejections carry a reason" {
     const cases = [_]struct { sql: String, needle: String }{
         .{ .sql = "SELECT * FROM t GROUP BY a;", .needle = "GROUP BY" },
         .{ .sql = "SELECT DISTINCT a FROM t;", .needle = "DISTINCT" },
-        .{ .sql = "SELECT * FROM t LIMIT -1;", .needle = "negative" },
-        .{ .sql = "SELECT * FROM t LIMIT 1 + 1;", .needle = "integer literal" },
-        .{ .sql = "SELECT * FROM t LIMIT $1;", .needle = "integer literal" },
-        .{ .sql = "SELECT * FROM t LIMIT 1.5;", .needle = "integer literal" },
         // FETCH ... WITH TIES is refused too, but the vendored grammar
         // already rejects the syntax, so it cannot be reached here.
         .{ .sql = "SELECT * FROM (SELECT 1) s;", .needle = "only tables" },
@@ -812,7 +822,7 @@ test "sql.parse: SELECT without FROM is a row of expressions" {
     try testing.expectEqual(true, targets[2].expr.literal.bool_);
     try testing.expect(targets[3].expr.literal == .null_value);
     try testing.expectEqualStrings("1.5", targets[4].expr.literal.float);
-    try testing.expectEqual(0, s2.select_row.limit);
+    try testing.expectEqual(@as(i64, 0), s2.select_row.limit.?.literal.int);
 
     // Operators, calls, parameters and columns parse as a SELECT's
     // targets do; a column is for bind to refuse, having no table.

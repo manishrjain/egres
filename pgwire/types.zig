@@ -99,6 +99,10 @@ pub const sqlstate = struct {
     pub const character_not_in_repertoire: [5]u8 = .{ '2', '2', '0', '2', '1' };
     pub const numeric_value_out_of_range: [5]u8 = .{ '2', '2', '0', '0', '3' };
     pub const division_by_zero: [5]u8 = .{ '2', '2', '0', '1', '2' };
+    pub const invalid_row_count_in_limit_clause: [5]u8 =
+        .{ '2', '2', '0', '1', 'W' };
+    pub const invalid_row_count_in_result_offset_clause: [5]u8 =
+        .{ '2', '2', '0', '1', 'X' };
     pub const substring_error: [5]u8 = .{ '2', '2', '0', '1', '1' };
     pub const invalid_sql_statement_name: [5]u8 = .{ '2', '6', '0', '0', '0' };
     pub const duplicate_database: [5]u8 = .{ '4', '2', 'P', '0', '4' };

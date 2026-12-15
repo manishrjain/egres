@@ -350,10 +350,11 @@ pub const Select = struct {
     where: ?Where,
     /// FOR UPDATE: lock every matched row exclusively (held to txn end).
     for_update: bool = false,
-    /// LIMIT n: stop after n rows. null = every row (LIMIT ALL too).
-    limit: ?usize = null,
-    /// OFFSET n: the first n rows, after the ordering, are dropped.
-    offset: usize = 0,
+    /// LIMIT: an expression over literals and `$n`, evaluated at
+    /// execute (dml.countsOrReply); null = every row (LIMIT ALL too).
+    limit: ?Expr = null,
+    /// OFFSET: the rows dropped after the ordering, as LIMIT; null = 0.
+    offset: ?Expr = null,
     /// ORDER BY, first key first; empty = the source's order.
     order_by: []const OrderBy = &.{},
     /// How many `$n` values Bind must supply: the highest index used.
@@ -376,8 +377,8 @@ pub const OrderBy = struct {
 /// resolve against and fails at bind. `*` and aggregates are refused.
 pub const SelectRow = struct {
     targets: []Target, // borrowed
-    /// LIMIT 0 drops the row; anything else keeps it.
-    limit: ?usize = null,
+    /// LIMIT 0 drops the row; anything else keeps it. As Select.limit.
+    limit: ?Expr = null,
     /// How many `$n` values Bind must supply: the highest index used.
     param_count: u16 = 0,
 };
@@ -1761,43 +1762,27 @@ fn parseSelect(
         ss.havingClause != null)
         return invalid("GROUP BY / DISTINCT / HAVING are not supported");
 
-    // LIMIT and OFFSET: an integer literal, or LIMIT ALL (a NULL
-    // constant: no limit). A parameter, an expression, or WITH TIES is
-    // refused (the vendored grammar rejects WITH TIES itself today;
-    // the check is for one that does not, so it can never pass as a
-    // plain LIMIT).
+    // WITH TIES is refused (the vendored grammar rejects it itself
+    // today; the check is for one that does not, so it can never pass
+    // as a plain LIMIT).
     if (ss.limitOption == c.LIMIT_OPTION_WITH_TIES)
         return invalid("FETCH ... WITH TIES is not supported");
-    var limit: ?usize = null;
-    if (ss.limitCount != null) {
-        const ac = parser.cast(c.A_Const, ss.limitCount) orelse
-            return invalid("only an integer literal LIMIT is supported");
-        if (!ac.isnull) {
-            const n = intConst(ac) orelse
-                return invalid("only an integer literal LIMIT is supported");
-            if (n < 0) return invalid("LIMIT must not be negative");
-            limit = @intCast(n);
-        }
-    }
-    var offset: usize = 0;
-    if (ss.limitOffset != null) {
-        const ac = parser.cast(c.A_Const, ss.limitOffset) orelse
-            return invalid("only an integer literal OFFSET is supported");
-        if (!ac.isnull) {
-            const n = intConst(ac) orelse
-                return invalid("only an integer literal OFFSET is supported");
-            if (n < 0) return invalid("OFFSET must not be negative");
-            offset = @intCast(n);
-        }
-    }
+    var params = ParamTally{};
+    const limit = switch (try parseCount(alloc, &params, ss.limitCount)) {
+        .expr => |e| e,
+        .invalid => |msg| return invalid(msg),
+    };
+    const offset = switch (try parseCount(alloc, &params, ss.limitOffset)) {
+        .expr => |e| e,
+        .invalid => |msg| return invalid(msg),
+    };
 
     const from = parser.items(ss.fromClause);
     if (from.len == 0) {
         if (ss.sortClause != null or ss.limitOffset != null)
             return invalid("ORDER BY and OFFSET need a FROM");
-        return parseSelectRow(alloc, ss, limit);
+        return parseSelectRow(alloc, &params, ss, limit);
     }
-    var params = ParamTally{};
     const from_tree = switch (try parseFrom(alloc, &params, from)) {
         .from => |f| f,
         .invalid => |msg| return invalid(msg),
@@ -2202,6 +2187,26 @@ fn exprName(expr: Expr) ?String {
     };
 }
 
+const ParsedCount = union(enum) { expr: ?Expr, invalid: String };
+
+/// A LIMIT or OFFSET: absent, or a NULL constant (LIMIT ALL), is
+/// null; anything else is the expression as written, `$n` counted,
+/// for the executor to evaluate.
+fn parseCount(
+    alloc: std.mem.Allocator,
+    params: *ParamTally,
+    node: ?*c.Node,
+) parser.ParseError!ParsedCount {
+    if (node == null) return .{ .expr = null };
+    if (parser.cast(c.A_Const, node)) |ac| {
+        if (ac.isnull) return .{ .expr = null };
+    }
+    return switch (try parseExpr(alloc, params, node)) {
+        .expr => |e| .{ .expr = e },
+        .invalid => |msg| .{ .invalid = msg },
+    };
+}
+
 /// SELECT expr [AS name], ... with no FROM: one row, nothing read.
 /// The targets parse as a SELECT's (parseTargets); `*` has no table
 /// to expand and count(*) nothing to count, so both are refused, as
@@ -2209,15 +2214,15 @@ fn exprName(expr: Expr) ?String {
 /// target list and is refused.
 fn parseSelectRow(
     alloc: std.mem.Allocator,
+    params: *ParamTally,
     ss: *const c.SelectStmt,
-    limit: ?usize,
+    limit: ?Expr,
 ) parser.ParseError!Stmt {
     if (ss.valuesLists != null) return invalid("VALUES is not supported");
     if (ss.whereClause != null or ss.lockingClause != null)
         return invalid("WHERE and FOR UPDATE need a FROM");
     if (parser.items(ss.targetList).len == 0) return .unsupported;
-    var params = ParamTally{};
-    const parsed = try parseTargets(alloc, &params, ss.targetList, .select);
+    const parsed = try parseTargets(alloc, params, ss.targetList, .select);
     const targets = switch (parsed) {
         .projection => |projection| switch (projection) {
             .targets => |targets| targets,

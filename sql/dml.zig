@@ -220,13 +220,17 @@ pub fn explain(self: *Handler, state: *pgwire.ConnState, ex: _parse.Explain) !vo
         sel.order_by,
         self.portal.params,
     )) orelse return;
+    const counts = (try countsOrReply(self, state, arloc, .{
+        .limit = sel.limit,
+        .offset = sel.offset,
+    })) orelse return;
     var plan = (try planFor(self, state, arloc, scope, bound.from, sel.where, .{
         .read_ts = tx.read_ts,
         .keep_value = !is_count,
-        .limit = if (is_count) null else sel.limit,
+        .limit = if (is_count) null else counts.limit,
         .count_only = is_count,
         .order_by = keys,
-        .offset = if (is_count) 0 else sel.offset,
+        .offset = if (is_count) 0 else counts.offset,
     })) orelse return;
     defer plan.deinit();
 
@@ -296,13 +300,17 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
         sel.order_by,
         self.portal.params,
     )) orelse return;
+    const counts = (try countsOrReply(self, state, arloc, .{
+        .limit = sel.limit,
+        .offset = sel.offset,
+    })) orelse return;
     var plan = (try planFor(self, state, arloc, scope, bound.from, sel.where, .{
         .read_ts = tx.read_ts,
         .keep_value = !is_count,
-        .limit = if (is_count) null else sel.limit,
+        .limit = if (is_count) null else counts.limit,
         .count_only = is_count,
         .order_by = keys,
-        .offset = if (is_count) 0 else sel.offset,
+        .offset = if (is_count) 0 else counts.offset,
     })) orelse return;
     defer plan.deinit();
 
@@ -365,7 +373,7 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
         }
     }
     // count(*) is one row — which only LIMIT 0 or an OFFSET drops.
-    if (is_count and sel.offset == 0 and (sel.limit orelse 1) > 0)
+    if (is_count and counts.offset == 0 and (counts.limit orelse 1) > 0)
         try emitter.emitCount(count);
 
     if (suspended) return state.sendPortalSuspended();
@@ -1124,7 +1132,11 @@ pub fn selectRow(
         .{ .targets = sr.targets },
     ) orelse return;
     if (self.mode == .simple) try state.sendRowDescription(proj.fields);
-    const emit = (sr.limit orelse 1) > 0;
+    const counts = (try countsOrReply(self, state, arloc, .{
+        .limit = sr.limit,
+        .offset = null,
+    })) orelse return;
+    const emit = (counts.limit orelse 1) > 0;
     if (emit) {
         // Every cell first, then the frame: a target that fails to
         // compute (1/0) ends the result with the error and no row.
@@ -1319,6 +1331,93 @@ fn sendReturning(
         };
     }
     return false;
+}
+
+/// LIMIT and OFFSET as row counts; null when one was refused and the
+/// error sent.
+const Counts = struct { limit: ?usize, offset: usize };
+
+/// The statement's LIMIT and OFFSET evaluated: each an expression
+/// over literals and `$n` bound against no row and read as an int8,
+/// as Postgres types them, so `LIMIT $1` takes a parameter and
+/// `LIMIT 1 + 1` an expression. A NULL is no LIMIT and no OFFSET, as
+/// LIMIT ALL is; a negative count is refused with Postgres's code.
+fn countsOrReply(
+    self: *Handler,
+    state: *pgwire.ConnState,
+    arloc: std.mem.Allocator,
+    clauses: struct { limit: ?_parse.Expr, offset: ?_parse.Expr },
+) !?Counts {
+    const limit = (try countOrReply(
+        self,
+        state,
+        arloc,
+        clauses.limit,
+        .limit,
+    )) orelse return null;
+    const offset = (try countOrReply(
+        self,
+        state,
+        arloc,
+        clauses.offset,
+        .offset,
+    )) orelse return null;
+    return .{ .limit = limit, .offset = offset orelse 0 };
+}
+
+const Clause = enum { limit, offset };
+
+/// A row count, or no count: an absent clause, LIMIT ALL or a NULL.
+const Count = ?usize;
+const no_count: Count = null;
+
+/// One clause's count; null when refused and replied.
+fn countOrReply(
+    self: *Handler,
+    state: *pgwire.ConnState,
+    arloc: std.mem.Allocator,
+    expr: ?_parse.Expr,
+    clause: Clause,
+) !?Count {
+    const e = expr orelse return no_count;
+    // Bound as a SELECT's target is, then cast to the int8 the clause
+    // is typed as: a `$n` arrives as text and reads as one, a float
+    // literal rounds, as Postgres does.
+    const col = try arloc.create(_table.Column);
+    col.* = .{
+        .column_id = std.math.maxInt(u32),
+        .pos = std.math.maxInt(usize),
+        .name = @tagName(clause),
+        .ty = .int8,
+        .pkey_position = null,
+    };
+    const params = self.portal.params;
+    const bound = _expr.bind(arloc, .{}, e, null, params, null) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        try _expr.replyBindErr(state, arloc, err, null);
+        return null;
+    };
+
+    const cast: _expr.Node = .{ .cast = .{ .node = bound, .col = col } };
+    const v = cast.cell(.{ .scratch = arloc }) catch |err| {
+        try replyEmitErr(state, err);
+        return null;
+    };
+
+    if (v == .null_value) return no_count;
+    const n = v.int8;
+    if (n < 0) {
+        const code = pgwire.sqlstate;
+        try replyErrorCode(state, switch (clause) {
+            .limit => code.invalid_row_count_in_limit_clause,
+            .offset => code.invalid_row_count_in_result_offset_clause,
+        }, switch (clause) {
+            .limit => "LIMIT must not be negative",
+            .offset => "OFFSET must not be negative",
+        });
+        return null;
+    }
+    return @as(Count, @intCast(n));
 }
 
 /// An emit failure: a target that could not compute is replied (the

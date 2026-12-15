@@ -453,6 +453,9 @@ expect "ORDER BY DESC LIMIT across batches" "5000" \
     v "SELECT id FROM big ORDER BY id DESC LIMIT 1;"
 expect "OFFSET past a batch" "(3500 rows)" q "SELECT id FROM big OFFSET 1500;"
 expect "LIMIT with OFFSET" "1501" v "SELECT id FROM big LIMIT 1 OFFSET 1500;"
+expect "LIMIT an expression" "(2 rows)" q "SELECT id FROM big LIMIT 1 + 1;"
+expect "LIMIT a float rounds" "(2 rows)" q "SELECT id FROM big LIMIT 1.5;"
+expect "negative OFFSET rejected" "negative" q "SELECT id FROM big OFFSET -1;"
 
 # --- ORDER BY: keys, directions, NULLs, OFFSET -------------------------
 # The ids in result order, one line: "3 1 4 2 ".
@@ -1067,6 +1070,15 @@ expect "extended SELECT of a param expression" "43" \
 expect "extended SELECT of a text param" "hi_there" \
     x 'SELECT $1 || $2 \bind hi _there \g'
 expect "extended cast of a param" "42" x 'SELECT $1::int8 + 1 \bind 41 \g'
+expect "LIMIT a parameter" "(1 row)" \
+    xq 'SELECT id FROM pt ORDER BY id LIMIT $1 \bind 1 \g'
+expect "OFFSET a parameter" "2" \
+    x 'SELECT id FROM pt ORDER BY id LIMIT $1 OFFSET $2 \bind 1 1 \g'
+expect "LIMIT a negative parameter" "negative" \
+    xq 'SELECT id FROM pt LIMIT $1 \bind -1 \g'
+expect "LIMIT a parameter that is no number" "invalid input" \
+    xq 'SELECT id FROM pt LIMIT $1 \bind abc \g'
+expect "SELECT 1 LIMIT a parameter" "(0 rows)" xq 'SELECT 1 LIMIT $1 \bind 0 \g'
 expect "extended SET" "SET" xq 'SET application_name = e2e \bind \g'
 expect "extended UPDATE, param under an operator" "UPDATE 1" \
     xq 'UPDATE pt SET n = n + $1 WHERE name = $2 \bind 5 a \g'
