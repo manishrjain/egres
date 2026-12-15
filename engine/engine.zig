@@ -569,7 +569,9 @@ pub const Engine = struct {
     }
 
     /// After `stop`, when `start` ran. The forest, the node and the raft
-    /// log close here too, in that order.
+    /// log close here too, in that order. The log's writer is joined
+    /// before the node: a write it was in the middle of ends with a
+    /// call into the node.
     pub fn deinit(self: *Engine) void {
         self.mqueue.deinit();
         self.bg.deinit();
@@ -577,6 +579,7 @@ pub const Engine = struct {
 
         self.forest.close();
         log.info("deinit: forest done", .{});
+        self.wal.stopWriter();
         self.node.deinit();
         log.info("deinit: node done", .{});
         self.wal.deinit();

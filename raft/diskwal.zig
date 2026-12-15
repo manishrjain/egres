@@ -937,6 +937,13 @@ pub const DiskWAL = struct {
         self.wal_store.buf.on_failed = hook;
     }
 
+    /// Joins the writer fiber: once this returns no hook is called
+    /// again. Before the hooks' `ctx` is freed; `deinit` repeats it
+    /// without effect.
+    pub fn stopWriter(self: *DiskWAL) void {
+        self.wal_store.buf.stop();
+    }
+
     pub fn openPath(
         path: String,
         allocator: std.mem.Allocator,

@@ -1227,6 +1227,12 @@ pub fn main(init: std.process.Init) !void {
 
     var args = try parseArgs(alloc);
     args.parallel = resolveParallel(args.parallel);
+    // Under a seed the test workers are fibers of the simulated
+    // runtime, in every pick its scheduler makes: their count must
+    // come from nothing but the seed, or a box with other cores
+    // replays another schedule. One is enough: two sim tests in a
+    // process would share the simulated network.
+    if (args.sim_seed != null) args.parallel = 1;
 
     var stderr_buf: [4096]u8 = undefined;
     var stderr_w = std.Io.File.stderr().writer(ioOf(), &stderr_buf);
