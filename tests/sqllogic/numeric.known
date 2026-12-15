@@ -47,9 +47,6 @@ skip	pg/numeric.sql:690	WITH v(x) AS	42P01 table does not exist
 skip	pg/numeric.sql:698	WITH v(x) AS	42P01 table does not exist
 skip	pg/numeric.sql:710	WITH v(x) AS	0A000 column aliases in FROM are not supported
 skip	pg/numeric.sql:724	WITH v(x) AS	0A000 column aliases in FROM are not supported
-skip	pg/numeric.sql:754	SELECT AVG(val) FROM num_data	0A000 only count(*) is supported among aggregates
-skip	pg/numeric.sql:755	SELECT MAX(val) FROM num_data	0A000 only count(*) is supported among aggregates
-skip	pg/numeric.sql:756	SELECT MIN(val) FROM num_data	0A000 only count(*) is supported among aggregates
 skip	pg/numeric.sql:757	SELECT STDDEV(val) FROM num_data	0A000 function stddev() is not supported
 skip	pg/numeric.sql:758	SELECT VARIANCE(val) FROM num_data	0A000 function variance() is not supported
 skip	pg/numeric.sql:827	SELECT i as pow,	0A000 only tables are supported in FROM

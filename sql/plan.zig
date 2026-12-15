@@ -9,6 +9,7 @@
 const std = @import("std");
 const zdb = @import("zdb");
 
+const _aggregate = @import("aggregate.zig");
 const _exec = @import("exec.zig");
 const _key = @import("key.zig");
 const _parse = @import("parse.zig");
@@ -76,6 +77,10 @@ pub const Options = struct {
     /// OFFSET: rows dropped before the first one produced, after the
     /// ordering.
     offset: usize = 0,
+    /// The statement's aggregates, when it has them: an Aggregate node
+    /// folds the tree's rows into one, and LIMIT and OFFSET apply to
+    /// that one above it.
+    aggregate: ?_aggregate.Aggregation = null,
 };
 
 pub const Plan = struct {
@@ -118,6 +123,16 @@ pub fn plan(
             .keys = opts.order_by,
             .max_rows = if (opts.limit) |limit| limit +| opts.offset else null,
         } };
+    }
+    if (opts.aggregate) |agg| {
+        const node = try arloc.create(RowNode);
+        node.* = .{ .aggregate = .{
+            .child = child,
+            .scope = scope,
+            .accs = agg.accs,
+            .out = agg.out,
+        } };
+        child = node;
     }
     const root = try arloc.create(RowNode);
     root.* = .{ .materialize = .{

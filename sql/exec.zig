@@ -15,6 +15,7 @@ const zdb = @import("zdb");
 
 const _expr = @import("expr.zig");
 const _key = @import("key.zig");
+const _aggregate = @import("aggregate.zig");
 const _memtable = @import("memtable.zig");
 const _pred = @import("pred.zig");
 const _table = @import("table.zig");
@@ -557,6 +558,7 @@ pub const RowNode = union(enum) {
     index_join: IndexJoin,
     filter: Filter,
     sort: Sort,
+    aggregate: Aggregate,
     materialize: Materialize,
 
     // Explicit error set: Filter and Materialize recurse into RowNode.next,
@@ -569,6 +571,7 @@ pub const RowNode = union(enum) {
             .index_join => |*n| n.next(ctx, b),
             .filter => |*n| n.next(ctx, b),
             .sort => |*n| n.next(ctx, b),
+            .aggregate => |*n| n.next(ctx, b),
             .materialize => |*n| n.next(ctx, b),
         };
     }
@@ -584,6 +587,7 @@ pub const RowNode = union(enum) {
             .index_join => |*n| n.deinit(),
             .filter => |*n| n.child.deinit(),
             .sort => |*n| n.deinit(),
+            .aggregate => |*n| n.child.deinit(),
             .materialize => |*n| n.child.deinit(),
         }
     }
@@ -1456,6 +1460,62 @@ fn orderCell(key: SortKey, x: Value, y: Value) std.math.Order {
     const ord = _expr.compare(x, y);
     return if (key.desc) ord.invert() else ord;
 }
+
+/// Every row of the child folded into one row of aggregates. The
+/// child's rows have the FROM's shape and are read under `scope`, in
+/// a context and batch of this node's own; the row it hands up is
+/// `out`'s, the one source of the context it is given. LIMIT and
+/// OFFSET sit above it and so apply to that row, as in Postgres.
+pub const Aggregate = struct {
+    child: *RowNode,
+    scope: Scope,
+    accs: []_aggregate.Accum,
+    out: *_memtable.MemTable,
+    done: bool = false,
+
+    pub fn next(self: *Aggregate, ctx: *ExecCtx, b: *Batch) anyerror!bool {
+        _ = ctx.scratch.reset(.retain_capacity);
+        try b.reset(ctx.width());
+        if (self.done) return false;
+
+        self.done = true;
+        var child_ctx = ExecCtx{
+            .arloc = ctx.arloc,
+            .scratch = .init(ctx.tx.allocator),
+            .tx = ctx.tx,
+            .tbl = self.scope.sources[0].table,
+            .scope = self.scope,
+            .lock = false,
+        };
+        defer child_ctx.deinit();
+
+        var batch = try Batch.init(ctx.tx.allocator);
+        defer batch.deinit();
+
+        while (try self.child.next(&child_ctx, &batch)) {
+            // count(*) alone leaves its rows in `counted` and hands
+            // none over (plan.Options.count_only); every other
+            // aggregate reads its argument off each row.
+            const n = batch.sel.count() + batch.counted;
+            for (self.accs) |*acc| if (acc.arg == null) acc.addRows(n);
+            var rows = batch.selected();
+            while (rows.next()) |items| {
+                const row = child_ctx.row(items);
+                for (self.accs) |*acc| {
+                    if (acc.arg != null) try acc.add(ctx.arloc, row);
+                }
+            }
+        }
+
+        const cells = try ctx.arloc.alloc(Value, self.accs.len);
+        for (self.accs, cells) |*acc, *cell| cell.* = try acc.result(ctx.arloc);
+        try self.out.append(cells);
+
+        const placed = try b.append(&self.out.rows.items[0], .borrow, 0);
+        std.debug.assert(placed);
+        return true;
+    }
+};
 
 /// The root of every plan. Bounds the result (LIMIT) and, when the
 /// statement locks (ctx.lock), gathers and locks every row before the

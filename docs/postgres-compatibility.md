@@ -12,7 +12,7 @@ This page is generated and maintained with AI, read from the Egres source at eac
 :::
 
 :::note[What a "not yet" looks like to a client]
-A statement Egres recognises but does not run yet returns a Postgres error with SQLSTATE `0A000` (feature not supported) and a one-line reason, such as `only count(*) is supported in SELECT`. A statement kind it does not recognise returns `unsupported statement`, also `0A000`. Syntax errors return `42601`.
+A statement Egres recognises but does not run yet returns a Postgres error with SQLSTATE `0A000` (feature not supported) and a one-line reason, such as `GROUP BY / DISTINCT / HAVING are not supported`. A statement kind it does not recognise returns `unsupported statement`, also `0A000`. Syntax errors return `42601`.
 :::
 
 ## Protocol and clients
@@ -85,7 +85,7 @@ The default SQL port is `3210`. The database `egres` exists from the first boot,
 The shape a `SELECT` takes today:
 
 ```sql
-SELECT expression [AS name], ... | * | count(*)
+SELECT expression [AS name], ... | * | aggregate(expression), ...
 FROM one_table
 [WHERE predicate]
 [FOR UPDATE]
@@ -97,13 +97,13 @@ FROM one_table
 | `SELECT 1`, expressions with no `FROM` | Yes | One row; a pool's connection check. Literals, parameters, arithmetic, `\|\|` and the supported functions; aliases allowed. |
 | Column references and `*` in the target list | Yes | The `egid` column can be selected by name. |
 | Expressions in the target list, with `AS` | Yes | Arithmetic, `\|\|` and the [supported functions](#functions-and-operators) over the row's columns, literals and parameters. Without an alias the name is the column's, the function's, or `?column?`. |
-| `count(*)` | Yes | Alone in the target list. |
+| `count(*)`, `count(expression)`, `sum`, `min`, `max`, `avg` | Yes | Without `GROUP BY`: one row over every row the `FROM` and `WHERE` yield, under a `LIMIT 0` or an `OFFSET` none. Aggregates and plain targets do not mix (no `GROUP BY` yet). `count(*)` alone reads no row bytes. Types as in Postgres: `count` is `int8`; `sum` of `int2` or `int4` is `int8`, of `int8` `numeric`, of a float or `numeric` its own type; `avg` of an integer or `numeric` is `numeric`, of a float `float8`; `min` and `max` keep the argument's type, any type that compares. Not yet: `DISTINCT`, `FILTER`, an aggregate inside an expression, `array_agg`, `string_agg`. |
 | Casts: `expr::type`, `CAST(expr AS type)`, `type 'literal'` | Yes | To any supported column type. A literal is read as the type, as it would be for a column of that type (`'0x10'::int4`, `'NaN'::float8`); a numeric literal rounds into an integer. An expression converts between numbers and strings at eval. Against a bare column in a WHERE, a cast literal takes the column's type, as a bare literal does. |
-| Other aggregates, `CASE`, subqueries in the target list | Not&nbsp;yet | |
+| `CASE`, subqueries in the target list | Not&nbsp;yet | |
 | One table in `FROM`, named directly | Yes | |
 | `JOIN`, subqueries, `VALUES` in `FROM`, table aliases | Not&nbsp;yet | |
 | `WHERE` | Partial | See below. |
-| `FOR UPDATE` | Yes | Locks every matching row for the rest of the transaction. Not with `count(*)`. |
+| `FOR UPDATE` | Yes | Locks every matching row for the rest of the transaction. Not with an aggregate. |
 | `FOR SHARE`, `NOWAIT`, `SKIP LOCKED`, `FOR UPDATE OF` | Not&nbsp;yet | |
 | `LIMIT count`, `OFFSET count`, `LIMIT ALL` | Yes | Applied after `ORDER BY`. The count is a literal, a parameter (`LIMIT $1`) or an expression over them, read as an `int8`; `NULL` means no limit. A negative count is `2201W` or `2201X`. |
 | `ORDER BY` | Yes | Any target expression, an ordinal, or an output name, each `ASC` or `DESC` with `NULLS FIRST` or `NULLS LAST`; the defaults are Postgres's. One key on an indexed column, `ASC` (NULLs last) or `DESC` (NULLs first), with the `WHERE` on that column or absent, is read from the index in order with no sort; everything else sorts the matched rows in memory: with a `LIMIT` it holds only the `LIMIT` plus `OFFSET` rows that come first, and without one a sort larger than the statement memory pool is refused with `53200`. |
@@ -200,7 +200,7 @@ Assignments in `SET` follow Postgres: any integer into any numeric column with a
 
 | Feature | Status | Notes |
 |---|---|---|
-| `count(*)` | Yes | Alone in the target list. |
+| `count`, `sum`, `min`, `max`, `avg` | Yes | See [Queries](#queries). |
 | `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP` | Partial | In `INSERT ... VALUES`, into a `timestamp` or `timestamptz` column; the transaction's start time, as in Postgres. In `WHERE` or `SET`: not yet. |
 | `+`, `-`, `*`, `/`, `%`, `^` on numeric types, unary minus | Yes | In `SELECT` targets, `WHERE` and `UPDATE ... SET`, over literals, parameters and columns of the same row. A `numeric` with an integer stays exact, with a float becomes `float8`; `numeric` division keeps 16 fractional digits or the dividend's scale, whichever is more. A literal with a decimal point or an exponent is `numeric`, as in Postgres, so `0.1 + 0.2` is exactly `0.3`. |
 | `\|\|` on strings | Yes | In `SELECT` targets, `WHERE` and `UPDATE ... SET`. |

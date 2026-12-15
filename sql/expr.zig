@@ -284,6 +284,8 @@ pub const Node = union(enum) {
 
 pub const BindError = error{
     UndefinedColumn,
+    /// An aggregate over a type it has no form for, sum(text).
+    NoSuchAggregate,
     AmbiguousColumn,
     UndefinedTable,
     InvalidValue,
@@ -725,6 +727,11 @@ pub fn replyBindErr(
             code.undefined_function,
             "operator does not exist for these operand types",
         ),
+        error.NoSuchAggregate => try replyErrorCode(
+            state,
+            code.undefined_function,
+            "aggregate function does not exist for this argument type",
+        ),
         error.CannotCast => try replyErrorCode(
             state,
             code.cannot_coerce,
@@ -801,7 +808,7 @@ pub const Scalar = union(enum) {
 /// A cell as an operand; null for SQL NULL and for a cell of a kind
 /// no operator or function takes (a date, a uuid), which bind keeps
 /// away from them.
-fn scalarOf(v: Value) ?Scalar {
+pub fn scalarOf(v: Value) ?Scalar {
     return switch (v) {
         inline .int2, .int4, .int8, .uint2, .uint4, .uint8 => |n| .{ .int = n },
         inline .float4, .float8 => |f| .{ .float = f },
@@ -838,6 +845,15 @@ pub fn orderScalars(x: Scalar, y: Scalar) std.math.Order {
         return _value.orderFloats(toFloat(x), toFloat(y));
     if (x == .int and y == .int) return std.math.order(x.int, y.int);
     return Numeric.order(toNumeric(x), toNumeric(y));
+}
+
+/// `lhs + rhs` for two numbers: what sum and avg accumulate with.
+pub fn add(
+    arloc: std.mem.Allocator,
+    lhs: Scalar,
+    rhs: Scalar,
+) EvalError!Scalar {
+    return applyOp(arloc, .add, lhs, rhs);
 }
 
 fn applyOp(
@@ -969,7 +985,7 @@ pub fn floatPow(x: f64, y: f64) EvalError!f64 {
 /// numeric rounded half away from zero first, as Postgres does; a
 /// float widened, or narrowed into a float4 (overflow →
 /// FloatOutOfRange); a numeric fitted to its precision and scale.
-fn coerceScalar(
+pub fn coerceScalar(
     arloc: std.mem.Allocator,
     s: Scalar,
     target: *const Column,

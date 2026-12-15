@@ -27,6 +27,7 @@ const _plan = @import("plan.zig");
 const _pred = @import("pred.zig");
 const _row = @import("row.zig");
 const _schema = @import("schema.zig");
+const _aggregate = @import("aggregate.zig");
 const _scope = @import("scope.zig");
 const _stats = @import("stats.zig");
 const _table = @import("table.zig");
@@ -224,7 +225,6 @@ fn queryChanges(
     )) orelse return null;
     defer query.deinit();
 
-    const scope = query.scope;
     const proj = query.proj;
     if (proj.outs.len != target_cols.len) {
         const msg = if (proj.outs.len > target_cols.len)
@@ -242,7 +242,7 @@ fn queryChanges(
     var changes: std.ArrayList(Change) = .empty;
     while (true) {
         const valid = query.plan.root.next(&ctx, batch) catch |err| {
-            const name = scope.sources[0].table.name;
+            const name = query.from.sources[0].table.name;
             try replyRunErr(state, "insert from", name, err);
             return null;
         };
@@ -273,7 +273,7 @@ fn queryChanges(
                     try replyCoerceErr(state, arloc, &col, err);
                     return null;
                 };
-                cells[col.pos] = try dupeValue(arloc, fitted);
+                cells[col.pos] = try fitted.dupe(arloc);
             }
             for (tbl.columns) |*col| {
                 if (cells[col.pos] == .null_value and col.not_null) {
@@ -303,17 +303,18 @@ pub fn explain(self: *Handler, state: *pgwire.ConnState, ex: _parse.Explain) !vo
     var query = (try bindQuery(self, state, arloc, ns, &sel)) orelse return;
     defer query.deinit();
 
-    // Each source's statistics, by slot; null for a table without any.
-    const scope = query.scope;
-    const stats = try arloc.alloc(?_stats.TableStats, scope.sources.len);
-    for (scope.sources, stats) |src, *st| {
+    // Each FROM source's statistics, by slot; null for a table without
+    // any.
+    const from = query.from;
+    const stats = try arloc.alloc(?_stats.TableStats, from.sources.len);
+    for (from.sources, stats) |src, *st| {
         // A memory table has none: its rows are counted in the plan.
         st.* = if (src.mem != null)
             null
         else
             try _stats.tableStats(arloc, query.tx.forest, src.table.key);
     }
-    const lines = try _explain.render(arloc, scope, &query.plan, stats);
+    const lines = try _explain.render(arloc, query.out, &query.plan, stats);
 
     if (self.mode == .simple) try describeExplain(state);
     for (lines) |line| {
@@ -340,10 +341,8 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
     var query = (try bindQuery(self, state, arloc, ns, &sel)) orelse return;
     defer query.deinit();
 
-    const scope = query.scope;
+    const scope = query.out;
     const proj = query.proj;
-    const is_count = query.is_count;
-    const counts = query.counts;
     var emitter = RowEmitter{
         .state = state,
         .scope = scope,
@@ -353,14 +352,13 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
     };
     defer emitter.scratch.deinit();
 
-    // One loop for both kinds of plan. Plain SELECT streams each fill
+    // One loop for every kind of plan. Plain SELECT streams each fill
     // to the wire; under FOR UPDATE the root's first `next` gathers
     // every match (values included) and locks every one — none
     // committed above read_ts (that lockRows would have bumped →
     // restarted), so the rows it then serves are the newest versions,
-    // frozen by our locks.
-    // count(*) counts every match and keeps no row bytes; its LIMIT
-    // bounds the one output row, not the rows counted.
+    // frozen by our locks. An aggregated SELECT's one row arrives
+    // from its Aggregate node like any other.
     var ctx = query.execCtx(arloc, sel.for_update);
     defer ctx.deinit();
     const batch = try self.batch();
@@ -378,7 +376,6 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
     // completes normally — a driver that asks for one row of a
     // statement it expects no rows from gets its CommandComplete.
     var first = true;
-    var count: u64 = 0;
     var suspended = false;
     outer: while (true) {
         // An executor error is a read failure — replied; an emit
@@ -387,7 +384,7 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
             return replyRunErr(
                 state,
                 "select from",
-                scope.sources[0].table.name,
+                query.from.sources[0].table.name,
                 err,
             );
         if (first) {
@@ -397,10 +394,6 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
         // An invalid batch is an empty one (RowNode.next): nothing to
         // count or emit, and the plan is exhausted.
         if (!valid) break;
-        if (is_count) {
-            count += batch.sel.count() + batch.counted;
-            continue;
-        }
         var it = batch.selected();
         while (it.next()) |row| {
             if (emitter.full()) {
@@ -412,10 +405,6 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
             emitter.emit(row) catch |err| return replyEmitErr(state, err);
         }
     }
-    // count(*) is one row — which only LIMIT 0 or an OFFSET drops.
-    if (is_count and counts.offset == 0 and (counts.limit orelse 1) > 0)
-        try emitter.emitCount(count);
-
     if (suspended) return state.sendPortalSuspended();
     try state.sendCommandComplete(try std.fmt.allocPrint(arloc, "SELECT {d}", .{emitter.count}));
 }
@@ -1217,12 +1206,18 @@ pub fn describeSelectRow(
 
 /// What a statement that returns rows sends, SELECT's targets or a
 /// RETURNING list, resolved against its table: the expressions and
-/// their wire descriptions, one per target. count(*) has no
-/// expression — one int8 field.
+/// their wire descriptions, one per target. An aggregated SELECT's
+/// expressions are the columns of its aggregates' output table.
 const Outputs = struct {
     /// The output expressions; egid is a column like any other.
     outs: []const *const Node,
     fields: []pgwire.FieldDescription,
+    /// The rows the expressions read: the FROM, or under aggregates
+    /// the one-source scope over their output table.
+    out: Scope,
+    /// The aggregates, when the statement has them, for the planner
+    /// to place (aggregate.zig).
+    aggregation: ?_aggregate.Aggregation = null,
 };
 
 /// Bind a projection, SELECT's or RETURNING's: `*` is the user
@@ -1254,17 +1249,42 @@ fn projectionOf(
             );
             try names.append(arloc, t.name);
         },
-        .count_star => {},
+        // Aggregates: the outputs are the columns of the table their
+        // one row is written to (aggregate.bind).
+        .aggregates => |aggs| {
+            const agg = try _aggregate.bind(arloc, scope, aggs, params);
+            const sources = try arloc.alloc(_scope.Source, 1);
+            sources[0] = agg.out.source("aggregate", 0);
+            for (agg.out.tbl.columns) |*c| {
+                const node = try arloc.create(Node);
+                node.* = .{ .column = .{ .slot = 0, .col = c } };
+                try outs.append(arloc, node);
+                try names.append(arloc, c.name);
+            }
+            return .{
+                .outs = outs.items,
+                .fields = try fieldsOf(arloc, outs.items, names.items),
+                .out = .{ .sources = sources },
+                .aggregation = agg,
+            };
+        },
     }
 
-    const is_count = projection == .count_star;
-    const fields = try arloc.alloc(
-        pgwire.FieldDescription,
-        if (is_count) 1 else outs.items.len,
-    );
-    if (is_count) {
-        fields[0] = .{ .name = "count", .type_oid = pgwire.oid.int8 };
-    } else for (outs.items, names.items, fields) |node, name, *fd| {
+    return .{
+        .outs = outs.items,
+        .fields = try fieldsOf(arloc, outs.items, names.items),
+        .out = scope,
+    };
+}
+
+/// The wire description of each output, under its name.
+fn fieldsOf(
+    arloc: std.mem.Allocator,
+    outs: []const *const Node,
+    names: []const String,
+) ![]pgwire.FieldDescription {
+    const fields = try arloc.alloc(pgwire.FieldDescription, outs.len);
+    for (outs, names, fields) |node, name, *fd| {
         // A NULL-only target has no type; text is what Postgres
         // advertises for an unknown.
         const col = node.formatColumn();
@@ -1277,7 +1297,7 @@ fn projectionOf(
             .wirefmt = .text,
         };
     }
-    return .{ .outs = outs.items, .fields = fields };
+    return fields;
 }
 
 /// projectionOf over the statement in flight, with the reply and the
@@ -1526,15 +1546,6 @@ pub const RowEmitter = struct {
         try dw.finish();
         self.count += 1;
     }
-
-    /// count(*)'s one output row: the int8 cell.
-    pub fn emitCount(self: *RowEmitter, count: u64) !void {
-        var dw = try self.state.beginDataRow(1);
-        const v: _value.Value = .{ .int8 = @intCast(count) };
-        try writeCell(&dw, self.proj.fields[0].wirefmt, null, v);
-        try dw.finish();
-        self.count += 1;
-    }
 };
 
 /// One DataRow column: NULL out of band, else the cell in the field's
@@ -1586,12 +1597,13 @@ fn bumpToIndexes(
 /// own thing with the rows.
 const Query = struct {
     tx: *_txn.Txn,
-    scope: Scope,
+    /// The FROM, which the plan's sources and WHERE read.
+    from: Scope,
+    /// The rows the plan hands up, which the outputs read: the FROM, or
+    /// under aggregates the one-source scope over their output table.
+    out: Scope,
     proj: Outputs,
     counts: Counts,
-    /// count(*) alone: the plan counts and keeps no row bytes, and
-    /// LIMIT and OFFSET apply to the one output row, not the count.
-    is_count: bool,
     plan: _plan.Plan,
 
     fn deinit(self: *Query) void {
@@ -1608,8 +1620,8 @@ const Query = struct {
             .arloc = arloc,
             .scratch = .init(self.tx.allocator),
             .tx = self.tx,
-            .tbl = self.scope.sources[0].table,
-            .scope = self.scope,
+            .tbl = self.out.sources[0].table,
+            .scope = self.out,
             .lock = lock,
         };
     }
@@ -1628,19 +1640,18 @@ fn bindQuery(
     const bound = (try fromOrReply(self, state, arloc, ns, &sel.from)) orelse
         return null;
 
-    const scope = bound.scope;
-    const is_count = sel.projection == .count_star;
+    const from = bound.scope;
     const proj = (try projectionOrReply(
         self,
         state,
         arloc,
-        scope,
+        from,
         sel.projection,
     )) orelse return null;
     const keys = (try sortKeysOrReply(
         state,
         arloc,
-        scope,
+        from,
         sel.order_by,
         self.portal.params,
     )) orelse return null;
@@ -1648,28 +1659,31 @@ fn bindQuery(
         .limit = sel.limit,
         .offset = sel.offset,
     })) orelse return null;
+    // count(*) alone counts without reading (plan.Options.count_only).
+    const count_only = sel.projection.countOnly();
     const plan = (try planFor(
         self,
         state,
         arloc,
-        scope,
+        from,
         bound.from,
         sel.where,
         .{
             .read_ts = bound.tx.read_ts,
-            .keep_value = !is_count,
-            .limit = if (is_count) null else counts.limit,
-            .count_only = is_count,
+            .keep_value = !count_only,
+            .limit = counts.limit,
+            .count_only = count_only,
             .order_by = keys,
-            .offset = if (is_count) 0 else counts.offset,
+            .offset = counts.offset,
+            .aggregate = proj.aggregation,
         },
     )) orelse return null;
     return .{
         .tx = bound.tx,
-        .scope = scope,
+        .from = from,
+        .out = proj.out,
         .proj = proj,
         .counts = counts,
-        .is_count = is_count,
         .plan = plan,
     };
 }
@@ -1904,16 +1918,6 @@ fn coerceLiteral(
 
         try replyCoerceErr(state, a, &col, err);
         return null;
-    };
-}
-
-/// A cell that outlives the batch it came from: text and bytea
-/// borrow the row's bytes, so they are copied; the rest are values.
-fn dupeValue(arloc: std.mem.Allocator, v: _value.Value) !_value.Value {
-    return switch (v) {
-        .text => |s| .{ .text = try arloc.dupe(u8, s) },
-        .bytea => |s| .{ .bytea = try arloc.dupe(u8, s) },
-        else => v,
     };
 }
 

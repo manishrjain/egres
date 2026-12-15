@@ -1539,3 +1539,72 @@ test "sql.exec: a memory scan takes a predicate and a LIMIT as a scan does" {
     // The LIMIT is met: the root stops without pulling the third row.
     try testing.expect(!try plan.root.next(&ctx, &batch));
 }
+
+test "sql.exec: an Aggregate folds every row into one row of its output table" {
+    var fx = try Fixture.setup(alternatingRows);
+    defer fx.teardown();
+    var tx = fx.txn();
+    defer tx.deinit();
+    const arloc = fx.arena.allocator();
+    // The FROM: t, which the arguments read against.
+    var from_ctx = fx.ctx(&tx, false);
+    defer from_ctx.deinit();
+    const from = from_ctx.scope;
+
+    const a_node = try arloc.create(sql.expr.Node);
+    a_node.* = .{ .column = .{ .slot = 0, .col = fx.col("a") } };
+    const b_node = try arloc.create(sql.expr.Node);
+    b_node.* = .{ .column = .{ .slot = 0, .col = fx.col("b") } };
+    const accs = try arloc.alloc(sql.aggregate.Accum, 5);
+    accs[0] = .{ .func = .count, .arg = null, .ty = .int8 };
+    accs[1] = .{ .func = .sum, .arg = a_node, .ty = .int8 };
+    accs[2] = .{ .func = .max, .arg = a_node, .ty = .int4 };
+    accs[3] = .{ .func = .min, .arg = b_node, .ty = .text };
+    accs[4] = .{ .func = .count, .arg = b_node, .ty = .int8 };
+    const out = try sql.memtable.MemTable.init(arloc, ns, "aggregate", &.{
+        .{ .name = "count", .ty = .int8 },
+        .{ .name = "sum", .ty = .int8 },
+        .{ .name = "max", .ty = .int4 },
+        .{ .name = "min", .ty = .text },
+        .{ .name = "count_b", .ty = .int8 },
+    });
+    // The statement's context reads the output table: the node gives
+    // its child one over the FROM.
+    var out_sources = [_]sql.scope.Source{out.source("aggregate", 0)};
+    var ctx = exec.ExecCtx{
+        .arloc = arloc,
+        .scratch = .init(arloc),
+        .tx = &tx,
+        .tbl = &out.tbl,
+        .scope = .{ .sources = &out_sources },
+        .lock = false,
+    };
+    defer ctx.deinit();
+    var plan = try sql.plan.plan(arloc, from, &.{ .source = 0 }, null, .{
+        .read_ts = read_ts,
+        .aggregate = .{ .accs = accs, .out = out },
+    });
+    defer plan.deinit();
+    try testing.expect(plan.root.materialize.child.* == .aggregate);
+
+    var batch = try Batch.init(testing.allocator);
+    defer batch.deinit();
+    try testing.expect(try plan.root.next(&ctx, &batch));
+    try testing.expectEqual(1, batch.sel.count());
+    var it = batch.selected();
+    const folded = ctx.row(it.next().?);
+    const at = struct {
+        fn cell(r: sql.expr.Row, tbl: *const Table, name: String) Value {
+            return r.cell(.{ .slot = 0, .col = tbl.column(name).? });
+        }
+    }.cell;
+    // 2500 rows, a = 1..2500, b = "x" or "y".
+    const tbl = &out.tbl;
+    try testing.expectEqual(Value{ .int8 = 2500 }, at(folded, tbl, "count"));
+    try testing.expectEqual(Value{ .int8 = 3126250 }, at(folded, tbl, "sum"));
+    try testing.expectEqual(Value{ .int4 = 2500 }, at(folded, tbl, "max"));
+    try testing.expectEqualStrings("x", at(folded, tbl, "min").text);
+    try testing.expectEqual(Value{ .int8 = 2500 }, at(folded, tbl, "count_b"));
+    // One row is all there is.
+    try testing.expect(!try plan.root.next(&ctx, &batch));
+}

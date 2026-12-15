@@ -173,13 +173,37 @@ pub const OnConflict = struct {
 };
 
 /// What a SELECT projects: `*` (all live columns), a named list (which
-/// may include the `egid` pseudo-column), or `count(*)` — one int8 cell,
-/// the number of rows the plan yields. Names are borrowed.
+/// may include the `egid` pseudo-column), or aggregates — one row over
+/// every row the plan yields. Names are borrowed.
 pub const Projection = union(enum) {
     star,
     targets: []Target,
-    count_star,
+    aggregates: []Aggregate,
+
+    /// Whether every aggregate is count(*): the rows are counted and
+    /// never read (plan.Options.count_only).
+    pub fn countOnly(self: Projection) bool {
+        const aggs = switch (self) {
+            .aggregates => |aggs| aggs,
+            else => return false,
+        };
+        for (aggs) |agg| {
+            if (agg.func != .count or agg.arg != null) return false;
+        }
+        return true;
+    }
 };
+
+/// One aggregate target: count(*) when `arg` is null, else the
+/// function over the expression's cell in each row. Its output name
+/// is the alias or the function's.
+pub const Aggregate = struct {
+    func: AggFunc,
+    arg: ?Expr,
+    name: String, // borrowed
+};
+
+pub const AggFunc = enum { count, sum, avg, min, max };
 
 /// One SELECT target: an expression over the row and its output name,
 /// the alias or what Postgres prints without one: a column's name, a
@@ -1754,10 +1778,10 @@ fn funcName(fc: *const c.FuncCall) ?String {
     return parser.str(s.sval);
 }
 
-/// SELECT [exprs|*|count(*)] FROM one_table [WHERE ...] [FOR UPDATE]
+/// SELECT [exprs|*|aggregates] FROM tables [WHERE ...] [FOR UPDATE]
 /// [ORDER BY ...] [LIMIT n] [OFFSET n], or expressions with no FROM
-/// (parseSelectRow). Joins, subqueries and GROUP BY / DISTINCT /
-/// HAVING are rejected.
+/// (parseSelectRow). Subqueries and GROUP BY / DISTINCT / HAVING are
+/// rejected.
 /// EXPLAIN [( option, ... )] SELECT: text format of a SELECT with a
 /// FROM. ANALYZE would run the statement, which nothing here does
 /// yet; COSTS, VERBOSE and the rest change nothing and are ignored.
@@ -1841,10 +1865,10 @@ fn parseSelect(
         .projection => |x| x,
         .stmt => |rejected| return rejected,
     };
-    const count_star = projection == .count_star;
+    const aggregated = projection == .aggregates;
     const locking = parser.items(ss.lockingClause);
-    if (count_star and locking.len > 0)
-        return invalid("FOR UPDATE is not allowed with count(*)");
+    if (aggregated and locking.len > 0)
+        return invalid("FOR UPDATE is not allowed with aggregate functions");
 
     var where: ?Where = null;
     if (ss.whereClause != null) switch (try parseWhere(
@@ -1875,8 +1899,9 @@ fn parseSelect(
 
     var order_by: []const OrderBy = &.{};
     if (ss.sortClause != null) {
-        if (count_star)
-            return invalid("ORDER BY is not allowed with count(*)");
+        if (aggregated)
+            return invalid("ORDER BY is not allowed with aggregate functions");
+
         order_by = switch (try parseOrderBy(
             alloc,
             &params,
@@ -2112,20 +2137,23 @@ fn parseTargets(
 ) parser.ParseError!ParsedTargets {
     const targets = parser.items(list);
     var star = false;
-    var count_star = false;
     var outs: std.ArrayList(Target) = .empty;
+    var aggs: std.ArrayList(Aggregate) = .empty;
     for (targets) |cell| {
         const rt = parser.cast(c.ResTarget, cell.ptr_value) orelse
             return .{ .stmt = .unsupported };
         if (parser.cast(c.FuncCall, rt.val)) |fc| {
-            if (isCountStar(fc) and clause == .select) {
-                count_star = true;
+            if (isAggregate(fc)) {
+                if (clause == .returning) return .{
+                    .stmt = invalid("aggregates are not allowed in RETURNING"),
+                };
+                const agg = switch (try parseAggregate(alloc, params, rt, fc)) {
+                    .aggregate => |agg| agg,
+                    .invalid => |msg| return .{ .stmt = .{ .invalid = msg } },
+                };
+                try aggs.append(alloc, agg);
                 continue;
             }
-            if (isAggregate(fc)) return .{ .stmt = invalid(switch (clause) {
-                .select => "only count(*) is supported among aggregates",
-                .returning => "aggregates are not allowed in RETURNING",
-            }) };
         }
         if (parser.cast(c.ColumnRef, rt.val)) |cr| {
             for (parser.items(cr.fields)) |f| {
@@ -2143,10 +2171,15 @@ fn parseTargets(
             .expr = expr,
         });
     }
-    if (count_star and targets.len != 1) return .{
-        .stmt = invalid("count(*) cannot be combined with other targets"),
+    // No GROUP BY yet: a row's column beside an aggregate has no row
+    // to come from, as Postgres says.
+    if (aggs.items.len > 0 and (star or outs.items.len > 0)) return .{
+        .stmt = invalid("column must appear in the GROUP BY clause or " ++
+            "be used in an aggregate function"),
     };
-    if (count_star) return .{ .projection = .count_star };
+    if (aggs.items.len > 0) return .{
+        .projection = .{ .aggregates = try aggs.toOwnedSlice(alloc) },
+    };
     if (star) return .{ .projection = .star };
     return .{ .projection = .{ .targets = try outs.toOwnedSlice(alloc) } };
 }
@@ -2283,7 +2316,7 @@ fn parseSelectRow(
             .star => return invalid(
                 "SELECT * with no tables specified is not valid",
             ),
-            .count_star => return invalid("count(*) needs a FROM"),
+            .aggregates => return invalid("an aggregate needs a FROM"),
         },
         .stmt => |rejected| return rejected,
     };
@@ -2304,11 +2337,54 @@ fn parseSet(vs: *const c.VariableSetStmt) Stmt {
 
 /// Whether a target's function call is exactly `count(*)`: no
 /// arguments, no DISTINCT, no FILTER, no OVER.
-fn isCountStar(fc: *const c.FuncCall) bool {
-    const name = funcName(fc) orelse return false;
-    return std.mem.eql(u8, name, "count") and fc.agg_star and
-        fc.args == null and !fc.agg_distinct and
-        fc.agg_filter == null and fc.over == null;
+const ParsedAggregate = union(enum) {
+    aggregate: Aggregate,
+    invalid: String,
+
+    fn reject(msg: String) ParsedAggregate {
+        return .{ .invalid = msg };
+    }
+};
+
+/// count(*), or one of count, sum, avg, min, max over one expression.
+/// DISTINCT, FILTER, ORDER BY inside the call and OVER are refused.
+fn parseAggregate(
+    alloc: std.mem.Allocator,
+    params: *ParamTally,
+    rt: *const c.ResTarget,
+    fc: *const c.FuncCall,
+) parser.ParseError!ParsedAggregate {
+    const reject = ParsedAggregate.reject;
+    if (fc.agg_distinct) return reject("DISTINCT aggregates are not supported");
+    if (fc.agg_filter != null) return reject("FILTER is not supported");
+    if (fc.over != null) return reject("window functions are not supported");
+    if (fc.agg_order != null)
+        return reject("ORDER BY in an aggregate is not supported");
+
+    const name = funcName(fc) orelse return reject("unsupported aggregate");
+    const func = std.meta.stringToEnum(AggFunc, name) orelse
+        return reject("unsupported aggregate");
+
+    const out_name: String = if (rt.name != null)
+        try dup(alloc, rt.name)
+    else
+        name;
+    if (fc.agg_star) {
+        if (func != .count) return reject("only count takes *");
+
+        return .{
+            .aggregate = .{ .func = .count, .arg = null, .name = out_name },
+        };
+    }
+    const args = parser.items(fc.args);
+    if (args.len != 1) return reject("an aggregate takes one argument");
+
+    const node = parser.asNode(args[0].ptr_value);
+    const arg = switch (try parseExpr(alloc, params, node)) {
+        .expr => |e| e,
+        .invalid => |msg| return .{ .invalid = msg },
+    };
+    return .{ .aggregate = .{ .func = func, .arg = arg, .name = out_name } };
 }
 
 /// Reject a recognized statement with a static client-facing reason —

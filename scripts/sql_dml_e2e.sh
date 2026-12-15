@@ -131,6 +131,9 @@ expect "a value the column cannot hold" "out of range" \
 q "CREATE TABLE nn2 (id int4 NOT NULL, s text);" >/dev/null
 expect "a NOT NULL violation from a query" "null value" \
     q "INSERT INTO nn2 (s) SELECT name FROM t;"
+expect "an aggregate in INSERT ... SELECT" "INSERT 0 1" \
+    q "INSERT INTO cp (id) SELECT count(*) FROM t;"
+expect "eleven rows now" "11" v "SELECT count(*) FROM cp;"
 expect "DROP TABLE cp" "DROP TABLE" q "DROP TABLE cp;"
 q "DROP TABLE nn2;" >/dev/null
 expect "DROP TABLE u" "DROP TABLE" q "DROP TABLE u;"
@@ -231,11 +234,44 @@ expect "count(*) no match is 0" "0" v "SELECT count(*) FROM t WHERE id = 99;"
 expect "count(*) LIMIT 0 drops the row" "(0 rows)" \
     q "SELECT count(*) FROM t LIMIT 0;"
 expect "count(*) LIMIT 5 keeps it" "2" v "SELECT count(*) FROM t LIMIT 5;"
-expect "count(col) rejected" "only count" q "SELECT count(id) FROM t;"
-expect "count(*) with columns rejected" "other targets" \
+expect "count(*) with columns rejected" "GROUP BY" \
     q "SELECT id, count(*) FROM t;"
 expect "count(*) FOR UPDATE rejected" "FOR UPDATE" \
     q "SELECT count(*) FROM t FOR UPDATE;"
+
+# --- aggregates without GROUP BY: one row over every match ----------------
+q "CREATE TABLE agg (id int4 PRIMARY KEY, n int4, big int8, f float8, d numeric(6, 2), s text);" >/dev/null
+q "INSERT INTO agg VALUES (1, 10, 100, 1.5, 1.25, 'b'), (2, NULL, 200, 2.5, NULL, 'a'), (3, 30, NULL, NULL, 3.75, NULL);" >/dev/null
+expect "count(col) skips NULLs" "2" v "SELECT count(n) FROM agg;"
+expect "count(*) beside count(col)" "3|2" v "SELECT count(*), count(n) FROM agg;"
+expect "sum of int4 is int8" "40" v "SELECT sum(n) FROM agg;"
+expect "sum of int8 is numeric" "300" v "SELECT sum(big) FROM agg;"
+expect "sum of float8" "4" v "SELECT sum(f) FROM agg;"
+expect "sum of numeric keeps the scale" "5.00" v "SELECT sum(d) FROM agg;"
+expect "sum of an expression" "80" v "SELECT sum(n * 2) FROM agg;"
+expect "avg of an integer is numeric" "20.0000000000000000" \
+    v "SELECT avg(n) FROM agg;"
+expect "avg of a float is float8" "2" v "SELECT avg(f) FROM agg;"
+expect "min and max of numbers" "10|30" v "SELECT min(n), max(n) FROM agg;"
+expect "min and max of text" "a|b" v "SELECT min(s), max(s) FROM agg;"
+expect "aggregate under an alias" "total" q "SELECT sum(n) AS total FROM agg;"
+expect "aggregate header is its name" "max" q "SELECT max(n) FROM agg;"
+expect "aggregates with WHERE" "1|30" v "SELECT count(*), sum(n) FROM agg WHERE id = 3;"
+expect "EXPLAIN shows the aggregate over the scan" "Aggregate" \
+    q "EXPLAIN SELECT count(*), sum(n) FROM agg;"
+expect "no rows: count 0, the rest NULL" "0|||" \
+    v "SELECT count(*), sum(n), min(s), avg(f) FROM agg WHERE id = 9;"
+expect "aggregates LIMIT 0 drops the row" "(0 rows)" \
+    q "SELECT max(n) FROM agg LIMIT 0;"
+expect "aggregate over a join" "10" \
+    v "SELECT sum(a.n) FROM t JOIN agg a ON a.id = t.id;"
+expect "sum of text rejected" "does not exist" q "SELECT sum(s) FROM agg;"
+expect "count(DISTINCT) rejected" "DISTINCT" q "SELECT count(DISTINCT n) FROM agg;"
+expect "aggregate ORDER BY rejected" "ORDER BY" \
+    q "SELECT max(n) FROM agg ORDER BY 1;"
+expect "aggregate in RETURNING rejected" "RETURNING" \
+    q "INSERT INTO agg (id) VALUES (4) RETURNING count(*);"
+expect "DROP TABLE agg" "DROP TABLE" q "DROP TABLE agg;"
 
 # --- timestamps: CURRENT_TIMESTAMP and literals into timestamp columns -----
 q "CREATE TABLE ts (id int4, ts1 timestamp, ts2 timestamptz);" >/dev/null

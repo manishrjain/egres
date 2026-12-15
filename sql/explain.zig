@@ -84,6 +84,7 @@ const Renderer = struct {
             .index_join => return null,
             .filter => |f| return self.rowsOf(f.child),
             .sort => |s| return self.rowsOf(s.child),
+            .aggregate => return 1,
             .materialize => |m| {
                 const rows = (try self.rowsOf(m.child)) orelse return null;
                 const left = rows -| m.skip;
@@ -216,6 +217,15 @@ const Renderer = struct {
                 try self.line(depth, "Filter", Rows.of(try self.rowsOf(n)));
                 try self.filterLine(depth, f.pred);
                 try self.node(f.child, depth + 1);
+            },
+            .aggregate => |a| {
+                try self.line(depth, "Aggregate", .{ .est = 1 });
+                // The rows below are the FROM's: their names resolve
+                // there, not in the output table above.
+                const outer = self.scope;
+                self.scope = a.scope;
+                defer self.scope = outer;
+                try self.node(a.child, depth + 1);
             },
         }
     }

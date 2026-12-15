@@ -534,18 +534,38 @@ test "sql.parse: SELECT parses projection, table, and an equality filter" {
     try testing.expectEqualStrings("id", f.lhs.column.name);
     try testing.expectEqual(@as(i64, 5), f.rhs.literal.int);
 
-    // count(*): its own projection kind; WHERE and LIMIT parse as usual.
+    // count(*): an aggregate with no argument, the one kind the plan
+    // counts without reading; WHERE and LIMIT parse as usual.
     const c1 = try parse.statement(alloc, "SELECT count(*) FROM t;");
     try testing.expectEqualStrings("t", c1.select.from.sole().?.table);
-    try testing.expect(c1.select.projection == .count_star);
+    try testing.expect(c1.select.projection.countOnly());
     try testing.expect(c1.select.where == null);
     const c2 = try parse.statement(
         alloc,
         "select COUNT(*) from t where id = 5 limit 0;",
     );
-    try testing.expect(c2.select.projection == .count_star);
+    try testing.expect(c2.select.projection.countOnly());
     try testing.expectEqualStrings("id", c2.select.where.?.cmp.lhs.column.name);
     try testing.expectEqual(@as(i64, 0), c2.select.limit.?.literal.int);
+
+    // The other aggregates take one expression each and name
+    // themselves; an alias renames; count(*) beside them reads rows.
+    const a = try parse.statement(
+        alloc,
+        "SELECT count(*), count(id), sum(n + 1) AS total, min(v), " ++
+            "max(v), avg(n) FROM t;",
+    );
+    const aggs = a.select.projection.aggregates;
+    try testing.expectEqual(@as(usize, 6), aggs.len);
+    try testing.expect(!a.select.projection.countOnly());
+    try testing.expect(aggs[0].func == .count and aggs[0].arg == null);
+    try testing.expectEqualStrings("count", aggs[0].name);
+    try testing.expectEqualStrings("id", aggs[1].arg.?.column.name);
+    try testing.expect(aggs[2].func == .sum and aggs[2].arg.? == .binop);
+    try testing.expectEqualStrings("total", aggs[2].name);
+    try testing.expect(aggs[3].func == .min and aggs[4].func == .max);
+    try testing.expectEqualStrings("max", aggs[4].name);
+    try testing.expect(aggs[5].func == .avg);
 }
 
 test "sql.parse: WHERE parses AND / OR / NOT and IS [NOT] NULL" {
@@ -839,22 +859,21 @@ test "sql.parse: SELECT rejections carry a reason" {
         .{ .sql = "SELECT * FROM (SELECT 1) s;", .needle = "only tables" },
         .{ .sql = "SELECT * FROM t x(c);", .needle = "column aliases" },
         .{ .sql = "SELECT s.t.a FROM t;", .needle = "column reference" },
-        .{ .sql = "SELECT count(id) FROM t;", .needle = "count(*)" },
-        .{ .sql = "SELECT sum(id) FROM t;", .needle = "count(*)" },
-        .{ .sql = "SELECT count(DISTINCT id) FROM t;", .needle = "count(*)" },
+        .{ .sql = "SELECT count(DISTINCT id) FROM t;", .needle = "DISTINCT" },
         .{
             .sql = "SELECT count(*) FILTER (WHERE id = 1) FROM t;",
-            .needle = "count(*)",
+            .needle = "FILTER",
         },
-        .{ .sql = "SELECT id, count(*) FROM t;", .needle = "other targets" },
-        .{
-            .sql = "SELECT count(*), count(*) FROM t;",
-            .needle = "other targets",
-        },
+        .{ .sql = "SELECT sum(*) FROM t;", .needle = "only count" },
+        .{ .sql = "SELECT sum(a, b) FROM t;", .needle = "one argument" },
+        .{ .sql = "SELECT array_agg(a) FROM t;", .needle = "not supported" },
+        .{ .sql = "SELECT id, count(*) FROM t;", .needle = "GROUP BY" },
+        .{ .sql = "SELECT *, max(id) FROM t;", .needle = "GROUP BY" },
         .{
             .sql = "SELECT count(*) FROM t FOR UPDATE;",
             .needle = "FOR UPDATE",
         },
+        .{ .sql = "SELECT max(id) FROM t ORDER BY 1;", .needle = "ORDER BY" },
     };
     for (cases) |case| {
         const stmt = try parse.statement(alloc, case.sql);
@@ -910,8 +929,9 @@ test "sql.parse: SELECT without FROM is a row of expressions" {
     const cases = [_]struct { sql: String, needle: String }{
         .{ .sql = "SELECT now();", .needle = "now()" },
         .{ .sql = "SELECT count(*);", .needle = "FROM" },
+        .{ .sql = "SELECT max(1);", .needle = "FROM" },
         .{ .sql = "SELECT *;", .needle = "no tables" },
-        .{ .sql = "SELECT sum(1);", .needle = "aggregates" },
+        .{ .sql = "SELECT sum(1);", .needle = "FROM" },
         .{ .sql = "SELECT 1 WHERE true;", .needle = "FROM" },
         .{ .sql = "SELECT 1 FOR UPDATE;", .needle = "FROM" },
         .{ .sql = "VALUES (1);", .needle = "VALUES" },

@@ -863,8 +863,8 @@ fn joinPlan(fx: *Fixture, scope: sql.expr.Scope, text: String) !Plan {
     }
     return sql.plan.plan(a, scope, from, pred, .{
         .read_ts = read_ts,
-        .keep_value = stmt.select.projection != .count_star,
-        .count_only = stmt.select.projection == .count_star,
+        .keep_value = !stmt.select.projection.countOnly(),
+        .count_only = stmt.select.projection.countOnly(),
     });
 }
 

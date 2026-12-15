@@ -194,6 +194,17 @@ pub const Value = union(enum) {
             inline else => |_, tag| @field(Type, @tagName(tag)),
         };
     }
+
+    /// The cell on `arloc`, outliving the row it came from: text and
+    /// bytea borrow the row's bytes, so they are copied; the rest are
+    /// values.
+    pub fn dupe(self: Value, arloc: std.mem.Allocator) !Value {
+        return switch (self) {
+            .text => |s| .{ .text = try arloc.dupe(u8, s) },
+            .bytea => |s| .{ .bytea = try arloc.dupe(u8, s) },
+            else => self,
+        };
+    }
 };
 
 /// A decoded (possibly projected) row: one Value per requested column, in
