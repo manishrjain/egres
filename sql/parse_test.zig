@@ -920,10 +920,22 @@ test "sql.parse: numeric(p, s) packs the precision and scale" {
     try testing.expectEqual(sql.Type.numeric, cols[1].ty);
     try testing.expectEqual(@as(?u32, 5 << 16), cols[1].type_mod);
     try testing.expectEqual(@as(?u32, null), cols[2].type_mod);
+    // A precision past the 38 digits a value holds is a declaration
+    // Postgres accepts, up to 1000.
+    const wide = try parse.statement(
+        alloc,
+        "CREATE TABLE t (a numeric(210, 10), b numeric(1000));",
+    );
+    const wcols = wide.create_table.columns;
+    try testing.expectEqual(@as(?u32, (210 << 16) | 10), wcols[0].type_mod);
+    try testing.expectEqual(@as(?u32, 1000 << 16), wcols[1].type_mod);
 
     const cases = [_]struct { sql: String, needle: String }{
         .{ .sql = "CREATE TABLE t (a numeric(0));", .needle = "precision 0" },
-        .{ .sql = "CREATE TABLE t (a numeric(39));", .needle = "precision 39" },
+        .{
+            .sql = "CREATE TABLE t (a numeric(1001));",
+            .needle = "precision 1001",
+        },
         .{ .sql = "CREATE TABLE t (a numeric(5, 6));", .needle = "scale 6" },
         .{
             .sql = "CREATE TABLE t (a numeric(5, 1, 1));",

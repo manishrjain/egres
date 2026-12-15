@@ -8,16 +8,10 @@
 # digits round, and literals past numeric's range become float8.
 # Today they surface only as unsupported numeric(210,10) DDL (see
 # skips), so none of those appear here.
-skip	pg/numeric.sql:5	CREATE TABLE num_data (id int4, val numeric(210,10))	0A000 NUMERIC precision 210 must be between 1 and 38
-skip	pg/numeric.sql:6	CREATE TABLE num_exp_add (id1 int4, id2 int4, expected numeric(210,10))	0A000 NUMERIC precision 210 must be between 1 and 38
-skip	pg/numeric.sql:7	CREATE TABLE num_exp_sub (id1 int4, id2 int4, expected numeric(210,10))	0A000 NUMERIC precision 210 must be between 1 and 38
-skip	pg/numeric.sql:8	CREATE TABLE num_exp_div (id1 int4, id2 int4, expected numeric(210,10))	0A000 NUMERIC precision 210 must be between 1 and 38
-skip	pg/numeric.sql:9	CREATE TABLE num_exp_mul (id1 int4, id2 int4, expected numeric(210,10))	0A000 NUMERIC precision 210 must be between 1 and 38
-skip	pg/numeric.sql:10	CREATE TABLE num_exp_sqrt (id int4, expected numeric(210,10))	0A000 NUMERIC precision 210 must be between 1 and 38
-skip	pg/numeric.sql:11	CREATE TABLE num_exp_ln (id int4, expected numeric(210,10))	0A000 NUMERIC precision 210 must be between 1 and 38
-skip	pg/numeric.sql:12	CREATE TABLE num_exp_log10 (id int4, expected numeric(210,10))	0A000 NUMERIC precision 210 must be between 1 and 38
-skip	pg/numeric.sql:13	CREATE TABLE num_exp_power_10_ln (id int4, expected numeric(210,10))	0A000 NUMERIC precision 210 must be between 1 and 38
-skip	pg/numeric.sql:15	CREATE TABLE num_result (id1 int4, id2 int4, result numeric(210,10))	0A000 NUMERIC precision 210 must be between 1 and 38
+skip	pg/numeric.sql:27	INSERT INTO num_exp_div VALUES (0,0,'NaN')	22P02 invalid value for column type
+skip	pg/numeric.sql:438	INSERT INTO num_exp_ln VALUES (0,'NaN')	22P02 invalid value for column type
+skip	pg/numeric.sql:450	INSERT INTO num_exp_log10 VALUES (0,'NaN')	22P02 invalid value for column type
+skip	pg/numeric.sql:462	INSERT INTO num_exp_power_10_ln VALUES (0,'NaN')	22P02 invalid value for column type
 skip	pg/numeric.sql:490	CREATE UNIQUE INDEX num_exp_add_idx ON num_exp_add (id1, id2)	0A000 only single-column indexes are supported
 skip	pg/numeric.sql:491	CREATE UNIQUE INDEX num_exp_sub_idx ON num_exp_sub (id1, id2)	0A000 only single-column indexes are supported
 skip	pg/numeric.sql:492	CREATE UNIQUE INDEX num_exp_div_idx ON num_exp_div (id1, id2)	0A000 only single-column indexes are supported
@@ -31,31 +25,27 @@ skip	pg/numeric.sql:504	VACUUM ANALYZE num_exp_ln	0A000 unsupported statement
 skip	pg/numeric.sql:505	VACUUM ANALYZE num_exp_log10	0A000 unsupported statement
 skip	pg/numeric.sql:506	VACUUM ANALYZE num_exp_power_10_ln	0A000 unsupported statement
 skip	pg/numeric.sql:516	INSERT INTO num_result SELECT t1.id, t2.id, t1.val + t2.val	0A000 only INSERT ... VALUES is supported
-skip	pg/numeric.sql:518	SELECT t1.id1, t1.id2, t1.result, t2.expected	0A000 SELECT must read exactly one table
+skip	pg/numeric.sql:518	SELECT t1.id1, t1.id2, t1.result, t2.expected	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:524	INSERT INTO num_result SELECT t1.id, t2.id, round(t1.val + t2.val, 10)	0A000 only INSERT ... VALUES is supported
-skip	pg/numeric.sql:526	SELECT t1.id1, t1.id2, t1.result, round(t2.expected, 10) as expected	0A000 SELECT must read exactly one table
+skip	pg/numeric.sql:526	SELECT t1.id1, t1.id2, t1.result, round(t2.expected, 10) as expected	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:535	INSERT INTO num_result SELECT t1.id, t2.id, t1.val - t2.val	0A000 only INSERT ... VALUES is supported
-skip	pg/numeric.sql:537	SELECT t1.id1, t1.id2, t1.result, t2.expected	0A000 SELECT must read exactly one table
+skip	pg/numeric.sql:537	SELECT t1.id1, t1.id2, t1.result, t2.expected	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:543	INSERT INTO num_result SELECT t1.id, t2.id, round(t1.val - t2.val, 40)	0A000 only INSERT ... VALUES is supported
-skip	pg/numeric.sql:545	SELECT t1.id1, t1.id2, t1.result, round(t2.expected, 40)	0A000 SELECT must read exactly one table
+skip	pg/numeric.sql:545	SELECT t1.id1, t1.id2, t1.result, round(t2.expected, 40)	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:554	INSERT INTO num_result SELECT t1.id, t2.id, t1.val * t2.val	0A000 only INSERT ... VALUES is supported
-skip	pg/numeric.sql:556	SELECT t1.id1, t1.id2, t1.result, t2.expected	0A000 SELECT must read exactly one table
+skip	pg/numeric.sql:556	SELECT t1.id1, t1.id2, t1.result, t2.expected	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:562	INSERT INTO num_result SELECT t1.id, t2.id, round(t1.val * t2.val, 30)	0A000 only INSERT ... VALUES is supported
-skip	pg/numeric.sql:564	SELECT t1.id1, t1.id2, t1.result, round(t2.expected, 30) as expected	0A000 SELECT must read exactly one table
+skip	pg/numeric.sql:564	SELECT t1.id1, t1.id2, t1.result, round(t2.expected, 30) as expected	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:573	INSERT INTO num_result SELECT t1.id, t2.id, t1.val / t2.val	0A000 only INSERT ... VALUES is supported
-skip	pg/numeric.sql:576	SELECT t1.id1, t1.id2, t1.result, t2.expected	0A000 SELECT must read exactly one table
+skip	pg/numeric.sql:576	SELECT t1.id1, t1.id2, t1.result, t2.expected	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:582	INSERT INTO num_result SELECT t1.id, t2.id, round(t1.val / t2.val, 80)	0A000 only INSERT ... VALUES is supported
-skip	pg/numeric.sql:585	SELECT t1.id1, t1.id2, t1.result, round(t2.expected, 80) as expected	0A000 SELECT must read exactly one table
+skip	pg/numeric.sql:585	SELECT t1.id1, t1.id2, t1.result, round(t2.expected, 80) as expected	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:594	INSERT INTO num_result SELECT id, 0, SQRT(ABS(val))	0A000 only INSERT ... VALUES is supported
-skip	pg/numeric.sql:596	SELECT t1.id1, t1.result, t2.expected	0A000 SELECT must read exactly one table
 skip	pg/numeric.sql:605	INSERT INTO num_result SELECT id, 0, LN(ABS(val))	0A000 only INSERT ... VALUES is supported
-skip	pg/numeric.sql:608	SELECT t1.id1, t1.result, t2.expected	0A000 SELECT must read exactly one table
 skip	pg/numeric.sql:617	INSERT INTO num_result SELECT id, 0, LOG(numeric '10', ABS(val))	0A000 only INSERT ... VALUES is supported
-skip	pg/numeric.sql:620	SELECT t1.id1, t1.result, t2.expected	0A000 SELECT must read exactly one table
 skip	pg/numeric.sql:629	INSERT INTO num_result SELECT id, 0, POWER(numeric '10', LN(ABS(round(val,200))))	0A000 only INSERT ... VALUES is supported
-skip	pg/numeric.sql:632	SELECT t1.id1, t1.result, t2.expected	0A000 SELECT must read exactly one table
-skip	pg/numeric.sql:643	WITH v(x) AS	0A000 SELECT must read exactly one table
-skip	pg/numeric.sql:651	WITH v(x) AS	0A000 SELECT must read exactly one table
+skip	pg/numeric.sql:643	WITH v(x) AS	0A000 column aliases in FROM are not supported
+skip	pg/numeric.sql:651	WITH v(x) AS	0A000 column aliases in FROM are not supported
 skip	pg/numeric.sql:661	SELECT 'nan'::numeric / '0'	22P02 invalid value for column type
 skip	pg/numeric.sql:665	SELECT 'nan'::numeric % '0'	22P02 invalid value for column type
 skip	pg/numeric.sql:669	SELECT div('nan'::numeric, '0')	0A000 function div() is not supported
@@ -64,8 +54,8 @@ skip	pg/numeric.sql:677	WITH v(x) AS	42P01 table does not exist
 skip	pg/numeric.sql:683	WITH v(x) AS	42P01 table does not exist
 skip	pg/numeric.sql:690	WITH v(x) AS	42P01 table does not exist
 skip	pg/numeric.sql:698	WITH v(x) AS	0A000 function log() is not supported
-skip	pg/numeric.sql:710	WITH v(x) AS	0A000 SELECT must read exactly one table
-skip	pg/numeric.sql:724	WITH v(x) AS	0A000 SELECT must read exactly one table
+skip	pg/numeric.sql:710	WITH v(x) AS	0A000 column aliases in FROM are not supported
+skip	pg/numeric.sql:724	WITH v(x) AS	0A000 column aliases in FROM are not supported
 skip	pg/numeric.sql:732	SELECT power('-1'::numeric, 'inf')	42883 operator does not exist for these operand types
 skip	pg/numeric.sql:733	SELECT power('-2'::numeric, '3')	42883 operator does not exist for these operand types
 skip	pg/numeric.sql:735	SELECT power('-2'::numeric, '-1')	42883 operator does not exist for these operand types
@@ -80,9 +70,6 @@ skip	pg/numeric.sql:745	SELECT power('-inf'::numeric, '-3')	22P02 invalid value 
 skip	pg/numeric.sql:746	SELECT power('-inf'::numeric, '0')	22P02 invalid value for column type
 skip	pg/numeric.sql:747	SELECT power('-inf'::numeric, 'inf')	22P02 invalid value for column type
 skip	pg/numeric.sql:748	SELECT power('-inf'::numeric, '-inf')	22P02 invalid value for column type
-skip	pg/numeric.sql:754	SELECT AVG(val) FROM num_data	0A000 only count(*) is supported among aggregates
-skip	pg/numeric.sql:755	SELECT MAX(val) FROM num_data	0A000 only count(*) is supported among aggregates
-skip	pg/numeric.sql:756	SELECT MIN(val) FROM num_data	0A000 only count(*) is supported among aggregates
 skip	pg/numeric.sql:757	SELECT STDDEV(val) FROM num_data	0A000 function stddev() is not supported
 skip	pg/numeric.sql:758	SELECT VARIANCE(val) FROM num_data	0A000 function variance() is not supported
 skip	pg/numeric.sql:770	INSERT INTO fract_only VALUES (9, 'NaN')	22P02 invalid value for column type
@@ -98,7 +85,7 @@ skip	pg/numeric.sql:799	SELECT '-Infinity'::float4::numeric	22003 numeric field 
 skip	pg/numeric.sql:800	SELECT 'NaN'::numeric::float4	22P02 invalid value for column type
 skip	pg/numeric.sql:801	SELECT 'Infinity'::numeric::float4	22P02 invalid value for column type
 skip	pg/numeric.sql:802	SELECT '-Infinity'::numeric::float4	22P02 invalid value for column type
-skip	pg/numeric.sql:827	SELECT i as pow,	0A000 only table sources are supported
+skip	pg/numeric.sql:827	SELECT i as pow,	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:837	SELECT round(4.4e131071, -131071) = 4e131071	0A000 only the + - * / % || operators are supported
 skip	pg/numeric.sql:838	SELECT round(4.5e131071, -131071) = 5e131071	0A000 only the + - * / % || operators are supported
 accepted	pg/numeric.sql:839	SELECT round(4.5e131071, -131072)	numeric holds 38 digits; a wider value computes in float8
@@ -120,13 +107,13 @@ skip	pg/numeric.sql:879	COPY width_bucket_test (operand_num) FROM stdin	0A000 un
 skip	pg/numeric.sql:903	SELECT	0A000 function width_bucket() is not supported
 skip	pg/numeric.sql:921	SELECT width_bucket('Infinity'::numeric, 1, 10, 10),	0A000 function width_bucket() is not supported
 skip	pg/numeric.sql:925	SELECT width_bucket('Infinity'::float8, 1, 10, 10),	0A000 function width_bucket() is not supported
-skip	pg/numeric.sql:931	SELECT x, width_bucket(x::float8, 10, 100, 9) as flt,	0A000 only table sources are supported
-skip	pg/numeric.sql:934	SELECT x, width_bucket(x::float8, 100, 10, 9) as flt,	0A000 only table sources are supported
+skip	pg/numeric.sql:931	SELECT x, width_bucket(x::float8, 10, 100, 9) as flt,	0A000 only tables are supported in FROM
+skip	pg/numeric.sql:934	SELECT x, width_bucket(x::float8, 100, 10, 9) as flt,	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:938	SELECT width_bucket(0, -1e100::numeric, 1, 10)	0A000 function width_bucket() is not supported
 skip	pg/numeric.sql:939	SELECT width_bucket(0, -1e100::float8, 1, 10)	0A000 function width_bucket() is not supported
 skip	pg/numeric.sql:940	SELECT width_bucket(1, 1e100::numeric, 0, 10)	0A000 function width_bucket() is not supported
 skip	pg/numeric.sql:941	SELECT width_bucket(1, 1e100::float8, 0, 10)	0A000 function width_bucket() is not supported
-skip	pg/numeric.sql:944	SELECT oper, low, high, cnt, width_bucket(oper, low, high, cnt)	0A000 SELECT must read exactly one table
+skip	pg/numeric.sql:944	SELECT oper, low, high, cnt, width_bucket(oper, low, high, cnt)	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:968	SELECT to_char(val, '9G999G999G999G999G999')	0A000 function to_char() is not supported
 skip	pg/numeric.sql:971	SELECT to_char(val, '9G999G999G999G999G999D999G999G999G999G999')	0A000 function to_char() is not supported
 skip	pg/numeric.sql:974	SELECT to_char(val, '9999999999999999.999999999999999PR')	0A000 function to_char() is not supported
@@ -223,11 +210,11 @@ accepted	pg/numeric.sql:1182	INSERT INTO num_input_test(n1) VALUES ('0x12__34')	
 skip	pg/numeric.sql:1187	SELECT pg_input_is_valid('34.5', 'numeric')	0A000 function pg_input_is_valid() is not supported
 skip	pg/numeric.sql:1188	SELECT pg_input_is_valid('34xyz', 'numeric')	0A000 function pg_input_is_valid() is not supported
 skip	pg/numeric.sql:1189	SELECT pg_input_is_valid('1e400000', 'numeric')	0A000 function pg_input_is_valid() is not supported
-skip	pg/numeric.sql:1190	SELECT * FROM pg_input_error_info('1e400000', 'numeric')	0A000 only table sources are supported
+skip	pg/numeric.sql:1190	SELECT * FROM pg_input_error_info('1e400000', 'numeric')	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1191	SELECT pg_input_is_valid('1234.567', 'numeric(8,4)')	0A000 function pg_input_is_valid() is not supported
 skip	pg/numeric.sql:1192	SELECT pg_input_is_valid('1234.567', 'numeric(7,4)')	0A000 function pg_input_is_valid() is not supported
-skip	pg/numeric.sql:1193	SELECT * FROM pg_input_error_info('1234.567', 'numeric(7,4)')	0A000 only table sources are supported
-skip	pg/numeric.sql:1194	SELECT * FROM pg_input_error_info('0x1234.567', 'numeric')	0A000 only table sources are supported
+skip	pg/numeric.sql:1193	SELECT * FROM pg_input_error_info('1234.567', 'numeric(7,4)')	0A000 only tables are supported in FROM
+skip	pg/numeric.sql:1194	SELECT * FROM pg_input_error_info('0x1234.567', 'numeric')	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1200	CREATE TABLE num_typemod_test (	0A000 NUMERIC scale -6 must be between 0 and precision 3
 skip	pg/numeric.sql:1220	SELECT scale(millions), * FROM num_typemod_test ORDER BY millions	0A000 function scale() is not supported
 accepted	pg/numeric.sql:1234	select 4790999999999999999999999999999999999999999999999999999999999999999999999999999999999999 * 9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999	numeric holds 38 digits; a wider value computes in float8
@@ -270,7 +257,7 @@ skip	pg/numeric.sql:1303	select (-1.0) ^ 2147483647	0A000 only the + - * / % || 
 skip	pg/numeric.sql:1304	select (-1.0) ^ 2147483648	0A000 only the + - * / % || operators are supported
 skip	pg/numeric.sql:1305	select (-1.0) ^ 1000000000000000	0A000 only the + - * / % || operators are supported
 skip	pg/numeric.sql:1306	select (-1.0) ^ 1000000000000001	0A000 only the + - * / % || operators are supported
-skip	pg/numeric.sql:1309	select n, 10.0 ^ n as "10^n", (10.0 ^ n) * (10.0 ^ (-n)) = 1 as ok	0A000 only table sources are supported
+skip	pg/numeric.sql:1309	select n, 10.0 ^ n as "10^n", (10.0 ^ n) * (10.0 ^ (-n)) = 1 as ok	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1317	select 0.0 ^ 0.0	0A000 only the + - * / % || operators are supported
 skip	pg/numeric.sql:1318	select (-12.34) ^ 0.0	0A000 only the + - * / % || operators are supported
 skip	pg/numeric.sql:1319	select 12.34 ^ 0.0	0A000 only the + - * / % || operators are supported
@@ -298,13 +285,13 @@ skip	pg/numeric.sql:1358	select exp(-32.999)	0A000 function exp() is not support
 skip	pg/numeric.sql:1359	select exp(123.456)	0A000 function exp() is not supported
 skip	pg/numeric.sql:1360	select exp(-123.456)	0A000 function exp() is not supported
 skip	pg/numeric.sql:1363	select exp(1234.5678)	0A000 function exp() is not supported
-skip	pg/numeric.sql:1368	select * from generate_series(0.0::numeric, 4.0::numeric)	0A000 only table sources are supported
-skip	pg/numeric.sql:1369	select * from generate_series(0.1::numeric, 4.0::numeric, 1.3::numeric)	0A000 only table sources are supported
-skip	pg/numeric.sql:1370	select * from generate_series(4.0::numeric, -1.5::numeric, -2.2::numeric)	0A000 only table sources are supported
-skip	pg/numeric.sql:1380	select (i / (10::numeric ^ 131071))::numeric(1,0)	0A000 only table sources are supported
-skip	pg/numeric.sql:1385	select * from generate_series(1::numeric, 3::numeric) i, generate_series(i,3) j	0A000 SELECT must read exactly one table
-skip	pg/numeric.sql:1386	select * from generate_series(1::numeric, 3::numeric) i, generate_series(1,i) j	0A000 SELECT must read exactly one table
-skip	pg/numeric.sql:1387	select * from generate_series(1::numeric, 3::numeric) i, generate_series(1,5,i) j	0A000 SELECT must read exactly one table
+skip	pg/numeric.sql:1368	select * from generate_series(0.0::numeric, 4.0::numeric)	0A000 only tables are supported in FROM
+skip	pg/numeric.sql:1369	select * from generate_series(0.1::numeric, 4.0::numeric, 1.3::numeric)	0A000 only tables are supported in FROM
+skip	pg/numeric.sql:1370	select * from generate_series(4.0::numeric, -1.5::numeric, -2.2::numeric)	0A000 only tables are supported in FROM
+skip	pg/numeric.sql:1380	select (i / (10::numeric ^ 131071))::numeric(1,0)	0A000 only tables are supported in FROM
+skip	pg/numeric.sql:1385	select * from generate_series(1::numeric, 3::numeric) i, generate_series(i,3) j	0A000 only tables are supported in FROM
+skip	pg/numeric.sql:1386	select * from generate_series(1::numeric, 3::numeric) i, generate_series(1,i) j	0A000 only tables are supported in FROM
+skip	pg/numeric.sql:1387	select * from generate_series(1::numeric, 3::numeric) i, generate_series(1,5,i) j	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1398	select ln(1.2345678e-28)	0A000 function ln() is not supported
 skip	pg/numeric.sql:1399	select ln(0.0456789)	0A000 function ln() is not supported
 skip	pg/numeric.sql:1400	select ln(0.349873948359354029493948309745709580730482050975)	0A000 function ln() is not supported
@@ -355,8 +342,8 @@ skip	pg/numeric.sql:1483	select trim_scale(110123.12475871856128000)	0A000 funct
 skip	pg/numeric.sql:1484	select trim_scale(-1123.124718561280000000)	0A000 function trim_scale() is not supported
 skip	pg/numeric.sql:1485	select trim_scale(-13.00000000000000000000)	0A000 function trim_scale() is not supported
 skip	pg/numeric.sql:1486	select trim_scale(1e100)	0A000 function trim_scale() is not supported
-skip	pg/numeric.sql:1493	SELECT SUM(9999::numeric) FROM generate_series(1, 100000)	0A000 only table sources are supported
-skip	pg/numeric.sql:1494	SELECT SUM((-9999)::numeric) FROM generate_series(1, 100000)	0A000 only table sources are supported
+skip	pg/numeric.sql:1493	SELECT SUM(9999::numeric) FROM generate_series(1, 100000)	0A000 only tables are supported in FROM
+skip	pg/numeric.sql:1494	SELECT SUM((-9999)::numeric) FROM generate_series(1, 100000)	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1501	INSERT INTO num_variance VALUES (3e-500)	22003 value is out of range for column type
 skip	pg/numeric.sql:1502	INSERT INTO num_variance VALUES (-3e-500)	22003 value is out of range for column type
 skip	pg/numeric.sql:1503	INSERT INTO num_variance VALUES (4e-500 - 1e-16383)	0A000 unsupported value or column type
@@ -366,8 +353,8 @@ skip	pg/numeric.sql:1511	ALTER TABLE num_variance SET (parallel_workers = 4)	0A0
 skip	pg/numeric.sql:1519	INSERT INTO num_variance SELECT 9e131071 + x FROM generate_series(1, 5) x	0A000 only INSERT ... VALUES is supported
 skip	pg/numeric.sql:1520	SELECT variance(a) FROM num_variance	0A000 function variance() is not supported
 skip	pg/numeric.sql:1524	ALTER TABLE num_variance SET (parallel_workers = 4)	0A000 unsupported statement
-skip	pg/numeric.sql:1535	SELECT a, b, gcd(a, b), gcd(a, -b), gcd(-b, a), gcd(-b, -a)	0A000 only table sources are supported
-skip	pg/numeric.sql:1550	SELECT a,b, lcm(a, b), lcm(a, -b), lcm(-b, a), lcm(-b, -a)	0A000 only table sources are supported
+skip	pg/numeric.sql:1535	SELECT a, b, gcd(a, b), gcd(a, -b), gcd(-b, a), gcd(-b, -a)	0A000 only tables are supported in FROM
+skip	pg/numeric.sql:1550	SELECT a,b, lcm(a, b), lcm(a, -b), lcm(-b, a), lcm(-b, -a)	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1568	SELECT factorial(4)	0A000 function factorial() is not supported
 skip	pg/numeric.sql:1569	SELECT factorial(15)	0A000 function factorial() is not supported
 skip	pg/numeric.sql:1571	SELECT factorial(0)	0A000 function factorial() is not supported

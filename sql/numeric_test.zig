@@ -133,6 +133,25 @@ test "sql.numeric: a column's precision and scale" {
     col.type_mod = null;
     const own = try sql.value.fitNumeric(try Numeric.parse("1.005"), &col);
     try testing.expectEqual(@as(u8, 3), own.scale);
+
+    // numeric(210, 10) is a declaration past what a value holds: any
+    // 38-digit value fits it, rounded to its scale; a longer one is
+    // refused by the value's own limit. A scale past 38 fits nothing.
+    col.type_mod = (210 << 16) | 10;
+    const big = try sql.value.fitNumeric(
+        try Numeric.parse("12345678901234567890123456.123456789012"),
+        &col,
+    );
+    try testing.expectEqual(@as(u8, 10), big.scale);
+    try testing.expectError(
+        error.NumericOutOfRange,
+        Numeric.parse("1234567890123456789012345678901234567890"),
+    );
+    col.type_mod = (100 << 16) | 50;
+    try testing.expectError(
+        error.NumericOutOfRange,
+        sql.value.fitNumeric(try Numeric.parse("1"), &col),
+    );
 }
 
 test "sql.numeric: order and equality across scales" {

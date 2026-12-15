@@ -337,10 +337,18 @@ pub fn fitNumeric(
     col: *const Column,
 ) error{NumericOutOfRange}!Numeric {
     const mod = col.type_mod orelse return d;
-    const precision: u8 = @intCast(mod >> 16);
-    const scale: u8 = @intCast(mod & 0xFFFF);
-    const r = d.rescale(scale, .round) catch return error.NumericOutOfRange;
-    if (!r.fitsPrecision(precision)) return error.NumericOutOfRange;
+    const precision: u16 = @intCast(mod >> 16);
+    const scale: u16 = @intCast(mod & 0xFFFF);
+    // A value holds at most `max_digits`, so a scale past that fits
+    // nothing (rescale), and a precision past that fits every value.
+    if (scale > numeric.max_digits) return error.NumericOutOfRange;
+
+    const r = d.rescale(@intCast(scale), .round) catch
+        return error.NumericOutOfRange;
+
+    if (precision <= numeric.max_digits and
+        !r.fitsPrecision(@intCast(precision))) return error.NumericOutOfRange;
+
     return r;
 }
 

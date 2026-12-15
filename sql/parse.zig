@@ -2156,10 +2156,12 @@ fn parseReturning(
 
 const ParsedTypmod = union(enum) { mod: u32, stmt: Stmt };
 
-/// NUMERIC(p) / NUMERIC(p, s): the precision in 1..38 (Postgres allows
-/// 1000; numeric.zig holds 38 digits) and the scale in 0..p, packed as
-/// Postgres packs them, `(p << 16) | s`, with its wording for a bad
-/// one.
+/// The largest precision a `numeric(p, s)` may declare, Postgres's.
+pub const max_numeric_precision = 1000;
+
+/// NUMERIC(p) / NUMERIC(p, s): the precision in 1..1000 and the scale
+/// in 0..p, packed as Postgres packs them, `(p << 16) | s`, with its
+/// wording for a bad one.
 fn numericTypmod(
     alloc: std.mem.Allocator,
     typmods: []const c.ListCell,
@@ -2177,11 +2179,14 @@ fn numericTypmod(
     }
     const precision = nums[0];
     const scale = if (typmods.len == 2) nums[1] else 0;
-    if (precision < 1 or precision > _numeric.max_digits) return .{
+    // Postgres's ceiling, not the 38 digits a value holds: a wider
+    // declaration is accepted as a declaration, and a value past 38
+    // digits is 22003 at insert (value.fitNumeric).
+    if (precision < 1 or precision > max_numeric_precision) return .{
         .stmt = try invalidFmt(
             alloc,
             "NUMERIC precision {d} must be between 1 and {d}",
-            .{ precision, _numeric.max_digits },
+            .{ precision, max_numeric_precision },
         ),
     };
     if (scale < 0 or scale > precision) return .{

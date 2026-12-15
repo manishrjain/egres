@@ -8,11 +8,9 @@ skip	pg/test_setup.sql:85	VACUUM INT8_TBL	0A000 unsupported statement
 skip	pg/int8.sql:20	SELECT pg_input_is_valid('34', 'int8')	0A000 function pg_input_is_valid() is not supported
 skip	pg/int8.sql:21	SELECT pg_input_is_valid('asdf', 'int8')	0A000 function pg_input_is_valid() is not supported
 skip	pg/int8.sql:22	SELECT pg_input_is_valid('10000000000000000000', 'int8')	0A000 function pg_input_is_valid() is not supported
-skip	pg/int8.sql:23	SELECT * FROM pg_input_error_info('10000000000000000000', 'int8')	0A000 only table sources are supported
+skip	pg/int8.sql:23	SELECT * FROM pg_input_error_info('10000000000000000000', 'int8')	0A000 only tables are supported in FROM
 skip	pg/int8.sql:75	SELECT q1, float8(q1) FROM INT8_TBL	0A000 function float8() is not supported
 skip	pg/int8.sql:76	SELECT q2, float8(q2) FROM INT8_TBL	0A000 function float8() is not supported
-skip	pg/int8.sql:94	SELECT min(q1), min(q2) FROM INT8_TBL	0A000 only count(*) is supported among aggregates
-skip	pg/int8.sql:95	SELECT max(q1), max(q2) FROM INT8_TBL	0A000 only count(*) is supported among aggregates
 skip	pg/int8.sql:100	SELECT to_char(q1, '9G999G999G999G999G999'), to_char(q2, '9,999,999,999,999,999')	0A000 function to_char() is not supported
 skip	pg/int8.sql:103	SELECT to_char(q1, '9G999G999G999G999G999D999G999'), to_char(q2, '9,999,999,999,999,999.999,999')	0A000 function to_char() is not supported
 skip	pg/int8.sql:106	SELECT to_char( (q1 * -1), '9999999999999999PR'), to_char( (q2 * -1), '9999999999999999.999PR')	0A000 function to_char() is not supported
@@ -40,12 +38,12 @@ skip	pg/int8.sql:132	SELECT to_char(1234::int8, '99999V99')	0A000 function to_ch
 skip	pg/int8.sql:189	SELECT oid::int8 FROM pg_class WHERE relname = 'pg_class'	42P01 table does not exist
 skip	pg/int8.sql:194	SELECT q1, q2, q1 & q2 AS "and", q1 | q2 AS "or", q1 # q2 AS "xor", ~q1 AS "not" FROM INT8_TBL	0A000 only the + - * / % || operators are supported
 skip	pg/int8.sql:195	SELECT q1, q1 << 2 AS "shl", q1 >> 3 AS "shr" FROM INT8_TBL	0A000 only the + - * / % || operators are supported
-skip	pg/int8.sql:200	SELECT * FROM generate_series('+4567890123456789'::int8, '+4567890123456799'::int8)	0A000 only table sources are supported
-skip	pg/int8.sql:202	SELECT * FROM generate_series('+4567890123456789'::int8, '+4567890123456799'::int8, 2)	0A000 only table sources are supported
+skip	pg/int8.sql:200	SELECT * FROM generate_series('+4567890123456789'::int8, '+4567890123456799'::int8)	0A000 only tables are supported in FROM
+skip	pg/int8.sql:202	SELECT * FROM generate_series('+4567890123456789'::int8, '+4567890123456799'::int8, 2)	0A000 only tables are supported in FROM
 skip	pg/int8.sql:205	SELECT (-1::int8<<63)::text	0A000 only the + - * / % || operators are supported
 skip	pg/int8.sql:206	SELECT ((-1::int8<<63)+1)::text	0A000 only the + - * / % || operators are supported
-skip	pg/int8.sql:220	SELECT x, x::int8 AS int8_value	0A000 only table sources are supported
-skip	pg/int8.sql:230	SELECT x, x::int8 AS int8_value	0A000 only table sources are supported
-skip	pg/int8.sql:240	SELECT a, b, gcd(a, b), gcd(a, -b), gcd(b, a), gcd(-b, a)	0A000 only table sources are supported
-skip	pg/int8.sql:253	SELECT a, b, lcm(a, b), lcm(a, -b), lcm(b, a), lcm(-b, a)	0A000 only table sources are supported
+skip	pg/int8.sql:220	SELECT x, x::int8 AS int8_value	0A000 only tables are supported in FROM
+skip	pg/int8.sql:230	SELECT x, x::int8 AS int8_value	0A000 only tables are supported in FROM
+skip	pg/int8.sql:240	SELECT a, b, gcd(a, b), gcd(a, -b), gcd(b, a), gcd(-b, a)	0A000 only tables are supported in FROM
+skip	pg/int8.sql:253	SELECT a, b, lcm(a, b), lcm(a, -b), lcm(b, a), lcm(-b, a)	0A000 only tables are supported in FROM
 accepted	pg/int8.sql:302	SELECT int8 '100__000'	egres accepts underscores in numeric input; Postgres rejects these

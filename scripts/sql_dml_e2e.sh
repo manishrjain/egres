@@ -930,6 +930,15 @@ expect "numeric: past the precision is 22003" "out of range" \
     q "INSERT INTO nm VALUES (3, 123456789.99, 0);"
 expect "numeric: NaN is not a value" "invalid" \
     q "INSERT INTO nm VALUES (3, 'NaN', 0);"
+expect "numeric: a precision past 38 is accepted as declared" "CREATE TABLE" \
+    q "CREATE TABLE nw (v numeric(210, 10), w numeric(1000, 50));"
+expect "numeric: a 38-digit value fits the wide column" "1234567890.1234567890" \
+    v "INSERT INTO nw (v) VALUES (1234567890.123456789) RETURNING v;"
+expect "numeric: a scale past 38 holds no value" "out of range" \
+    q "INSERT INTO nw (w) VALUES (1);"
+expect "numeric: a precision past 1000 is refused" "between 1 and 1000" \
+    q "CREATE TABLE nx (v numeric(1001));"
+expect "DROP TABLE nw" "DROP TABLE" q "DROP TABLE nw;"
 expect "numeric: an integer literal into numeric" "7.00" \
     v "INSERT INTO nm VALUES (3, 7, 7) RETURNING price;"
 expect "numeric: WHERE compares exactly" "2" \

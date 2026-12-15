@@ -186,7 +186,7 @@ CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (column);
 | `uuid` | Yes | Postgres text input and canonical output; see below. |
 | `time`, `interval` | Partial | Only `NULL`; other values return `0A000`. |
 | `time with time zone` | Not&nbsp;yet | |
-| `numeric`, `decimal`, `numeric(p, s)` | Yes | Exact, up to 38 digits, where Postgres allows more: a longer value is `22003`, and an arithmetic result past 38 digits keeps as many fractional digits as fit, rounded half away from zero. A value is rounded to the column's scale, half away from zero, and must fit its precision. Printed with every digit of its scale (`12.50`). Input takes underscores between digits, more freely than Postgres (`'1.2e3__4'` is accepted), and whole numbers as `0x` / `0o` / `0b`. `NaN` and `Infinity` are not accepted. |
+| `numeric`, `decimal`, `numeric(p, s)` | Yes | Exact, up to 38 digits, where Postgres allows more: a longer value is `22003`, a declared precision up to 1000 is accepted as Postgres's but holds 38 digits, a declared scale above 38 holds no value, and an arithmetic result past 38 digits keeps as many fractional digits as fit, rounded half away from zero. A value is rounded to the column's scale, half away from zero, and must fit its precision. Printed with every digit of its scale (`12.50`). Input takes underscores between digits, more freely than Postgres (`'1.2e3__4'` is accepted), and whole numbers as `0x` / `0o` / `0b`. `NaN` and `Infinity` are not accepted. |
 | `serial`, `bigserial` | Not&nbsp;yet | `egid` gives an insertion-ordered id today. |
 | `json`, `jsonb` | Not&nbsp;yet | |
 | Arrays, `enum`, composite, range, `money`, `inet`, `bit`, `tsvector`, geometric types | Not&nbsp;yet | |
