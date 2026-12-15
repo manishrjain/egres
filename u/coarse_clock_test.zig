@@ -41,6 +41,116 @@ test "CoarseClock: ms() is stable across many cheap reads" {
     }
 }
 
+test "CoarseClock: UUIDv7 issuer carries at a fixed millisecond" {
+    // The simulation advances time only when fibers park; this test
+    // never parks, so sequence exhaustion cannot wait for a clock tick.
+    if (fiber.runtime().simState() == null) return error.SkipZigTest;
+    const clock = utils.coarse_clock;
+    const frozen_ms = clock.ms();
+    const floor = @as(u64, @intCast(frozen_ms)) << 12;
+    const first = try clock.nextUuidv7Timestamp();
+    try std.testing.expect(first >= floor);
+
+    var previous = first;
+    // 4096 increments cross the 12-bit boundary from any starting seq.
+    for (0..4096) |_| {
+        const next = try clock.nextUuidv7Timestamp();
+        try std.testing.expectEqual(previous + 1, next);
+        previous = next;
+    }
+    try std.testing.expect((previous >> 12) > (first >> 12));
+    try std.testing.expectEqual(frozen_ms, clock.ms());
+}
+
+test "CoarseClock: UUIDv7 issuer follows a later clock, not a backward one" {
+    var issuer: utils.coarse_clock.Uuidv7Issuer = .{};
+    try std.testing.expectEqual(@as(u64, 37 * 4096), try issuer.next(37));
+    try std.testing.expectEqual(@as(u64, 37 * 4096 + 1), try issuer.next(37));
+    try std.testing.expectEqual(@as(u64, 37 * 4096 + 2), try issuer.next(36));
+    try std.testing.expectEqual(@as(u64, 39 * 4096), try issuer.next(39));
+    try std.testing.expectEqual(@as(u64, 39 * 4096 + 1), try issuer.next(39));
+}
+
+test "CoarseClock: UUIDv7 issuer rejects invalid time without advancing" {
+    var issuer: utils.coarse_clock.Uuidv7Issuer = .{};
+    const max_ms: i64 = std.math.maxInt(u48);
+    try std.testing.expectEqual(@as(u64, 1), try issuer.next(0));
+    try std.testing.expectError(error.TimestampOutOfRange, issuer.next(-1));
+    try std.testing.expectError(
+        error.TimestampOutOfRange,
+        issuer.next(max_ms + 1),
+    );
+    try std.testing.expectEqual(@as(u64, 2), try issuer.next(0));
+}
+
+test "CoarseClock: UUIDv7 issuer exhausts its final millisecond" {
+    var issuer: utils.coarse_clock.Uuidv7Issuer = .{};
+    const max_ms: i64 = std.math.maxInt(u48);
+    const last_prefix: u64 = std.math.maxInt(u60);
+    // All 4096 sequences in the last valid millisecond are usable.
+    for (0..4096) |seq| {
+        try std.testing.expectEqual(
+            last_prefix - 4095 + seq,
+            try issuer.next(max_ms),
+        );
+    }
+    try std.testing.expectError(error.TimestampOutOfRange, issuer.next(max_ms));
+    // A backward clock cannot recover an exhausted issuer by wrapping it.
+    try std.testing.expectError(error.TimestampOutOfRange, issuer.next(0));
+}
+
+test "CoarseClock: concurrent UUIDv7 callers get distinct increasing values" {
+    const clock = utils.coarse_clock;
+    const caller_count = 8;
+    const per_caller = 4096;
+    const alloc = std.testing.allocator;
+    const values = try alloc.alloc(u64, caller_count * per_caller);
+    defer alloc.free(values);
+    var start: fiber.Event = .{};
+    var group = try fiber.Group(anyerror!void).initCapacity(alloc, caller_count);
+    defer group.deinit();
+    start.setRunning();
+    defer {
+        if (start.isRunning()) start.setDone();
+        _ = group.wait();
+    }
+
+    const Caller = struct {
+        fn run(start_event: *fiber.Event, out: []u64) anyerror!void {
+            start_event.waitForDone();
+            for (out) |*value|
+                value.* = try utils.coarse_clock.nextUuidv7Timestamp();
+        }
+    };
+    const before = try clock.nextUuidv7Timestamp();
+    const worker_count = @min(4, fiber.runtime().workers.len);
+    for (0..caller_count) |caller_idx| {
+        const offset = caller_idx * per_caller;
+        // High-priority fibers stay on their assigned worker.
+        try group.spawn(.{
+            .priority = .high,
+            .worker_id = @intCast(caller_idx % worker_count),
+        }, Caller.run, .{ &start, values[offset..][0..per_caller] });
+    }
+    start.setDone();
+    for (group.wait()) |result| try result;
+    const after = try clock.nextUuidv7Timestamp();
+
+    for (0..caller_count) |caller_idx| {
+        const offset = caller_idx * per_caller;
+        const issued = values[offset..][0..per_caller];
+        try std.testing.expect(issued[0] > before);
+        for (issued[0 .. issued.len - 1], issued[1..]) |previous, next|
+            try std.testing.expect(next > previous);
+        try std.testing.expect(issued[issued.len - 1] < after);
+    }
+    // Collection order is not issuance order; only sorted values
+    // must increase across callers, with no duplicates.
+    std.mem.sort(u64, values, {}, comptime std.sort.asc(u64));
+    for (values[0 .. values.len - 1], values[1..]) |previous, next|
+        try std.testing.expect(next > previous);
+}
+
 test "CoarseClock: a gap lands in the first bound it fits under" {
     const clock = utils.coarse_clock;
     var buf: [512]u8 = undefined;

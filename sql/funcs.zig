@@ -7,6 +7,8 @@
 //! nowhere else: parse, bind and eval read the entry.
 
 const std = @import("std");
+const fiber = @import("zfiber");
+const utils = @import("utils");
 
 const pgwire = @import("pgwire");
 
@@ -35,9 +37,9 @@ pub const Func = struct {
 
     pub const Kind = enum { string, number };
 
-    /// What a call's arguments may be. Every function takes what a
-    /// Scalar holds, strings and numbers; a NULL-only argument fits
-    /// any function.
+    /// What a call's arguments may be: strings and numbers; a
+    /// NULL-only argument fits any function. UUID results are not
+    /// accepted as arguments.
     pub const Args = union(enum) {
         /// Strings and numbers mixed freely.
         scalar,
@@ -509,6 +511,7 @@ pub fn scalarText(arloc: std.mem.Allocator, s: Scalar) EvalError!String {
             d.format(&aw.writer) catch return error.OutOfMemory;
             return aw.written();
         },
+        .uuid => unreachable,
     }
 }
 
@@ -772,7 +775,7 @@ fn evalAbs(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
             d.negated() catch return error.NumericOutOfRange
         else
             d },
-        .text => unreachable,
+        .text, .uuid => unreachable,
     };
 }
 
@@ -790,7 +793,7 @@ fn evalSign(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
         .int => |n| .{ .int = std.math.sign(n) },
         .float => |f| .{ .float = std.math.sign(f) },
         .numeric => |d| .{ .numeric = Numeric.fromInt(std.math.sign(d.coef)) },
-        .text => unreachable,
+        .text, .uuid => unreachable,
     };
 }
 
@@ -881,7 +884,7 @@ fn rounded(args: []const Scalar, mode: Rounding) EvalError!Scalar {
             const r = d.roundTo(p, mode) catch return error.NumericOutOfRange;
             return .{ .numeric = r };
         },
-        .text => unreachable,
+        .text, .uuid => unreachable,
     }
 }
 
@@ -964,7 +967,7 @@ fn toFloat(s: Scalar) f64 {
         .int => |n| @floatFromInt(n),
         .float => |f| f,
         .numeric => |d| d.toFloat(),
-        .text => unreachable,
+        .text, .uuid => unreachable,
     };
 }
 
@@ -979,7 +982,7 @@ fn intArg(s: Scalar) EvalError!i128 {
             error.IntOutOfRange,
         .numeric => |d| (d.rescale(0, .trunc) catch
             return error.IntOutOfRange).coef,
-        .text => unreachable,
+        .text, .uuid => unreachable,
     };
 }
 
@@ -1028,6 +1031,30 @@ fn evalCurrentSchema(
     return .{ .text = "public" };
 }
 
+// ---- UUIDs ----------------------------------------------------------
+
+pub const uuidv7: Func = .{
+    .name = "uuidv7",
+    .min_args = 0,
+    .max_args = 0,
+    .args = .scalar,
+    .result = .{ .fixed = .uuid },
+    .eval = .{ .strict = evalUuidv7 },
+};
+
+fn evalUuidv7(_: std.mem.Allocator, _: []const Scalar) EvalError!?Scalar {
+    const timestamp = utils.coarse_clock.nextUuidv7Timestamp() catch
+        return error.NumericOutOfRange;
+    var uuid: [16]u8 = undefined;
+    std.mem.writeInt(u48, uuid[0..6], @intCast(timestamp >> 12), .big);
+    // Insert the version nibble between milliseconds and sequence.
+    const sequence: u16 = @intCast(timestamp & 0x0fff);
+    std.mem.writeInt(u16, uuid[6..8], 0x7000 | sequence, .big);
+    fiber.random().bytes(uuid[8..]);
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    return .{ .uuid = uuid };
+}
+
 // ---- lookup ---------------------------------------------------------
 
 const table = [_]*const Func{
@@ -1041,6 +1068,7 @@ const table = [_]*const Func{
     &pow,      &sqrt,        &md5,              &strpos,
     &position, &reverse,     &repeat,           &lpad,
     &rpad,     &split_part,  &version,          &current_schema,
+    &uuidv7,
 };
 
 const by_name = std.StaticStringMap(*const Func).initComptime(blk: {

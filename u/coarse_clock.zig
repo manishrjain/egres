@@ -158,3 +158,39 @@ pub fn writeGapMetrics(w: *std.Io.Writer) !void {
 pub inline fn ms() i64 {
     return cached_ms.load(.acquire);
 }
+
+pub const Uuidv7Issuer = struct {
+    last: std.atomic.Value(u64) = .init(0),
+
+    /// The low 12 bits are a logical sequence, not a measured
+    /// sub-millisecond fraction. Callers supply Unix milliseconds.
+    pub fn next(
+        self: *Uuidv7Issuer,
+        now_ms: i64,
+    ) error{TimestampOutOfRange}!u64 {
+        const wall_ms = std.math.cast(u48, now_ms) orelse
+            return error.TimestampOutOfRange;
+        const floor = @as(u64, wall_ms) << 12;
+        var last = self.last.load(.monotonic);
+        while (true) {
+            if (last == std.math.maxInt(u60))
+                return error.TimestampOutOfRange;
+
+            const timestamp = @max(floor, last + 1);
+            last = self.last.cmpxchgWeak(
+                last,
+                timestamp,
+                .monotonic,
+                .monotonic,
+            ) orelse return timestamp;
+        }
+    }
+};
+
+// Separate from cached_ms: sequence carry must not advance wall time.
+var uuidv7_issuer: Uuidv7Issuer align(std.atomic.cache_line) = .{};
+
+/// Process-lifetime UUIDv7 millisecond/sequence prefix.
+pub fn nextUuidv7Timestamp() error{TimestampOutOfRange}!u64 {
+    return uuidv7_issuer.next(ms());
+}

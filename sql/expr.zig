@@ -40,7 +40,7 @@ const Func = _funcs.Func;
 /// — integers compute in i128, floats in f64, text is bytes for `||`
 /// — and the result is coerced to the target column or widened to a
 /// cell of its own type, unless the root is a leaf: then it IS the
-/// cell (any type; Scalar never sees a date or a uuid). Children are
+/// cell (any type; Scalar never sees a date). Children are
 /// pointers only because a union cannot hold itself by value.
 /// One row an expression is evaluated against: a slot per FROM source
 /// (scope.zig), each its table and its stored item, and where a
@@ -205,6 +205,7 @@ pub const Node = union(enum) {
             .float => |f| .{ .float8 = f },
             .numeric => |d| .{ .numeric = d },
             .text => |t| .{ .text = t },
+            .uuid => |u| .{ .uuid = u },
         };
     }
 
@@ -473,7 +474,7 @@ fn roundToInt(s: Scalar) EvalError!i128 {
 
             return @intFromFloat(r);
         },
-        .int, .text => unreachable,
+        .int, .text, .uuid => unreachable,
     }
 }
 
@@ -715,10 +716,11 @@ pub const Scalar = union(enum) {
     float: f64,
     numeric: Numeric,
     text: String,
+    uuid: [16]u8,
 };
 
 /// A cell as an operand; null for SQL NULL and for a cell of a kind
-/// no operator or function takes (a date, a uuid), which bind keeps
+/// no operator or function takes (a date), which bind keeps
 /// away from them.
 fn scalarOf(v: Value) ?Scalar {
     return switch (v) {
@@ -726,6 +728,7 @@ fn scalarOf(v: Value) ?Scalar {
         inline .float4, .float8 => |f| .{ .float = f },
         .numeric => |d| .{ .numeric = d },
         .text => |s| .{ .text = s },
+        .uuid => |u| .{ .uuid = u },
         else => null,
     };
 }
@@ -748,11 +751,12 @@ pub fn compare(x: Value, y: Value) std.math.Order {
     return _value.orderValues(x, y);
 }
 
-/// Two scalars of one kind: text bytewise, numbers as floats when
+/// Two scalars of one kind: text and UUIDs bytewise, numbers as floats when
 /// either is one, exactly otherwise. A float NaN is the largest number
 /// and equal to itself, as in PG (value.orderFloats).
 pub fn orderScalars(x: Scalar, y: Scalar) std.math.Order {
     if (x == .text) return std.mem.order(u8, x.text, y.text);
+    if (x == .uuid) return std.mem.order(u8, &x.uuid, &y.uuid);
     if (x == .float or y == .float)
         return _value.orderFloats(toFloat(x), toFloat(y));
     if (x == .int and y == .int) return std.math.order(x.int, y.int);
@@ -781,7 +785,7 @@ fn toFloat(s: Scalar) f64 {
         .int => |n| @floatFromInt(n),
         .float => |f| f,
         .numeric => |d| d.toFloat(),
-        .text => unreachable,
+        .text, .uuid => unreachable,
     };
 }
 
@@ -791,7 +795,7 @@ pub fn toNumeric(s: Scalar) Numeric {
     return switch (s) {
         .int => |n| Numeric.fromInt(n),
         .numeric => |d| d,
-        .float, .text => unreachable,
+        .float, .text, .uuid => unreachable,
     };
 }
 
@@ -875,6 +879,10 @@ fn coerceScalar(
     s: Scalar,
     target: *const Column,
 ) EvalError!Value {
+    if (s == .uuid) {
+        std.debug.assert(target.ty == .uuid);
+        return .{ .uuid = s.uuid };
+    }
     if (s == .text) {
         return _value.textToColumn(arloc, target, s.text) catch |err|
             switch (err) {
