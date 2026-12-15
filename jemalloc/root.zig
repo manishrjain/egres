@@ -73,6 +73,12 @@ pub const default_configuration =
     // silently drop the first option and warn about the second.
     (if (builtin.os.tag == .linux)
         "percpu_arena:percpu," ++
+            // Any count: with percpu arenas jemalloc raises it to the
+            // CPUs. Given at all so that under an affinity mask
+            // (taskset, numactl) it keeps the per-CPU arenas, which it
+            // otherwise drops as the CPU count reads as not
+            // deterministic, and abort_conf then ends the process.
+            "narenas:1," ++
             "background_thread:true," ++
             "max_background_threads:2,"
     else
