@@ -928,8 +928,23 @@ expect "numeric: trailing zeros of the scale are printed" "12.50" \
 expect "numeric: an exponent literal" "1000" v "SELECT raw FROM nm WHERE id = 2;"
 expect "numeric: past the precision is 22003" "out of range" \
     q "INSERT INTO nm VALUES (3, 123456789.99, 0);"
-expect "numeric: NaN is not a value" "invalid" \
-    q "INSERT INTO nm VALUES (3, 'NaN', 0);"
+expect "numeric: NaN is a value in any column" "NaN|NaN" \
+    v "INSERT INTO nm VALUES (3, 'NaN', ' nan ') RETURNING price, raw;"
+expect "numeric: NaN equals NaN and is above every number" "3" \
+    v "SELECT id FROM nm WHERE price = 'NaN' AND price > 99999999;"
+expect "numeric: Infinity in a bare numeric" "-Infinity" \
+    v "INSERT INTO nm VALUES (4, 0, '-inf') RETURNING raw;"
+expect "numeric: Infinity in a numeric(p, s) is 22003" "out of range" \
+    q "INSERT INTO nm VALUES (5, 'Infinity', 0);"
+expect "numeric: NaN through arithmetic" "NaN|NaN" \
+    v "SELECT raw + 1, raw * 0 FROM nm WHERE id = 3;"
+expect "numeric: Infinity through arithmetic" "-Infinity|NaN|0" \
+    v "SELECT raw - 1, raw * 0, 1 / raw FROM nm WHERE id = 4;"
+expect "numeric: NaN to an integer has no value" "out of range" \
+    q "SELECT raw::int4 FROM nm WHERE id = 3;"
+expect "numeric: NaN through a float cast" "NaN" \
+    v "SELECT 'NaN'::float8::numeric;"
+q "DELETE FROM nm WHERE id IN (3, 4);" >/dev/null
 expect "numeric: a precision past 38 is accepted as declared" "CREATE TABLE" \
     q "CREATE TABLE nw (v numeric(210, 10), w numeric(1000, 50));"
 expect "numeric: a 38-digit value fits the wide column" "1234567890.1234567890" \

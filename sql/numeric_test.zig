@@ -55,7 +55,7 @@ test "sql.numeric: parse keeps the scale, format keeps every digit" {
         try testing.expectEqualStrings(case.out, try text(a, d));
     }
     const bad_texts = [_]String{
-        "", "-", "1.2.3", "abc", "1e", "NaN", "Infinity", "1 2",
+        "", "-", "1.2.3", "abc", "1e", "1 2",
     };
     // An underscore at an edge of the digits, and a radix number
     // with no digits, a point, or a digit past its radix.
@@ -236,14 +236,111 @@ test "sql.numeric: arithmetic is exact" {
     try testing.expectEqualStrings("1.5", try text(a, from_float));
 }
 
+test "sql.numeric: NaN and the infinities parse, print, order and compute" {
+    // Every spelling Postgres takes, any case, sign on an infinity.
+    const nan = try Numeric.parse(" NaN ");
+    try testing.expect(nan.isNaN());
+    try testing.expectError(error.InvalidNumeric, Numeric.parse("-nan"));
+    try testing.expectError(error.InvalidNumeric, Numeric.parse("+NaN"));
+    try testing.expect((try Numeric.parse("inf")).eql(Numeric.inf));
+    try testing.expect((try Numeric.parse("+Infinity")).eql(Numeric.inf));
+    try testing.expect((try Numeric.parse(" -inf ")).eql(Numeric.neg_inf));
+    try testing.expectError(error.InvalidNumeric, Numeric.parse("nana"));
+    for ([_]struct { d: Numeric, text: String }{
+        .{ .d = Numeric.nan, .text = "NaN" },
+        .{ .d = Numeric.inf, .text = "Infinity" },
+        .{ .d = Numeric.neg_inf, .text = "-Infinity" },
+    }) |case| {
+        var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer aw.deinit();
+        try case.d.format(&aw.writer);
+        try testing.expectEqualStrings(case.text, aw.written());
+    }
+
+    // -Infinity < finite < Infinity < NaN; NaN equals NaN.
+    const one = Numeric.fromInt(1);
+    try testing.expectEqual(
+        std.math.Order.lt,
+        Numeric.order(Numeric.neg_inf, one),
+    );
+    try testing.expectEqual(std.math.Order.lt, Numeric.order(one, Numeric.inf));
+    try testing.expectEqual(
+        std.math.Order.lt,
+        Numeric.order(Numeric.inf, Numeric.nan),
+    );
+    try testing.expectEqual(
+        std.math.Order.eq,
+        Numeric.order(Numeric.nan, Numeric.nan),
+    );
+    try testing.expect(Numeric.nan.eql(Numeric.nan));
+    try testing.expect(!Numeric.inf.eql(Numeric.neg_inf));
+
+    // Arithmetic by the float rules.
+    try testing.expect((try Numeric.add(Numeric.nan, one)).isNaN());
+    try testing.expect((try Numeric.add(Numeric.inf, one)).eql(Numeric.inf));
+    try testing.expect((try Numeric.add(Numeric.inf, Numeric.neg_inf)).isNaN());
+    try testing.expect(
+        (try Numeric.sub(one, Numeric.inf)).eql(Numeric.neg_inf),
+    );
+    try testing.expect((try Numeric.mul(Numeric.inf, Numeric.zero)).isNaN());
+    try testing.expect(
+        (try Numeric.mul(Numeric.inf, Numeric.fromInt(-2)))
+            .eql(Numeric.neg_inf),
+    );
+    try testing.expect((try Numeric.div(Numeric.nan, Numeric.zero)).isNaN());
+    try testing.expect((try Numeric.div(one, Numeric.inf)).eql(Numeric.zero));
+    try testing.expect((try Numeric.div(Numeric.inf, Numeric.inf)).isNaN());
+    try testing.expect(
+        (try Numeric.div(Numeric.neg_inf, one)).eql(Numeric.neg_inf),
+    );
+    try testing.expectError(
+        error.DivisionByZero,
+        Numeric.div(Numeric.inf, Numeric.zero),
+    );
+    try testing.expect((try Numeric.mod(Numeric.nan, Numeric.zero)).isNaN());
+    try testing.expect((try Numeric.mod(Numeric.inf, one)).isNaN());
+    try testing.expect((try Numeric.mod(one, Numeric.inf)).eql(one));
+    try testing.expect((try Numeric.neg_inf.negated()).eql(Numeric.inf));
+    try testing.expect((try Numeric.nan.rescale(2, .round)).isNaN());
+    try testing.expect((try Numeric.inf.roundTo(-2, .round)).eql(Numeric.inf));
+
+    // Through a float and back.
+    try testing.expect(std.math.isNan(Numeric.nan.toFloat()));
+    try testing.expect(std.math.isInf(Numeric.neg_inf.toFloat()));
+    try testing.expect((try Numeric.fromFloat(std.math.nan(f64))).isNaN());
+    try testing.expect(
+        (try Numeric.fromFloat(-std.math.inf(f64))).eql(Numeric.neg_inf),
+    );
+
+    // NaN fits any column; an infinity none with a declared precision.
+    var col = sql.table.Column{
+        .column_id = 1,
+        .pos = 0,
+        .name = "n",
+        .ty = .numeric,
+        .pkey_position = null,
+        .type_mod = (5 << 16) | 2,
+    };
+    try testing.expect((try sql.value.fitNumeric(Numeric.nan, &col)).isNaN());
+    try testing.expectError(
+        error.NumericOutOfRange,
+        sql.value.fitNumeric(Numeric.inf, &col),
+    );
+    col.type_mod = null;
+    try testing.expect(
+        (try sql.value.fitNumeric(Numeric.inf, &col)).eql(Numeric.inf),
+    );
+}
+
 test "sql.numeric: the index key orders as the values do" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const ordered = [_]String{
-        "-1000", "-999.9", "-1.5", "-1.23", "-1",  "-0.5", "-0.001",
-        "0",     "0.0001", "0.5",  "0.999", "1",   "1.2",  "1.23",
-        "9.99",  "10",     "10.5", "99",    "100", "1e10",
+        "-inf",   "-1000", "-999.9", "-1.5", "-1.23", "-1",  "-0.5",
+        "-0.001", "0",     "0.0001", "0.5",  "0.999", "1",   "1.2",
+        "1.23",   "9.99",  "10",     "10.5", "99",    "100", "1e10",
+        "1e37",   "inf",   "nan",
     };
     var keys: std.ArrayList(String) = .empty;
     for (ordered) |t| {
@@ -276,11 +373,14 @@ test "sql.numeric: the binary wire format round-trips through numeric_send" {
         try testing.expectEqual(d.coef, back.coef);
         try testing.expectEqual(d.scale, back.scale);
     }
-    // NaN (sign 0xC000) is refused; so is a short frame.
-    try testing.expectError(
-        error.InvalidNumeric,
-        Numeric.decodeBinary(&.{ 0, 0, 0, 0, 0xC0, 0, 0, 0 }),
-    );
+    // The specials are a sign alone; a short frame is refused.
+    for ([_]Numeric{ Numeric.nan, Numeric.inf, Numeric.neg_inf }) |d| {
+        var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer aw.deinit();
+        try sql.value.valueToBinary(&aw.writer, null, .{ .numeric = d });
+        try testing.expect((try Numeric.decodeBinary(aw.written())).eql(d));
+    }
+    try testing.expect((try Numeric.decodeBinary(&.{ 0, 0, 0, 0, 0xC0, 0, 0, 0 })).isNaN());
     try testing.expectError(
         error.InvalidNumeric,
         Numeric.decodeBinary(&.{ 0, 1 }),

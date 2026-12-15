@@ -461,6 +461,8 @@ fn castCell(
 fn roundToInt(s: Scalar) EvalError!i128 {
     switch (s) {
         .numeric => |d| {
+            if (d.isSpecial()) return error.IntOutOfRange;
+
             const whole = d.rescale(0, .round) catch return error.IntOutOfRange;
             return whole.coef;
         },
@@ -539,6 +541,8 @@ fn literalValue(
 /// is a float8, the only cell that holds it.
 fn numberFromText(text: String) BindError!Value {
     if (std.fmt.parseInt(i64, text, 10)) |n| return .{ .int8 = n } else |_| {}
+    // 'NaN' and 'inf' read as numeric only where a numeric is asked
+    // for; on their own they are words.
     const d = Numeric.parse(text) catch |err| switch (err) {
         error.NumericOutOfRange => {
             const f = std.fmt.parseFloat(f64, text) catch
@@ -547,6 +551,8 @@ fn numberFromText(text: String) BindError!Value {
         },
         else => return error.InvalidValue,
     };
+    if (d.isSpecial()) return error.InvalidValue;
+
     return .{ .numeric = d };
 }
 

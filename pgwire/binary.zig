@@ -116,6 +116,17 @@ pub fn decodeFloat8(bytes: String) DecodeError!f64 {
 // (zero is no digits at all); `dscale` keeps the scale regardless.
 
 pub const numeric_sign_neg: u16 = 0x4000;
+pub const numeric_sign_nan: u16 = 0xC000;
+pub const numeric_sign_pinf: u16 = 0xD000;
+pub const numeric_sign_ninf: u16 = 0xF000;
+
+/// NaN or an infinity: no digits, the sign says which.
+pub fn encodeNumericSpecial(w: *std.Io.Writer, sign: u16) !void {
+    try w.writeInt(u16, 0, .big);
+    try w.writeInt(i16, 0, .big);
+    try w.writeInt(u16, sign, .big);
+    try w.writeInt(u16, 0, .big);
+}
 
 /// Encode `coef` × 10^-`scale`, a 38-digit coefficient at most. For
 /// coef -12345678 and scale 3, which is -12345.678, the frame is

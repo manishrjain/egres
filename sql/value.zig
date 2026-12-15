@@ -339,8 +339,11 @@ pub fn fitNumeric(
     const mod = col.type_mod orelse return d;
     const precision: u16 = @intCast(mod >> 16);
     const scale: u16 = @intCast(mod & 0xFFFF);
-    // A value holds at most `max_digits`, so a scale past that fits
-    // nothing (rescale), and a precision past that fits every value.
+    // NaN fits any column, an infinity none with a declared
+    // precision, as in Postgres. A finite value holds at most
+    // `max_digits`, so a scale past that fits nothing (rescale), and
+    // a precision past that fits every value.
+    if (d.isSpecial()) return if (d.isNaN()) d else error.NumericOutOfRange;
     if (scale > numeric.max_digits) return error.NumericOutOfRange;
 
     const r = d.rescale(@intCast(scale), .round) catch
@@ -562,7 +565,14 @@ pub fn valueToBinary(w: *std.Io.Writer, col: ?*const Column, v: Value) !void {
             .big,
         ),
         .bytea => |b| try w.writeAll(b),
-        .numeric => |d| try pgwire.binary.encodeNumeric(w, d.coef, d.scale),
+        .numeric => |d| if (d.special()) |s|
+            try pgwire.binary.encodeNumericSpecial(w, switch (s) {
+                .nan => pgwire.binary.numeric_sign_nan,
+                .inf => pgwire.binary.numeric_sign_pinf,
+                .neg_inf => pgwire.binary.numeric_sign_ninf,
+            })
+        else
+            try pgwire.binary.encodeNumeric(w, d.coef, d.scale),
         .uuid => |u| try w.writeAll(&u),
         .text, .time, .interval => try valueToText(w, col, v),
     }

@@ -789,7 +789,10 @@ fn evalSign(_: std.mem.Allocator, args: []const Scalar) EvalError!?Scalar {
     return switch (args[0]) {
         .int => |n| .{ .int = std.math.sign(n) },
         .float => |f| .{ .float = std.math.sign(f) },
-        .numeric => |d| .{ .numeric = Numeric.fromInt(std.math.sign(d.coef)) },
+        .numeric => |d| .{ .numeric = if (d.isNaN())
+            d
+        else
+            Numeric.fromInt(std.math.sign(d.coef)) },
         .text => unreachable,
     };
 }
@@ -977,8 +980,10 @@ fn intArg(s: Scalar) EvalError!i128 {
             @intFromFloat(@trunc(f))
         else
             error.IntOutOfRange,
-        .numeric => |d| (d.rescale(0, .trunc) catch
-            return error.IntOutOfRange).coef,
+        .numeric => |d| if (d.isSpecial())
+            error.IntOutOfRange
+        else
+            (d.rescale(0, .trunc) catch return error.IntOutOfRange).coef,
         .text => unreachable,
     };
 }

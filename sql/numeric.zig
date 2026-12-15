@@ -7,15 +7,24 @@
 //! Postgres allows more, and a value past it is out of range here
 //! (22003). Arithmetic computes wider and rounds fractional digits
 //! away until the result fits, failing only when its integer digits
-//! alone do not. NaN and Infinity are not values here.
+//! alone do not. NaN, Infinity and -Infinity are values, as in
+//! Postgres: NaN is above every number and equal to itself, and
+//! both pass through arithmetic by the float rules.
 
 const std = @import("std");
 const utils = @import("utils");
 const String = utils.String;
+const binary = @import("pgwire").binary;
 
 /// The most digits a coefficient holds, the limit of a column's
 /// precision and of a cell's scale.
 pub const max_digits: u8 = 38;
+
+/// The scale that marks NaN and the infinities, past any a finite
+/// value has: the coefficient is then 0 for NaN, 1 for Infinity and
+/// -1 for -Infinity. The row stores the pair as it is; the key and
+/// the wire spell them their own way (encodeKey, decodeBinary).
+pub const special_scale: u8 = 0xFF;
 
 pub const Error = error{ InvalidNumeric, NumericOutOfRange, DivisionByZero };
 
@@ -44,9 +53,49 @@ pub const Numeric = struct {
     scale: u8,
 
     pub const zero: Numeric = .{ .coef = 0, .scale = 0 };
+    pub const nan = ofSpecial(.nan);
+    pub const inf = ofSpecial(.inf);
+    pub const neg_inf = ofSpecial(.neg_inf);
+
+    /// The values with no digits, held under `special_scale` with the
+    /// coefficient saying which one.
+    pub const Special = enum(i2) { neg_inf = -1, nan = 0, inf = 1 };
+
+    fn ofSpecial(s: Special) Numeric {
+        return .{ .coef = @intFromEnum(s), .scale = special_scale };
+    }
 
     pub fn fromInt(n: i128) Numeric {
         return .{ .coef = n, .scale = 0 };
+    }
+
+    pub fn isSpecial(self: Numeric) bool {
+        return self.scale == special_scale;
+    }
+
+    /// Which special this is; null for a value with digits.
+    pub fn special(self: Numeric) ?Special {
+        if (!self.isSpecial()) return null;
+
+        return @enumFromInt(@as(i2, @intCast(self.coef)));
+    }
+
+    pub fn isNaN(self: Numeric) bool {
+        return self.special() == .nan;
+    }
+
+    pub fn isInf(self: Numeric) bool {
+        const s = self.special() orelse return false;
+        return s != .nan;
+    }
+
+    /// An infinity's sign, 1 or -1; anything else is 0.
+    fn infSign(self: Numeric) i128 {
+        return switch (self.special() orelse return 0) {
+            .inf => 1,
+            .neg_inf => -1,
+            .nan => 0,
+        };
     }
 
     /// Postgres's numeric input: an optional sign, then digits with
@@ -59,9 +108,16 @@ pub const Numeric = struct {
     /// negative.
     pub fn parse(raw_text: String) Error!Numeric {
         var text = std.mem.trim(u8, raw_text, " \t\r\n");
+        // Postgres's spellings, any case: NaN takes no sign, an
+        // infinity either.
+        if (std.ascii.eqlIgnoreCase(text, "nan")) return nan;
+
         const neg = text.len > 0 and text[0] == '-';
         if (text.len > 0 and (text[0] == '-' or text[0] == '+'))
             text = text[1..];
+        if (std.ascii.eqlIgnoreCase(text, "inf") or
+            std.ascii.eqlIgnoreCase(text, "infinity"))
+            return if (neg) neg_inf else inf;
 
         if (radixOf(text)) |base| {
             // One underscore may follow the prefix, `0x_FF`.
@@ -129,6 +185,11 @@ pub const Numeric = struct {
     /// scale, every fractional digit kept (`12.50` at scale 2), as
     /// Postgres prints a numeric.
     pub fn format(self: Numeric, w: *std.Io.Writer) !void {
+        if (self.special()) |s| return w.writeAll(switch (s) {
+            .nan => "NaN",
+            .inf => "Infinity",
+            .neg_inf => "-Infinity",
+        });
         var buf: [40]u8 = undefined;
         const mag: u128 = @abs(self.coef);
         const digits = std.fmt.bufPrint(&buf, "{d}", .{mag}) catch unreachable;
@@ -148,6 +209,11 @@ pub const Numeric = struct {
 
     /// The nearest f64, for an operation with a float.
     pub fn toFloat(self: Numeric) f64 {
+        if (self.special()) |s| return switch (s) {
+            .nan => std.math.nan(f64),
+            .inf => std.math.inf(f64),
+            .neg_inf => -std.math.inf(f64),
+        };
         const c: f64 = @floatFromInt(self.coef);
         return c / std.math.pow(f64, 10, @floatFromInt(self.scale));
     }
@@ -155,7 +221,9 @@ pub const Numeric = struct {
     /// A float as a decimal, from its shortest round-trip text: 1.5
     /// is 15 at scale 1, not the binary expansion.
     pub fn fromFloat(f: f64) Error!Numeric {
-        if (!std.math.isFinite(f)) return error.InvalidNumeric;
+        if (std.math.isNan(f)) return nan;
+        if (std.math.isInf(f)) return if (f > 0) inf else neg_inf;
+
         var buf: [64]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "{d}", .{f}) catch
             return error.NumericOutOfRange;
@@ -165,7 +233,8 @@ pub const Numeric = struct {
     /// The same value at `scale`, more fractional digits as zeros,
     /// fewer by `mode`.
     pub fn rescale(self: Numeric, scale: u8, mode: Rounding) Error!Numeric {
-        if (scale == self.scale) return self;
+        if (scale == self.scale or self.isSpecial()) return self;
+
         if (scale > self.scale) {
             const wide = @as(i256, self.coef) * pow10(scale - self.scale);
             return .{ .coef = try fit(wide), .scale = scale };
@@ -178,6 +247,8 @@ pub const Numeric = struct {
     /// ROUND(x, places) and its kin: to `places` fractional digits, or
     /// for a negative count to tens, hundreds, as a whole number.
     pub fn roundTo(self: Numeric, places: i32, mode: Rounding) Error!Numeric {
+        if (self.isSpecial()) return self;
+
         if (places >= 0) {
             const scale: u8 = @intCast(@min(places, max_digits));
             return self.rescale(scale, mode);
@@ -191,14 +262,19 @@ pub const Numeric = struct {
 
     /// Whether the value fits a column of `precision` digits at this
     /// scale: Postgres's "numeric field overflow", an absolute value
-    /// at or past 10^(precision - scale).
+    /// at or past 10^(precision - scale). NaN fits any column; an
+    /// infinity fits none with a declared precision, as in Postgres.
     pub fn fitsPrecision(self: Numeric, precision: u8) bool {
+        if (self.isSpecial()) return self.isNaN();
+
         return @as(i256, @abs(self.coef)) < pow10(precision);
     }
 
     /// The value with no trailing fractional zeros: 1.50 as 1.5, the
     /// form equality and the index key read.
     pub fn normalized(self: Numeric) Numeric {
+        if (self.isSpecial()) return self;
+
         var d = self;
         while (d.scale > 0 and @rem(d.coef, 10) == 0) {
             d.coef = @divExact(d.coef, 10);
@@ -207,7 +283,15 @@ pub const Numeric = struct {
         return d;
     }
 
+    /// NaN is above every number and equal to itself; an infinity
+    /// is beyond every finite value on its side.
     pub fn order(a: Numeric, b: Numeric) std.math.Order {
+        if (a.isSpecial() or b.isSpecial()) {
+            const ra = a.rank();
+            const rb = b.rank();
+            if (ra != rb) return std.math.order(ra, rb);
+            if (ra != 0) return .eq;
+        }
         const s = @max(a.scale, b.scale);
         const x = @as(i256, a.coef) * pow10(s - a.scale);
         const y = @as(i256, b.coef) * pow10(s - b.scale);
@@ -218,9 +302,30 @@ pub const Numeric = struct {
         return order(a, b) == .eq;
     }
 
+    /// Where a value stands among the specials: -Infinity, then
+    /// every finite value, then Infinity, then NaN.
+    fn rank(self: Numeric) i8 {
+        return switch (self.special() orelse return 0) {
+            .neg_inf => -1,
+            .inf => 1,
+            .nan => 2,
+        };
+    }
+
     /// Sum and difference at the wider scale, product at the summed
-    /// scale, each brought back to `max_digits` (fitRounded).
+    /// scale, each brought back to `max_digits` (fitRounded). A NaN
+    /// operand gives NaN; an infinity follows the float rules, so
+    /// Infinity - Infinity and Infinity * 0 are NaN.
     pub fn add(a: Numeric, b: Numeric) Error!Numeric {
+        if (a.isSpecial() or b.isSpecial()) {
+            if (a.isNaN() or b.isNaN()) return nan;
+
+            const sa = a.infSign();
+            const sb = b.infSign();
+            if (sa != 0 and sb != 0 and sa != sb) return nan;
+
+            return if (sa != 0) a else b;
+        }
         const s = @max(a.scale, b.scale);
         const x = @as(i256, a.coef) * pow10(s - a.scale);
         const y = @as(i256, b.coef) * pow10(s - b.scale);
@@ -228,10 +333,17 @@ pub const Numeric = struct {
     }
 
     pub fn sub(a: Numeric, b: Numeric) Error!Numeric {
-        return add(a, .{ .coef = -b.coef, .scale = b.scale });
+        return add(a, try b.negated());
     }
 
     pub fn mul(a: Numeric, b: Numeric) Error!Numeric {
+        if (a.isSpecial() or b.isSpecial()) {
+            if (a.isNaN() or b.isNaN()) return nan;
+            if (a.coef == 0 or b.coef == 0) return nan;
+
+            const neg = (a.coef < 0) != (b.coef < 0);
+            return if (neg) neg_inf else inf;
+        }
         const wide = @as(i256, a.coef) * @as(i256, b.coef);
         return fitRounded(wide, @as(u16, a.scale) + b.scale);
     }
@@ -241,6 +353,15 @@ pub const Numeric = struct {
     /// 0.3333333333333333. Postgres keeps a few digits more for a
     /// large quotient; the common cases agree.
     pub fn div(a: Numeric, b: Numeric) Error!Numeric {
+        if (a.isSpecial() or b.isSpecial()) {
+            if (a.isNaN() or b.isNaN()) return nan;
+            if (a.isInf() and b.isInf()) return nan;
+            if (b.isInf()) return zero;
+            if (b.coef == 0) return error.DivisionByZero;
+
+            const neg = (a.coef < 0) != (b.coef < 0);
+            return if (neg) neg_inf else inf;
+        }
         if (b.coef == 0) return error.DivisionByZero;
         const rs: u8 = @max(a.scale, 16);
         // q at scale rs: a.coef × 10^(rs - a.scale + b.scale) / b.coef,
@@ -264,6 +385,10 @@ pub const Numeric = struct {
     /// Remainder with the dividend's sign, at the wider scale, as
     /// Postgres's numeric `%`.
     pub fn mod(a: Numeric, b: Numeric) Error!Numeric {
+        if (a.isSpecial() or b.isSpecial()) {
+            if (a.isNaN() or b.isNaN() or a.isInf()) return nan;
+            return a;
+        }
         if (b.coef == 0) return error.DivisionByZero;
         const s = @max(a.scale, b.scale);
         const x = @as(i256, a.coef) * pow10(s - a.scale);
@@ -272,6 +397,7 @@ pub const Numeric = struct {
     }
 
     pub fn negated(self: Numeric) Error!Numeric {
+        if (self.isNaN()) return self;
         if (self.coef == std.math.minInt(i128)) return error.NumericOutOfRange;
         return .{ .coef = -self.coef, .scale = self.scale };
     }
@@ -281,12 +407,21 @@ pub const Numeric = struct {
     /// exponent (the count of integer digits, negative for a fraction
     /// with leading zeros) then the significant digits, a negative
     /// number's bytes complemented so its order reverses. Trailing
-    /// zeros are dropped first, so 1.5 and 1.50 share a key.
+    /// zeros are dropped first, so 1.5 and 1.50 share a key. The
+    /// specials take the ends without moving a finite key: -Infinity
+    /// is the negative prefix alone, before every negative; Infinity
+    /// is the positive prefix with an exponent no finite value
+    /// reaches; NaN a prefix of its own above both.
     pub fn encodeKey(
         self: Numeric,
         a: std.mem.Allocator,
         out: *std.ArrayList(u8),
     ) !void {
+        if (self.special()) |s| return switch (s) {
+            .nan => out.append(a, 3),
+            .inf => out.appendSlice(a, &.{ 2, 0xFF, 0xFF, 0xFF, 0xFF }),
+            .neg_inf => out.append(a, 0),
+        };
         const n = self.normalized();
         if (n.coef == 0) return out.append(a, 1);
 
@@ -312,7 +447,7 @@ pub const Numeric = struct {
 
     /// Postgres's binary numeric (pgwire.binary.encodeNumeric is the
     /// other direction): base-10000 digits at a weight, a sign, the
-    /// display scale. NaN and the infinities are refused.
+    /// display scale. NaN and the infinities are a sign alone.
     pub fn decodeBinary(bytes: String) Error!Numeric {
         if (bytes.len < 8) return error.InvalidNumeric;
         const ndigits = std.mem.readInt(u16, bytes[0..2], .big);
@@ -321,7 +456,13 @@ pub const Numeric = struct {
         const dscale = std.mem.readInt(u16, bytes[6..8], .big);
         if (bytes.len != 8 + 2 * @as(usize, ndigits))
             return error.InvalidNumeric;
-        if (sign != 0 and sign != 0x4000) return error.InvalidNumeric;
+        switch (sign) {
+            0, 0x4000 => {},
+            binary.numeric_sign_nan => return nan,
+            binary.numeric_sign_pinf => return inf,
+            binary.numeric_sign_ninf => return neg_inf,
+            else => return error.InvalidNumeric,
+        }
         if (dscale > max_digits) return error.NumericOutOfRange;
         var acc: i512 = 0;
         for (0..ndigits) |i| {
