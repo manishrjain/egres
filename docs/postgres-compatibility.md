@@ -190,7 +190,11 @@ CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (column);
 | `json`, `jsonb` | Not&nbsp;yet | |
 | Arrays, `enum`, composite, range, `money`, `inet`, `bit`, `tsvector`, geometric types | Not&nbsp;yet | |
 
-UUID input accepts upper- or lowercase hex digits, optional enclosing braces, and optional hyphens between groups of four hex digits, as in Postgres. Output is always lowercase in `8-4-4-4-12` form, such as `00112233-4455-6677-8899-aabbccddeeff`. Invalid UUID text returns `22P02`. UUID generation functions are not supported.
+UUID input accepts upper- or lowercase hex digits, optional enclosing braces,
+and optional hyphens between groups of four hex digits, as in Postgres. Output
+is always lowercase in `8-4-4-4-12` form, such as
+`00112233-4455-6677-8899-aabbccddeeff`. Invalid UUID text returns `22P02`.
+See [UUID generation](#uuid-generation) for function support.
 
 Assignments in `SET` follow Postgres: any integer into any numeric column with a range check (`22003` on overflow), floats into floats, strings into strings. A float into an integer column returns `42804`. Division by zero returns `22012`.
 
@@ -199,6 +203,7 @@ Assignments in `SET` follow Postgres: any integer into any numeric column with a
 | Feature | Status | Notes |
 |---|---|---|
 | `count(*)` | Yes | Alone in the target list. |
+| `uuidv7()` | Partial | Zero arguments; see [below](#uuid-generation). |
 | `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP` | Partial | In `INSERT ... VALUES`, into a `timestamp` or `timestamptz` column; the transaction's start time, as in Postgres. In `WHERE` or `SET`: not yet. |
 | `+`, `-`, `*`, `/`, `%` on numeric types, unary minus | Yes | In `SELECT` targets, `WHERE` and `UPDATE ... SET`, over literals, parameters and columns of the same row. A `numeric` with an integer stays exact, with a float becomes `float8`; `numeric` division keeps 16 fractional digits or the dividend's scale, whichever is more. A literal with a decimal point or an exponent is `numeric`, as in Postgres, so `0.1 + 0.2` is exactly `0.3`. |
 | `\|\|` on strings | Yes | In `SELECT` targets, `WHERE` and `UPDATE ... SET`. |
@@ -207,6 +212,22 @@ Assignments in `SET` follow Postgres: any integer into any numeric column with a
 | `VERSION()`, `CURRENT_SCHEMA()` | Yes | `version()` is `PostgreSQL 16.0 (Egres <tag>)`, the release psql shows after the word drivers look for; `current_schema()` is `public`. Bare `current_schema`, without parentheses, is not yet. |
 | `now()`, casts of columns and expressions, date functions, `CASE`, every other function and operator | Not&nbsp;yet | |
 | User-defined functions, in SQL or any other language | Not&nbsp;yet | |
+
+### UUID generation
+
+`uuidv7()` returns a UUID with a Unix-millisecond timestamp, a 12-bit logical
+sequence and 62 random bits. It accepts no arguments;
+`uuidv7(INTERVAL '1 day')` is not supported.
+
+UUIDs are issued in strictly increasing order across sessions within a single
+server process. The sequence is logical, not a measured sub-millisecond
+fraction; when it fills, the logical timestamp advances without changing the
+wall clock. Ordering is not guaranteed across process restarts or nodes.
+
+Use `uuidv7()` in expressions such as `SELECT uuidv7()` or
+`UPDATE t SET id = uuidv7()`. Function calls in `INSERT ... VALUES` and column
+`DEFAULT`s are not supported. Other UUID functions, including `uuidv4()` and
+`gen_random_uuid()`, are not supported.
 
 ## Extensions
 

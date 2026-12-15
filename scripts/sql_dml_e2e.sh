@@ -728,6 +728,13 @@ expect "updated UUID found through index" "^1$" v "SELECT id FROM ut WHERE uid =
 expect "old UUID index entry no longer matches" "^0$" v "SELECT count(*) FROM ut WHERE uid = '$uuid_text';"
 expect "DROP UUID table" "DROP TABLE" q "DROP TABLE ut;"
 
+uuidv7_pattern='^[0-9a-f]\{8\}-[0-9a-f]\{4\}-7[0-9a-f]\{3\}-'
+uuidv7_pattern+='[89ab][0-9a-f]\{3\}-[0-9a-f]\{12\}$'
+expect "uuidv7() returns a version 7 UUID with the RFC variant" \
+    "$uuidv7_pattern" v "SELECT uuidv7();"
+expect "uuidv7() rejects interval arguments" "takes 0 arguments" \
+    q "SELECT uuidv7(INTERVAL '1 day');"
+
 # --- SELECT without FROM, SET and RESET: what a driver sends on connect --
 expect "SELECT 1" "(1 row)" q "SELECT 1;"
 expect "SELECT 1 value" "1" v "SELECT 1;"

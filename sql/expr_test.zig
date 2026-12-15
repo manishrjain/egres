@@ -5,6 +5,7 @@ const std = @import("std");
 const testing = std.testing;
 const sql = @import("sql");
 const pgwire = @import("pgwire");
+const utils = @import("utils");
 const String = sql.value.String;
 const zdb = @import("zdb");
 
@@ -195,6 +196,113 @@ fn expectEvalErr(
     sql_set: String,
 ) !void {
     try testing.expectError(want, fx.eval(sql_set, row));
+}
+
+test "sql.expr: UUID function results project and assign without conversion" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const arloc = arena.allocator();
+    // Exercise the function contract without adding a UUID generator.
+    const func: sql.funcs.Func = .{
+        .name = "test_uuid",
+        .min_args = 0,
+        .max_args = 0,
+        .args = .scalar,
+        .result = .{ .fixed = .uuid },
+        .eval = .{ .strict = struct {
+            fn eval(
+                _: std.mem.Allocator,
+                _: []const expr.Scalar,
+            ) expr.EvalError!?expr.Scalar {
+                return .{ .uuid = .{
+                    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0x7c, 0xde,
+                    0x8f, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
+                } };
+            }
+        }.eval },
+    };
+    const call: sql.parse.Expr = .{ .call = .{ .func = &func, .args = &.{} } };
+    const col: sql.table.Column = .{
+        .column_id = 1,
+        .pos = 0,
+        .name = "id",
+        .ty = .uuid,
+        .pkey_position = null,
+    };
+    const root = try expr.bind(arloc, .{}, call, &col, .{}, null);
+    const row: expr.Row = .{ .scratch = arloc };
+    const want = try sql.value.textToValue(
+        arloc,
+        .uuid,
+        "01234567-89ab-7cde-8f01-23456789abcd",
+    );
+    try testing.expectEqual(@as(?Type, .uuid), root.ty());
+    try testing.expectEqual(want, try root.cell(row));
+    try testing.expectEqual(want, try root.eval(row, &col));
+}
+
+test "sql.expr: uuidv7() encodes increasing issuer timestamps as UUIDs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const arloc = arena.allocator();
+    const stmt = try sql.parse.statement(arloc, "SELECT uuidv7();");
+    try testing.expect(stmt == .select_row);
+    const root = try expr.bind(
+        arloc,
+        .{},
+        stmt.select_row.targets[0].expr,
+        null,
+        .{},
+        null,
+    );
+    try testing.expectEqual(@as(?Type, .uuid), root.ty());
+    const row: expr.Row = .{ .scratch = arloc };
+    const clock = utils.coarse_clock;
+    var previous = try clock.nextUuidv7Timestamp();
+    // Cross the sequence boundary under a frozen simulation clock.
+    for (0..4097) |_| {
+        const cell = try root.cell(row);
+        try testing.expect(cell == .uuid);
+        const uuid = cell.uuid;
+        try testing.expectEqual(@as(u8, 7), uuid[6] >> 4);
+        try testing.expectEqual(@as(u8, 2), uuid[8] >> 6);
+        const millis = std.mem.readInt(u48, uuid[0..6], .big);
+        const sequence = std.mem.readInt(u16, uuid[6..8], .big) & 0x0fff;
+        const timestamp = (@as(u64, millis) << 12) | sequence;
+        try testing.expect(timestamp > previous);
+        previous = timestamp;
+    }
+    try testing.expect(previous < try clock.nextUuidv7Timestamp());
+}
+
+test "sql.expr: UUID comparison stays bytewise and operators reject UUIDs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const arloc = arena.allocator();
+    const low = try sql.value.textToValue(
+        arloc,
+        .uuid,
+        "01234567-89ab-7cde-8f01-23456789abcd",
+    );
+    const high = try sql.value.textToValue(
+        arloc,
+        .uuid,
+        "01234567-89ab-7cde-8f01-23456789abce",
+    );
+    try testing.expectEqual(std.math.Order.lt, expr.compare(low, high));
+    try testing.expectEqual(std.math.Order.gt, expr.compare(high, low));
+    try testing.expectEqual(std.math.Order.eq, expr.compare(low, low));
+
+    const fx = try Fixture.init(arloc);
+    try testing.expectError(error.NoSuchOperator, fx.bind(
+        "a = '01234567-89ab-7cde-8f01-23456789abcd'::uuid + 1",
+    ));
+    try testing.expectError(error.NoSuchOperator, fx.bind(
+        "b = '01234567-89ab-7cde-8f01-23456789abcd'::uuid || 'x'",
+    ));
+    try testing.expectError(error.NoSuchOperator, fx.bind(
+        "b = lower('01234567-89ab-7cde-8f01-23456789abcd'::uuid)",
+    ));
 }
 
 test "sql.expr: bind — literals, columns, operators, and the type rules" {
