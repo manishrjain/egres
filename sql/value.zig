@@ -111,9 +111,9 @@ pub const Type = enum {
         return self == .float4 or self == .float8;
     }
 
-    /// The types SET arithmetic computes over (expr.zig): the
-    /// integers, the floats and numeric.
-    pub inline fn isNumeric(self: Type) bool {
+    /// The types arithmetic computes over (expr.zig): the integers,
+    /// the floats and numeric.
+    pub inline fn isNumber(self: Type) bool {
         return self.isInteger() or self.isFloat() or self == .numeric;
     }
 
@@ -124,7 +124,7 @@ pub const Type = enum {
     /// numeric into an integer column is refused (PG would round).
     pub fn assignableTo(self: Type, to: Type) bool {
         if (self == to) return true;
-        if (self.isInteger()) return to.isNumeric();
+        if (self.isInteger()) return to.isNumber();
         if (self.isFloat() or self == .numeric)
             return to.isFloat() or to == .numeric;
         if (self.isString()) return to.isString();

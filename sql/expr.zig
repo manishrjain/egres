@@ -437,7 +437,7 @@ fn bindCast(
     const inner = try bind(arloc, scope, cast.expr.*, null, params, excluded);
     if (inner.ty()) |from| {
         const ok = from.isString() or
-            (from.isNumeric() and (cast.ty.isNumeric() or cast.ty.isString()));
+            (from.isNumber() and (cast.ty.isNumber() or cast.ty.isString()));
         if (!ok) return error.CannotCast;
     }
     return .{ .cast = .{ .node = inner, .col = col } };
@@ -576,7 +576,7 @@ fn resultType(op: Op, lhs: ?Type, rhs: ?Type) BindError!?Type {
         if (!l.isString() or !r.isString()) return error.NoSuchOperator;
         return .text;
     }
-    if (!l.isNumeric() or !r.isNumeric()) return error.NoSuchOperator;
+    if (!l.isNumber() or !r.isNumber()) return error.NoSuchOperator;
     if (l.isFloat() or r.isFloat()) {
         if (op == .mod) return error.NoSuchOperator;
         return .float8;
@@ -741,7 +741,7 @@ fn scalarOf(v: Value) ?Scalar {
 pub fn comparable(lhs: ?Type, rhs: ?Type) bool {
     const l = lhs orelse return true;
     const r = rhs orelse return true;
-    if (l.isNumeric() and r.isNumeric()) return true;
+    if (l.isNumber() and r.isNumber()) return true;
     if (l.isString() and r.isString()) return true;
     return l == r;
 }

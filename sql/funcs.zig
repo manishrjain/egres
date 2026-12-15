@@ -74,7 +74,7 @@ pub const Func = struct {
         var ty: ?Type = null;
         for (args, 0..) |arg, pos| {
             const t = arg orelse continue;
-            if (!t.isString() and !t.isNumeric()) return error.NoSuchOperator;
+            if (!t.isString() and !t.isNumber()) return error.NoSuchOperator;
             switch (self.args) {
                 .scalar => {},
                 .one_kind => if (ty) |prev| {
@@ -103,7 +103,7 @@ pub const Func = struct {
                 ty = wide;
                 continue;
             };
-            if (prev.isNumeric() and numberRank(wide) > numberRank(prev))
+            if (prev.isNumber() and numberRank(wide) > numberRank(prev))
                 ty = wide;
         }
         return switch (self.result) {
