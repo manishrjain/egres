@@ -1436,3 +1436,106 @@ test "sql.exec: index join resumes across batches and fills" {
     }
     try testing.expectEqual(@as(usize, 3), matched);
 }
+
+/// A memory table of (n int4, s text) with three rows, the second's
+/// text NULL, as a FROM source under `alias`.
+fn memRows(arloc: std.mem.Allocator) !*sql.memtable.MemTable {
+    const mem = try sql.memtable.MemTable.init(arloc, ns, "m", &.{
+        .{ .name = "n", .ty = .int4 },
+        .{ .name = "s", .ty = .text },
+    });
+    try mem.append(&.{ .{ .int4 = 1 }, .{ .text = "one" } });
+    try mem.append(&.{ .{ .int4 = 2 }, .null_value });
+    try mem.append(&.{ .{ .int4 = 3 }, .{ .text = "three" } });
+    return mem;
+}
+
+test "sql.exec: a memory table scans like a stored one; cells and egids read" {
+    var fx = try Fixture.setup(noRows);
+    defer fx.teardown();
+    var tx = fx.txn();
+    defer tx.deinit();
+    const arloc = fx.arena.allocator();
+
+    const mem = try memRows(arloc);
+    var sources = [_]sql.scope.Source{mem.source("m", 0)};
+    var ctx = exec.ExecCtx{
+        .arloc = arloc,
+        .scratch = .init(arloc),
+        .tx = &tx,
+        .tbl = &mem.tbl,
+        .scope = .{ .sources = &sources },
+        .lock = false,
+    };
+    defer ctx.deinit();
+    var plan = try sql.plan.plan(arloc, ctx.scope, &.{ .source = 0 }, null, .{
+        .read_ts = read_ts,
+    });
+    defer plan.deinit();
+    try testing.expect(plan.root.materialize.child.* == .mem_scan);
+
+    var batch = try Batch.init(testing.allocator);
+    defer batch.deinit();
+    try testing.expect(try plan.root.next(&ctx, &batch));
+    try testing.expectEqual(3, batch.sel.count());
+
+    const n_col = sql.scope.ColumnAt{ .slot = 0, .col = mem.tbl.column("n").? };
+    const s_col = sql.scope.ColumnAt{ .slot = 0, .col = mem.tbl.column("s").? };
+    const egid = sql.scope.ColumnAt{
+        .slot = 0,
+        .col = mem.tbl.column("egid").?,
+    };
+    var it = batch.selected();
+    const r1 = ctx.row(it.next().?);
+    try testing.expectEqual(Value{ .int4 = 1 }, r1.cell(n_col));
+    try testing.expectEqualStrings("one", r1.cell(s_col).text);
+    try testing.expectEqual(Value{ .uint8 = 1 }, r1.cell(egid));
+    const r2 = ctx.row(it.next().?);
+    try testing.expectEqual(Value{ .int4 = 2 }, r2.cell(n_col));
+    try testing.expectEqual(Value.null_value, r2.cell(s_col));
+    const r3 = ctx.row(it.next().?);
+    try testing.expectEqual(Value{ .uint8 = 3 }, r3.cell(egid));
+    try testing.expectEqual(null, it.next());
+    // One fill holds them all; the next says the table is read.
+    try testing.expect(!try plan.root.next(&ctx, &batch));
+}
+
+test "sql.exec: a memory scan takes a predicate and a LIMIT as a scan does" {
+    var fx = try Fixture.setup(noRows);
+    defer fx.teardown();
+    var tx = fx.txn();
+    defer tx.deinit();
+    const arloc = fx.arena.allocator();
+
+    const mem = try memRows(arloc);
+    var sources = [_]sql.scope.Source{mem.source("m", 0)};
+    const scope = sql.scope.Scope{ .sources = &sources };
+    var ctx = exec.ExecCtx{
+        .arloc = arloc,
+        .scratch = .init(arloc),
+        .tx = &tx,
+        .tbl = &mem.tbl,
+        .scope = scope,
+        .lock = false,
+    };
+    defer ctx.deinit();
+    const stmt = try sql.parse.statement(arloc, "SELECT * FROM m WHERE n > 1;");
+    const pred = try arloc.create(Pred);
+    pred.* = try sql.pred.bind(arloc, scope, stmt.select.where.?, .{});
+    var plan = try sql.plan.plan(arloc, scope, &.{ .source = 0 }, pred, .{
+        .read_ts = read_ts,
+        .limit = 1,
+    });
+    defer plan.deinit();
+
+    var batch = try Batch.init(testing.allocator);
+    defer batch.deinit();
+    try testing.expect(try plan.root.next(&ctx, &batch));
+    try testing.expectEqual(1, batch.sel.count());
+    const n_col = sql.scope.ColumnAt{ .slot = 0, .col = mem.tbl.column("n").? };
+    var it = batch.selected();
+    const first = ctx.row(it.next().?);
+    try testing.expectEqual(Value{ .int4 = 2 }, first.cell(n_col));
+    // The LIMIT is met: the root stops without pulling the third row.
+    try testing.expect(!try plan.root.next(&ctx, &batch));
+}

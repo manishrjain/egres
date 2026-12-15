@@ -10,6 +10,7 @@
 const std = @import("std");
 const utils = @import("utils");
 const String = utils.String;
+const _memtable = @import("memtable.zig");
 const _parse = @import("parse.zig");
 const _table = @import("table.zig");
 
@@ -22,6 +23,11 @@ pub const Source = struct {
     alias: String,
     table: *const _table.Table,
     slot: u8,
+    /// Set when the table is held in memory for the statement rather
+    /// than in the forest: where its rows are, read by a scan and
+    /// nothing else, since such a table has no index. The rows may
+    /// still be arriving when the source is made.
+    mem: ?*const _memtable.MemTable = null,
 };
 
 /// Where a column reference landed: the source's slot in a row and the

@@ -307,7 +307,11 @@ pub fn explain(self: *Handler, state: *pgwire.ConnState, ex: _parse.Explain) !vo
     const scope = query.scope;
     const stats = try arloc.alloc(?_stats.TableStats, scope.sources.len);
     for (scope.sources, stats) |src, *st| {
-        st.* = try _stats.tableStats(arloc, query.tx.forest, src.table.key);
+        // A memory table has none: its rows are counted in the plan.
+        st.* = if (src.mem != null)
+            null
+        else
+            try _stats.tableStats(arloc, query.tx.forest, src.table.key);
     }
     const lines = try _explain.render(arloc, scope, &query.plan, stats);
 

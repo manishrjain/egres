@@ -53,6 +53,7 @@ pub const schema = @import("sql/schema.zig");
 pub const row = @import("sql/row.zig");
 pub const catalog = @import("sql/catalog.zig");
 pub const table = @import("sql/table.zig");
+pub const memtable = @import("sql/memtable.zig");
 pub const key = @import("sql/key.zig");
 pub const parse = @import("sql/parse.zig");
 pub const database = @import("sql/database.zig");

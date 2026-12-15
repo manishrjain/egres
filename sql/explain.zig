@@ -74,6 +74,12 @@ const Renderer = struct {
     fn rowsOf(self: *Renderer, n: *const RowNode) !?u64 {
         switch (n.*) {
             .seq_scan => |s| return self.sourceRows(s.slot, s.pred),
+            // A memory table's rows are counted, not estimated; what
+            // a predicate keeps of them, nothing says.
+            .mem_scan => |m| return if (m.pred == null)
+                m.mem.rows.items.len
+            else
+                null,
             .fetch => |f| return self.sourceRows(f.slot, f.pred),
             .index_join => return null,
             .filter => |f| return self.rowsOf(f.child),
@@ -196,6 +202,15 @@ const Renderer = struct {
                 );
                 try self.line(depth, text, Rows.of(try self.rowsOf(n)));
                 try self.filterLine(depth, s.pred);
+            },
+            .mem_scan => |m| {
+                const text = try std.fmt.allocPrint(
+                    self.arloc,
+                    "Memory scan on {s}",
+                    .{self.alias(m.slot)},
+                );
+                try self.line(depth, text, Rows.of(try self.rowsOf(n)));
+                try self.filterLine(depth, m.pred);
             },
             .filter => |f| {
                 try self.line(depth, "Filter", Rows.of(try self.rowsOf(n)));

@@ -404,3 +404,37 @@ test "sql.explain: an index join names its index, key and outer plan" {
         "        ->  Seq scan on t  (rows=1000)",
     });
 }
+
+test "sql.explain: a memory table is a Memory scan with its rows counted" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const arloc = arena.allocator();
+    const mem = try sql.memtable.MemTable.init(arloc, 1, "m", &.{
+        .{ .name = "n", .ty = .int4 },
+    });
+    try mem.append(&.{.{ .int4 = 1 }});
+    try mem.append(&.{.{ .int4 = 2 }});
+    var sources = [_]sql.scope.Source{mem.source("m", 0)};
+    const scope = sql.scope.Scope{ .sources = &sources };
+
+    var plan = try sql.plan.plan(arloc, scope, &.{ .source = 0 }, null, .{
+        .read_ts = 1,
+    });
+    defer plan.deinit();
+    try expectLines(try sql.explain.render(arloc, scope, &plan, &.{null}), &.{
+        "Memory scan on m  (rows=2)",
+    });
+
+    const stmt = try sql.parse.statement(arloc, "SELECT * FROM m WHERE n > 1;");
+    const pred = try arloc.create(Pred);
+    pred.* = try sql.pred.bind(arloc, scope, stmt.select.where.?, .{});
+    var filtered = try sql.plan.plan(arloc, scope, &.{ .source = 0 }, pred, .{
+        .read_ts = 1,
+    });
+    defer filtered.deinit();
+    const lines = try sql.explain.render(arloc, scope, &filtered, &.{null});
+    try expectLines(lines, &.{
+        "Memory scan on m  (rows=unknown)",
+        "  Filter: n > 1",
+    });
+}

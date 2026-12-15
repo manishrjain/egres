@@ -15,6 +15,7 @@ const zdb = @import("zdb");
 
 const _expr = @import("expr.zig");
 const _key = @import("key.zig");
+const _memtable = @import("memtable.zig");
 const _pred = @import("pred.zig");
 const _table = @import("table.zig");
 const _txn = @import("txn.zig");
@@ -551,6 +552,7 @@ pub const BitmapNode = union(enum) {
 /// only — the plan deinits every node.
 pub const RowNode = union(enum) {
     seq_scan: SeqScan,
+    mem_scan: MemScan,
     fetch: Fetch,
     index_join: IndexJoin,
     filter: Filter,
@@ -562,6 +564,7 @@ pub const RowNode = union(enum) {
     pub fn next(self: *RowNode, ctx: *ExecCtx, b: *Batch) anyerror!bool {
         return switch (self.*) {
             .seq_scan => |*n| n.next(ctx, b),
+            .mem_scan => |*n| n.next(ctx, b),
             .fetch => |*n| n.next(ctx, b),
             .index_join => |*n| n.next(ctx, b),
             .filter => |*n| n.next(ctx, b),
@@ -576,6 +579,7 @@ pub const RowNode = union(enum) {
     pub fn deinit(self: *RowNode) void {
         switch (self.*) {
             .seq_scan => |*n| n.deinit(),
+            .mem_scan => {},
             .fetch => |*n| n.deinit(),
             .index_join => |*n| n.deinit(),
             .filter => |*n| n.child.deinit(),
@@ -679,6 +683,40 @@ pub const SeqScan = struct {
     pub fn deinit(self: *SeqScan) void {
         if (self.cursor) |*c| c.deinit();
         self.cursor = null;
+    }
+};
+
+/// The rows of a table held in memory for the statement
+/// (memtable.zig), in order, each placed by borrow: they live on the
+/// statement arena, which outlives every batch. The residual predicate
+/// runs on the row where it lies, as a scan's does.
+pub const MemScan = struct {
+    mem: *const _memtable.MemTable,
+    slot: u8 = 0,
+    pred: ?*const Pred = null,
+    pos: usize = 0,
+
+    pub fn next(self: *MemScan, ctx: *ExecCtx, b: *Batch) !bool {
+        _ = ctx.scratch.reset(.retain_capacity);
+        try b.reset(ctx.width());
+        // One yield point per batch, as a scan has.
+        try fiber.ctx().maybeYield();
+
+        const rows = self.mem.rows.items;
+        while (self.pos < rows.len and !b.full()) {
+            const item = &rows[self.pos];
+            if (self.pred) |pred| {
+                if (!try pred.matches(ctx.rowAt(self.slot, item))) {
+                    self.pos += 1;
+                    continue;
+                }
+            }
+            // No room: the row waits for the next fill.
+            if (!try b.append(item, .borrow, self.slot)) break;
+
+            self.pos += 1;
+        }
+        return b.numRows() > 0;
     }
 };
 

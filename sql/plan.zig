@@ -134,10 +134,10 @@ const Leaf = struct {
     ordered: bool,
 };
 
-/// One table's rows under `pred`: an index walk when it is the
-/// ordering, else a fetch over the bitmap `pred` answers to, else a
-/// scan. The node fills `source.slot`. For orders(id PRIMARY KEY,
-/// cust indexed, amount):
+/// One table's rows under `pred`: a memory table is scanned; a stored
+/// one by an index walk when it is the ordering, else a fetch over the
+/// bitmap `pred` answers to, else a scan. The node fills `source.slot`.
+/// For orders(id PRIMARY KEY, cust indexed, amount):
 ///   WHERE id > 100 ORDER BY id      walk of orders_pkey from 100, ordered
 ///   WHERE cust = 7 AND amount > 50  fetch of cust = 7's bitmap, filtered
 ///   WHERE amount > 50               scan
@@ -149,6 +149,15 @@ fn sourceNode(
 ) Error!Leaf {
     const tbl = source.table;
     const node = try arloc.create(RowNode);
+    if (source.mem) |mem| {
+        // Held in memory: no index to walk or look up, every row read.
+        node.* = .{ .mem_scan = .{
+            .mem = mem,
+            .slot = source.slot,
+            .pred = pred,
+        } };
+        return .{ .node = node, .ordered = false };
+    }
     const walk = try walkFor(arloc, tbl, opts.read_ts, pred, opts.order_by);
     if (walk) |w| {
         node.* = .{ .fetch = .{
