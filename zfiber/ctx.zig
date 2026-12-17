@@ -289,7 +289,7 @@ pub const Ctx = struct {
         if (_rt.currentWorkerOrNull()) |w| {
             if (w.current_fiber) |f| _ = w.chargeCpu(f);
         }
-        if (self.waits) self.tenant.pay(.cpu, self.class);
+        if (self.waits) _rt.setOnSlack(self.tenant.pay(.cpu, self.class));
         // After the pay: a statement it parked resumes on a new step.
         _rt.yieldIfSliceDue();
     }

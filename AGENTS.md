@@ -27,6 +27,9 @@ here because the code does not make it obvious.
 - Collections are `ArrayList`, not a fixed array with a count; sets of
   u64 are `zroar.Bitmap`; maps that carry a payload stay hash maps.
 - Direct control flow: a return over a labeled block that assigns.
+- A blank line after an early exit: after a multi-line `if` that
+  returns, and after a run of one-line returns, before the code that
+  goes on.
 - One mechanism per job: extend the type that owns the data rather than
   adding a wrapper, a parallel enum or a second path. Side effects such
   as uploads stay visible at the call site, never hidden in a helper.

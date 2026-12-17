@@ -197,11 +197,20 @@ pub fn Body(comptime func: anytype) type {
 
 pub const default_stack_size: usize = 1 * 1024 * 1024;
 
-pub const Priority = enum(u1) {
-    normal = 0,
-    high = 1,
+/// Which of a worker's rings a fiber waits in. `high` is pinned to
+/// its home worker and runs before anything else; `normal` is the
+/// rest. `low` is a normal fiber running on borrowed time: its
+/// tenant's cpu debt was settled from the meter's slack, so it runs
+/// only when no normal fiber is ready and gives the worker back at
+/// its next yield. Set by the meter at a yield (`setOnSlack`), never
+/// at spawn, and lifted back to normal at the next tick (`liftSlack`)
+/// if its own yields have not done so.
+pub const Priority = enum(u2) {
+    low = 0,
+    normal = 1,
+    high = 2,
 
-    pub const count = 2;
+    pub const count = 3;
 };
 
 /// Worker-placement lane. Set at spawn; routes the fiber to a worker

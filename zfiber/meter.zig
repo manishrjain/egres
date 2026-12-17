@@ -411,14 +411,16 @@ pub const Tenant = struct {
     /// tick made them its share of the box, and the set's slack.
     ///
     /// Waits until the class's bucket is out of debt, a foreground
-    /// debt the slack can cover first settled from there. The ms slept
+    /// debt the slack can cover first settled from there. True when
+    /// it was: the caller is running on borrowed time. The ms slept
     /// go to `stats` and the tenant's `parked_ms`.
-    pub fn pay(self: *Tenant, kind: Kind, class: IoClass) void {
+    pub fn pay(self: *Tenant, kind: Kind, class: IoClass) bool {
         const own = self.resource(kind);
         while (true) {
             const balance = own.balance(class, _clock.ms());
-            if (balance >= 0) return;
-            if (class == .fg and self.borrow(kind, -balance)) return;
+            if (balance >= 0) return false;
+            if (class == .fg and self.borrow(kind, -balance)) return true;
+
             self.sleep(kind, class, own.waitMs(class));
         }
     }
@@ -430,6 +432,7 @@ pub const Tenant = struct {
     fn borrow(self: *Tenant, kind: Kind, debt: i64) bool {
         const slack = self.slack orelse return false;
         if (!slack[@intFromEnum(kind)].tryTake(debt)) return false;
+
         self.resource(kind).bucket(.fg).credit(debt);
         _ = self.totals.borrowed[@intFromEnum(kind)].fetchAdd(debt, .monotonic);
         return true;
@@ -453,7 +456,7 @@ pub const Tenant = struct {
     ) void {
         std.debug.assert(cost > 0);
         _ = statsFor(kind, class).grants.fetchAdd(1, .monotonic);
-        self.pay(kind, class);
+        _ = self.pay(kind, class);
         self.charge(kind, class, cost, _clock.ms());
     }
 
@@ -542,6 +545,11 @@ pub var query_mem_bytes: std.atomic.Value(i64) = .init(0);
 /// How long `payForMem` waits for room before the statement is
 /// refused.
 pub var mem_wait_ms: u64 = 5000;
+
+/// Counts the ticks: a worker lifts its low ring once per tick
+/// (`Worker.liftSlack`), so a fiber demoted for borrowing is never
+/// stuck past the tick that lent to it.
+pub var tick_seq: std.atomic.Value(u64) = .init(0);
 const mem_poll_ms: u64 = 2;
 
 /// Every tenant's limit until one is set for it, so they weigh the
@@ -675,6 +683,7 @@ pub const Tenants = struct {
         const first = self.last_tick_ms == 0;
         const elapsed = @max(now_ms - self.last_tick_ms, 1);
         self.last_tick_ms = now_ms;
+        _ = tick_seq.fetchAdd(1, .monotonic);
         // The box's cores in ticks once, so the shares round once.
         const box_ticks = capacity.cpuTicks(_rt.ticksPerSecond());
         const left_cpu = self.left(.cpu, box_ticks, elapsed);

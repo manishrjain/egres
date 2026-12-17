@@ -441,7 +441,8 @@ fn burn(ms: i64) void {
 }
 
 test "cpu: the worker loop charges each step to the fiber's tenant" {
-    // Skipped under `--sim-seed`: cpu is not accounted under the simulation.
+    // Skipped under `--sim-seed`: cpu there is a virtual cost per step
+    // and the clock does not move while a fiber spins.
     if (fiber.isSim()) return error.SkipZigTest;
     var t = cpuTenant(20, 32 * vcpu);
     const ctx = fiber.ctx();
@@ -466,7 +467,8 @@ test "cpu: the worker loop charges each step to the fiber's tenant" {
 }
 
 test "cpu: maybeYield parks a tenant in debt until its rate covers it" {
-    // Skipped under `--sim-seed`: cpu is not accounted under the simulation.
+    // Skipped under `--sim-seed`: cpu there is a virtual cost per step
+    // and the clock does not move while a fiber spins.
     if (fiber.isSim()) return error.SkipZigTest;
     // A tenth of a core: 100 ms of cpu a second, a burst of 10 ms.
     var t = cpuTenant(21, 100);
@@ -488,6 +490,48 @@ test "cpu: maybeYield parks a tenant in debt until its rate covers it" {
     const again = utils.coarseMs();
     try ctx.maybeYield();
     try expect(utils.coarseMs() - again < 50);
+}
+
+test "slack: a fiber that borrowed runs low until the tick lifts it" {
+    // Skipped under `--sim-seed`: cpu there is a virtual cost per step
+    // and the clock does not move while a fiber spins.
+    if (fiber.isSim()) return error.SkipZigTest;
+
+    var ts = Tenants.init(std.testing.allocator, plan(1));
+    defer ts.deinit();
+    const t = try ts.get(1, utils.coarseMs());
+    const ctx = fiber.ctx();
+    ctx.tenant = t;
+    defer ctx.tenant = &meter.shared;
+    const self = fiber.currentFiber();
+    try expectEqual(.normal, self.priority);
+
+    // Ten seconds of a core owed, less the tick's burst the bucket
+    // started with, and slack to cover it: the yield borrows instead
+    // of parking and the fiber goes low.
+    const cpu = @intFromEnum(fiber.meter.Kind.cpu);
+    ts.slack[cpu].tokens.store(100 * hz(), .monotonic);
+    t.cpu.take(.fg, 10 * hz(), utils.coarseMs());
+    const start = utils.coarseMs();
+    try ctx.maybeYield();
+    try expect(utils.coarseMs() - start < 50);
+    try expectEqual(.low, self.priority);
+    try expect(t.totals.borrowed[cpu].load(.monotonic) >= 9 * hz());
+
+    // The tick turns and the worker lifts its low ring before the
+    // next pick: back from the yield, the fiber is normal again.
+    _ = meter.tick_seq.fetchAdd(1, .monotonic);
+    fiber.yield();
+    try expectEqual(.normal, self.priority);
+
+    // In debt again with no slack to borrow, the yield parks as it
+    // always did, and a fiber that paid its own way stays normal.
+    ts.slack[cpu].tokens.store(0, .monotonic);
+    t.cpu.setRate(100 * hz(), 100 * hz());
+    t.cpu.take(.fg, @divTrunc(hz(), 100), utils.coarseMs());
+    try ctx.maybeYield();
+    try expectEqual(.normal, self.priority);
+    try expect(t.cpu.bucket(.fg).balance() >= 0);
 }
 
 test "payForMem: waits only while the pool is full" {

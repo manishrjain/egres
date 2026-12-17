@@ -177,14 +177,17 @@ pub const Worker = struct {
     /// `dumpWorkerCpu` reads them racily). Together they say whether an
     /// idle peer is actually told about work — see `WakeStats`.
     wake_stats: WakeStats = .{},
-    /// Two ready rings, one per `Priority`, allocated in `Worker.init`.
+    /// Three ready rings, one per `Priority`, allocated in `Worker.init`.
     /// Spinlock-guarded (`LocalQueue(.withlock)`) so a same-lane peer can
-    /// steal from the `ready[normal]` ring (see `trySteal`). The owner's own
-    /// push/pop pay an uncontended lock (~1.4 ns); `ready[high]` is pinned and
-    /// never stolen, so its lock is always uncontended. Both rings grow on
-    /// demand — the normal ring under bursty load; the high ring (≈1 resident
-    /// in practice, measured) effectively never — so `push` never rejects.
+    /// steal from the `ready[normal]` and `ready[low]` rings (see
+    /// `trySteal`). The owner's own push/pop pay an uncontended lock
+    /// (~1.4 ns); `ready[high]` is pinned and never stolen, so its lock is
+    /// always uncontended. The rings grow on demand — normal and low under
+    /// bursty load; the high ring (≈1 resident in practice, measured)
+    /// effectively never — so `push` never rejects.
     ready: [Priority.count]LockedLocalQueue,
+    /// The meter tick the low ring was last lifted at (`liftSlack`).
+    slack_tick: u64 = 0,
 
     /// Cross-thread wake mechanism. A producer that pushed a fiber into one
     /// of our rings (high direct, normal via `injectNormal`) calls
@@ -222,7 +225,7 @@ pub const Worker = struct {
         errdefer w.wake_async.deinit();
         w.deadlines = try Deadlines.init(&w.loop, allocator);
         errdefer w.deadlines.deinit();
-        // Allocate the two per-priority ready rings; on a mid-loop failure,
+        // Allocate the per-priority ready rings; on a mid-loop failure,
         // deinit the ones already built before propagating.
         var made: usize = 0;
         errdefer for (w.ready[0..made]) |*q| q.deinit();
@@ -262,8 +265,8 @@ pub const Worker = struct {
         // in the batch, and the thief handoff happens via the chain
         // (`exitThiefAndNotify`) once we dispatch the loot, not here.
         const rt = runtime();
-        if (f.priority == .normal and rt.steal_enabled and !self.is_thief and
-            self.ready[@intFromEnum(Priority.normal)].len() >= 2)
+        if (f.priority != .high and rt.steal_enabled and !self.is_thief and
+            self.ready[@intFromEnum(f.priority)].len() >= 2)
         {
             self.wake_stats.notify_tries += 1;
             rt.notifyIdlePeer(self);
@@ -301,14 +304,34 @@ pub const Worker = struct {
     }
 
     /// Pick the next fiber to dispatch: high priority first (pinned,
-    /// latency-sensitive), then normal. Ring FIFO order alone gives fairness
-    /// now that there's no global queue — a fiber that yields re-queues at the
-    /// back, so everything ahead of it drains first; nothing can be starved by
-    /// a worker keeping itself locally busy (the old per-N-dispatch global
-    /// poll is gone with the queue it served).
+    /// latency-sensitive), then normal, then low. Ring FIFO order alone
+    /// gives fairness now that there's no global queue — a fiber that yields
+    /// re-queues at the back, so everything ahead of it drains first; nothing
+    /// can be starved by a worker keeping itself locally busy (the old
+    /// per-N-dispatch global poll is gone with the queue it served).
     fn nextFiber(self: *Worker) ?*Fiber {
         if (self.ready[@intFromEnum(Priority.high)].pop()) |f| return f;
-        return self.ready[@intFromEnum(Priority.normal)].pop();
+        self.liftSlack();
+        if (self.ready[@intFromEnum(Priority.normal)].pop()) |f| return f;
+        return self.ready[@intFromEnum(Priority.low)].pop();
+    }
+
+    /// Once per meter tick, the low ring moves to the back of the normal
+    /// one. A fiber is demoted for a debt the last tick's slack paid; the
+    /// tick that follows has refilled its tenant's share, and a fiber that
+    /// cannot run cannot find that out, so the lift is the worker's. A fiber
+    /// still past its share borrows and is demoted again at its next yield.
+    pub fn liftSlack(self: *Worker) void {
+        const seq = _meter.tick_seq.load(.monotonic);
+        if (seq == self.slack_tick) return;
+
+        self.slack_tick = seq;
+        const low = &self.ready[@intFromEnum(Priority.low)];
+        const normal = &self.ready[@intFromEnum(Priority.normal)];
+        while (low.pop()) |f| {
+            f.priority = .normal;
+            normal.push(f) catch @panic("out of memory lifting the low ring");
+        }
     }
 
     /// Pre-park recheck of our own rings, BOTH under their locks so a
@@ -354,7 +377,15 @@ pub const Worker = struct {
         const range = rt.lane_ranges[self.lane_idx];
         if (range.len <= 1) return false; // lane has no peers to steal from
 
-        const sq = &self.ready[@intFromEnum(Priority.normal)];
+        // Low fibers are the lane's leftovers: taken only when no peer
+        // has normal work to give, so an idle worker runs the slack
+        // rather than park on it.
+        return self.stealRing(range, .normal) or self.stealRing(range, .low);
+    }
+
+    fn stealRing(self: *Worker, range: LaneRange, prio: Priority) bool {
+        const rt = runtime();
+        const sq = &self.ready[@intFromEnum(prio)];
         const me = self.laneOffset();
         const r: usize = @intCast(self.nextRand() % range.len);
         var k: usize = 0;
@@ -362,7 +393,7 @@ pub const Worker = struct {
             const off: u8 = @intCast((r + k) % range.len);
             if (off == me) continue;
             const victim = &rt.workers[@as(usize, range.start) + off];
-            const vq = &victim.ready[@intFromEnum(Priority.normal)];
+            const vq = &victim.ready[@intFromEnum(prio)];
 
             // Lock-free pre-check: only a victim with a surplus over us is
             // worth locking (this is `stealInto`'s `size <= dest_sz` guard,
@@ -1476,7 +1507,7 @@ pub const Runtime = struct {
     /// normal-priority `worker_id`).
     fn injectTo(self: *Runtime, idx: usize, f: *Fiber) void {
         const peer = &self.workers[idx];
-        peer.ready[@intFromEnum(Priority.normal)].push(f) catch
+        peer.ready[@intFromEnum(f.priority)].push(f) catch
             @panic("out of memory injecting fiber into a worker ring");
         peer.notifyIfParked();
     }
@@ -1539,12 +1570,12 @@ pub const Runtime = struct {
 ///   - High priority is pinned: it goes to its home worker's `ready[high]`
 ///     ring — via `scheduleLocal` when we're already on the home thread,
 ///     else a direct cross-thread ring push with an async notify.
-///   - Normal priority is lane-bound but worker-free. A spawn that named a
-///     `worker_id` passes it as `placed` and the fiber goes into that ring
-///     (`injectTo`) for this one push only. Otherwise, when we're running
-///     on a worker in the fiber's lane, push to that local ring (which
-///     grows on demand via `scheduleLocal`); else `injectNormal` pushes
-///     straight into a lane worker's ring and pokes it if parked.
+///   - Normal and low priority are lane-bound but worker-free. A spawn that
+///     named a `worker_id` passes it as `placed` and the fiber goes into
+///     that ring (`injectTo`) for this one push only. Otherwise, when we're
+///     running on a worker in the fiber's lane, push to that local ring
+///     (which grows on demand via `scheduleLocal`); else `injectNormal`
+///     pushes straight into a lane worker's ring and pokes it if parked.
 fn routeReady(rt: *Runtime, f: *Fiber, placed: ?usize) void {
     switch (f.priority) {
         .high => {
@@ -1561,7 +1592,7 @@ fn routeReady(rt: *Runtime, f: *Fiber, placed: ?usize) void {
                 home.notifyIfParked();
             }
         },
-        .normal => {
+        .normal, .low => {
             if (placed) |idx| return rt.injectTo(idx, f);
             const lane_idx = rt.effectiveLaneIdx(f.lane);
             if (currentWorkerOrNull()) |w| {
@@ -1609,7 +1640,7 @@ fn spawn_(
         const idx = range.start + (wid % range.len);
         switch (opts.priority) {
             .high => f.home_worker_id = idx,
-            .normal => placed = idx,
+            .normal, .low => placed = idx,
         }
     }
 
@@ -1686,6 +1717,17 @@ pub fn yield() void {
     const f = w.current_fiber.?;
     f.intent = .reschedule;
     f.coro.yield();
+}
+
+/// The current fiber's ring from here on: low while its tenant runs on
+/// the meter's slack (`Tenant.pay` borrowed), normal once it is within
+/// its share again. A high fiber is pinned and never moves.
+pub fn setOnSlack(borrowed: bool) void {
+    const w = currentWorkerOrNull() orelse return;
+    const f = w.current_fiber orelse return;
+    if (f.priority == .high) return;
+
+    f.priority = if (borrowed) .low else .normal;
 }
 
 /// The time slice, for `Ctx.maybeYield`: yields if the running step is
@@ -1861,26 +1903,27 @@ pub fn dumpWorkerCpu(writer: *std.Io.Writer) !void {
     const workers = runtime().workers;
     const hi = @intFromEnum(Priority.high);
     const nm = @intFromEnum(Priority.normal);
+    const lo = @intFromEnum(Priority.low);
     var total_ns: u64 = 0;
     var max_ns: u64 = 0;
     var min_ns: u64 = std.math.maxInt(u64);
-    var cap_hi: usize = 0;
-    var cap_nm: usize = 0;
+    var cap: [Priority.count]usize = @splat(0);
     for (workers) |*w| {
         total_ns +%= w.cpu_total_ns;
         max_ns = @max(max_ns, w.cpu_total_ns);
         min_ns = @min(min_ns, w.cpu_total_ns);
-        cap_hi = @max(cap_hi, w.ready[hi].capacity());
-        cap_nm = @max(cap_nm, w.ready[nm].capacity());
+        for (&cap, &w.ready) |*c, *ring| c.* = @max(c.*, ring.capacity());
     }
     try writer.print("worker CPU ({d} workers):\n", .{workers.len});
     for (workers) |*w| {
         var bar: [24]u8 = undefined;
         const bar_w: usize = if (max_ns == 0) 0 else @intCast((w.cpu_total_ns *| 24) / max_ns);
         @memset(bar[0..bar_w], '#');
-        try writer.print("  W{d:0>2} lane={d} {d:>6} ms  hiCap={d:>4} nmCap={d:>5}  {s}\n", .{
+        try writer.print("  W{d:0>2} lane={d} {d:>6} ms  hiCap={d:>4}" ++
+            " nmCap={d:>5} loCap={d:>5}  {s}\n", .{
             w.id,                   w.lane_idx,             @divTrunc(w.cpu_total_ns, std.time.ns_per_ms),
-            w.ready[hi].capacity(), w.ready[nm].capacity(), bar[0..bar_w],
+            w.ready[hi].capacity(), w.ready[nm].capacity(), w.ready[lo].capacity(),
+            bar[0..bar_w],
         });
     }
     const avg_ns = if (workers.len > 0) total_ns / workers.len else 0;
@@ -1896,8 +1939,9 @@ pub fn dumpWorkerCpu(writer: *std.Io.Writer) !void {
     // Largest ring capacity across all workers — since rings never shrink, a
     // cap above the initial size means that priority's ring absorbed a burst
     // (peak depth was in [cap/2, cap)).
-    try writer.print("  ring capacity (never shrinks → ≈ peak): hi_max={d} nm_max={d} (init {d})\n", .{
-        cap_hi, cap_nm, _queue.local_queue_capacity,
+    try writer.print("  ring capacity (never shrinks → ≈ peak): hi_max={d}" ++
+        " nm_max={d} lo_max={d} (init {d})\n", .{
+        cap[hi], cap[nm], cap[lo], _queue.local_queue_capacity,
     });
     // The idle-peer wake path, per worker (see WakeStats). Six numbers
     // per worker, each named for what happened; the legend is printed

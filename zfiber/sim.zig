@@ -138,28 +138,35 @@ pub const Sim = struct {
     }
 
     /// The next fiber to run from `w`'s rings by `opts.sched`, or null
-    /// when both are empty. One worker, so a ring only grows under the
+    /// when all are empty. One worker, so a ring only grows under the
     /// pick and a drawn slot is always there.
     pub fn pick(self: *Sim, w: *_rt.Worker) ?*Fiber {
+        w.liftSlack();
         const high = &w.ready[@intFromEnum(Priority.high)];
         const normal = &w.ready[@intFromEnum(Priority.normal)];
+        const low = &w.ready[@intFromEnum(Priority.low)];
         switch (self.opts.sched) {
             .priority_fifo => {
                 if (high.pop()) |f| return f;
-                return normal.pop();
+                if (normal.pop()) |f| return f;
+                return low.pop();
             },
             .priority_random => {
                 if (self.randomFrom(high)) |f| return f;
-                return self.randomFrom(normal);
+                if (self.randomFrom(normal)) |f| return f;
+                return self.randomFrom(low);
             },
             .random => {
                 const high_len = high.len();
-                const total = high_len + normal.len();
+                const normal_len = normal.len();
+                const total = high_len + normal_len + low.len();
                 if (total == 0) return null;
 
-                const i = self.prng.random().uintLessThan(usize, total);
+                var i = self.prng.random().uintLessThan(usize, total);
                 if (i < high_len) return high.popAt(i) orelse unreachable;
-                return normal.popAt(i - high_len) orelse unreachable;
+                i -= high_len;
+                if (i < normal_len) return normal.popAt(i) orelse unreachable;
+                return low.popAt(i - normal_len) orelse unreachable;
             },
         }
     }
