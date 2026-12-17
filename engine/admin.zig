@@ -1310,12 +1310,14 @@ pub const AdminServer = struct {
         const w = &body.writer;
         const meter = fiber.meter;
         try w.print("capacity: cpu {d} milli, io {d} pages/s, pool {d} MiB" ++
-            ", held {d} MiB, pressure {}\n", .{
+            ", held {d} MiB, pressure {}, slack cpu {d}ms io {d}\n", .{
             meter.capacity.cpu_milli,
             meter.capacity.io_pages_per_s,
             meter.capacity.mem_bytes >> 20,
             meter.mem_held_total.load(.monotonic) >> 20,
             meter.memPressure(),
+            fiber.ticksTo(meter.tenants.slack[0].balance(), .ms),
+            meter.tenants.slack[1].balance(),
         });
         try writeTenantLine(w, &meter.shared);
         try meter.tenants.forEach(w, writeTenantLine);
@@ -1332,7 +1334,8 @@ pub const AdminServer = struct {
         try w.print(" cpu rate={d}m fg={d}ms bg={d}ms" ++
             " io rate={d}/s fg={d} bg={d}" ++
             " mem held={d} share={d} peak={d}" ++
-            " | cpu_ticks={d} io_pages={d} io_ops={d} parked={d}ms" ++
+            " | cpu_ticks={d} io_pages={d} io_ops={d}" ++
+            " borrowed cpu={d}ms io={d} parked={d}ms" ++
             " stmts={d} failed={d}\n", .{
             t.cpuRateMilli(),
             t.cpuBalanceMs(.fg),
@@ -1346,6 +1349,8 @@ pub const AdminServer = struct {
             t.totals.cpu_ticks.load(.monotonic),
             t.totals.io_pages.load(.monotonic),
             t.totals.io_ops.load(.monotonic),
+            fiber.ticksTo(t.totals.borrowed[0].load(.monotonic), .ms),
+            t.totals.borrowed[1].load(.monotonic),
             t.totals.parked_ms.load(.monotonic),
             t.totals.statements.load(.monotonic),
             t.totals.failed.load(.monotonic),
@@ -1358,6 +1363,7 @@ pub const AdminServer = struct {
         const meter = fiber.meter;
         const held = meter.mem_held_total.load(.monotonic);
         const pressure = meter.memPressure();
+        const slack = &meter.tenants.slack;
         const Metric = struct { String, i64 };
         const box = [_]Metric{
             .{ "egres_meter_capacity_cpu_milli", meter.capacity.cpu_milli },
@@ -1365,6 +1371,8 @@ pub const AdminServer = struct {
             .{ "egres_meter_pool_bytes", meter.capacity.mem_bytes },
             .{ "egres_meter_mem_held_bytes", held },
             .{ "egres_meter_mem_pressure", @intFromBool(pressure) },
+            .{ "egres_meter_slack_cpu_ticks", slack[0].balance() },
+            .{ "egres_meter_slack_io_pages", slack[1].balance() },
         };
         for (box) |mt| {
             try w.print("# TYPE {s} gauge\n{s} {d}\n", .{
@@ -1388,6 +1396,8 @@ pub const AdminServer = struct {
     const tenant_counters = [_]String{
         "egres_tenant_cpu_ticks_total",
         "egres_tenant_io_pages_total",
+        "egres_tenant_borrowed_cpu_ticks_total",
+        "egres_tenant_borrowed_io_pages_total",
         "egres_tenant_parked_ms_total",
         "egres_tenant_statements_total",
         "egres_tenant_failed_total",
@@ -1411,6 +1421,8 @@ pub const AdminServer = struct {
         const counters = [_]i64{
             t.totals.cpu_ticks.load(.monotonic),
             t.totals.io_pages.load(.monotonic),
+            t.totals.borrowed[0].load(.monotonic),
+            t.totals.borrowed[1].load(.monotonic),
             @intCast(t.totals.parked_ms.load(.monotonic)),
             @intCast(t.totals.statements.load(.monotonic)),
             @intCast(t.totals.failed.load(.monotonic)),

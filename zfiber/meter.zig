@@ -33,9 +33,12 @@
 //!
 //! so the limit is the share a tenant is guaranteed when the box is
 //! sold out and its weight when it is not. A tenant alone gets the
-//! box; idle tenants are not in the sum. A tenant never goes beyond its
-//! rate: unused share moves between tenants at the tick, not through
-//! the buckets.
+//! box; idle tenants are not in the sum. What no one spent over the
+//! last tick is the set's `slack`, set once a tick, not accrued: a
+//! foreground request in debt settles the debt from there before it
+//! waits, so the share is a floor and the slack is how a tenant goes
+//! past it, by demand in the tick rather than by a rate guessed at the
+//! last one. Background work waits on its share alone.
 //!
 //! Memory is held, not spent, so it has no bucket: the tick gives
 //! each active tenant a share of `capacity.mem_bytes`, the statement
@@ -90,6 +93,27 @@ pub const Bucket = struct {
     /// All of `cost`, as far below zero as it goes. Never waits.
     pub fn take(self: *Bucket, cost: i64) void {
         _ = self.tokens.fetchSub(cost, .monotonic);
+    }
+
+    /// All of `cost` only if the balance holds it, else nothing: how
+    /// the slack is drawn, whole debts, never a part of one.
+    pub fn tryTake(self: *Bucket, cost: i64) bool {
+        var old = self.tokens.load(.monotonic);
+        while (old >= cost) {
+            old = self.tokens.cmpxchgWeak(
+                old,
+                old - cost,
+                .monotonic,
+                .monotonic,
+            ) orelse return true;
+        }
+        return false;
+    }
+
+    /// Adds `amount` with no cap: what was borrowed on the bucket's
+    /// behalf.
+    pub fn credit(self: *Bucket, amount: i64) void {
+        _ = self.tokens.fetchAdd(amount, .monotonic);
     }
 
     /// Adds up to `amount`, stopping at `cap`; returns what went in,
@@ -226,6 +250,10 @@ pub const Tenant = struct {
     mem_soft_limit: std.atomic.Value(i64) = .init(0),
     last_active_ms: std.atomic.Value(i64),
     totals: Totals = .{},
+    /// The slack of the `Tenants` set this tenant is in, by `Kind`;
+    /// null outside a set (the shared tenant, a test's), which waits
+    /// on its own share alone.
+    slack: ?*[kinds]Bucket = null,
 
     /// A tenant's size, in the units a plan is sold in: cpu in
     /// millicores (1000 per core, so 500 is half a core), io in pages
@@ -262,6 +290,9 @@ pub const Tenant = struct {
         /// a device short of iops runs out of.
         io_ops: std.atomic.Value(i64) = .init(0),
         mem_peak: std.atomic.Value(i64) = .init(0),
+        /// Of `cpu_ticks` and `io_pages`, what was settled from the
+        /// slack, by `Kind`: how far past its share the tenant ran.
+        borrowed: [kinds]std.atomic.Value(i64) = @splat(.init(0)),
         parked_ms: std.atomic.Value(u64) = .init(0),
         statements: std.atomic.Value(u64) = .init(0),
         failed: std.atomic.Value(u64) = .init(0),
@@ -376,16 +407,32 @@ pub const Tenant = struct {
         return _rt.ticksTo(self.cpu.bucket(class).balance(), .ms);
     }
 
-    /// The policy, for cpu and io alike, over the tenant's own buckets
-    /// alone: the tick made them the tenant's share of the box.
+    /// The policy, for cpu and io alike: the tenant's own buckets, the
+    /// tick made them its share of the box, and the set's slack.
     ///
-    /// Waits until the class's bucket is out of debt. The ms slept go
-    /// to `stats` and the tenant's `parked_ms`.
+    /// Waits until the class's bucket is out of debt, a foreground
+    /// debt the slack can cover first settled from there. The ms slept
+    /// go to `stats` and the tenant's `parked_ms`.
     pub fn pay(self: *Tenant, kind: Kind, class: IoClass) void {
         const own = self.resource(kind);
-        while (own.balance(class, _clock.ms()) < 0) {
+        while (true) {
+            const balance = own.balance(class, _clock.ms());
+            if (balance >= 0) return;
+            if (class == .fg and self.borrow(kind, -balance)) return;
             self.sleep(kind, class, own.waitMs(class));
         }
+    }
+
+    /// `debt` taken from the set's slack when it holds that much, and
+    /// put in the fg bucket; false, and nothing moves, when it does not
+    /// or there is no set. The cost stays in the totals: the slack is
+    /// where the units came from, not a discount on them.
+    fn borrow(self: *Tenant, kind: Kind, debt: i64) bool {
+        const slack = self.slack orelse return false;
+        if (!slack[@intFromEnum(kind)].tryTake(debt)) return false;
+        self.resource(kind).bucket(.fg).credit(debt);
+        _ = self.totals.borrowed[@intFromEnum(kind)].fetchAdd(debt, .monotonic);
+        return true;
     }
 
     /// A sleep is a wait, charged at what was asked for: an oversleep
@@ -535,12 +582,25 @@ pub const Tenants = struct {
     /// was: what it spent since is off the box this tick.
     shared_at_tick: [kinds]i64 = @splat(0),
     last_tick_ms: i64 = 0,
+    /// `slack_lent_pct` of what the box had over the last tick and no
+    /// tenant, the shared one included, spent; by `Kind`, set by the
+    /// tick, drawn by `Tenant.pay`. Empty until the second tick: the
+    /// first has no window to measure.
+    slack: [kinds]Bucket = @splat(.{}),
+    /// Every tenant's totals summed at the last tick, by `Kind`.
+    spent_at_tick: [kinds]i64 = @splat(0),
 
     const Limit = Tenant.Limit;
     const RWMutex = @import("sync.zig").RWMutex(.untracked);
 
     /// How often `tick` runs, the governor's cadence.
     pub const tick_ms: i64 = 100;
+
+    /// Of what nobody spent last tick, the share lent out. The rest
+    /// stays idle so a statement arriving mid-tick finds a worker: a
+    /// box lent to the hilt queues the quiet tenants behind the heavy
+    /// ones.
+    pub const slack_lent_pct: i64 = 80;
 
     pub fn init(alloc: std.mem.Allocator, limit: Limit) Tenants {
         limit.assertPositive();
@@ -572,6 +632,7 @@ pub const Tenants = struct {
         if (!gop.found_existing) {
             const t = try alloc.create(Tenant);
             t.* = Tenant.init(id, self.default_limit, now_ms);
+            t.slack = &self.slack;
             gop.value_ptr.* = t;
         }
         return gop.value_ptr.*;
@@ -605,11 +666,13 @@ pub const Tenants = struct {
     /// tick, among the active tenants by their limits, and sets each
     /// one's rates and memory soft limit. An idle tenant keeps its last
     /// rates: it is not in the sum, and it has nothing to spend them
-    /// on.
+    /// on. Then sets the slack to what the whole box had over the tick
+    /// and nobody spent.
     pub fn tick(self: *Tenants, now_ms: i64) void {
         self.lock.lockShared(@src());
         defer self.lock.unlockShared();
 
+        const first = self.last_tick_ms == 0;
         const elapsed = @max(now_ms - self.last_tick_ms, 1);
         self.last_tick_ms = now_ms;
         // The box's cores in ticks once, so the shares round once.
@@ -621,9 +684,15 @@ pub const Tenants = struct {
             .io_pages_per_s = 0,
             .mem_bytes = 0,
         };
+        var spent: [kinds]i64 = .{
+            shared.total(.cpu).load(.monotonic),
+            shared.total(.io).load(.monotonic),
+        };
         self.active.clearRetainingCapacity();
         var it = self.map.valueIterator();
         while (it.next()) |t| {
+            spent[0] += t.*.total(.cpu).load(.monotonic);
+            spent[1] += t.*.total(.io).load(.monotonic);
             if (!t.*.isActive(now_ms)) continue;
             // Out of memory: the rates stay what the last tick set.
             self.active.append(self.alloc.?, t.*) catch return;
@@ -631,6 +700,18 @@ pub const Tenants = struct {
             sum.cpu_milli += t.*.limit.cpu_milli;
             sum.io_pages_per_s += t.*.limit.io_pages_per_s;
             sum.mem_bytes += t.*.limit.mem_bytes;
+        }
+
+        const caps: [kinds]i64 = .{ box_ticks, capacity.io_pages_per_s };
+        const prev = &self.spent_at_tick;
+        for (&self.slack, prev, spent, caps) |*pool, *at, now, cap| {
+            const used = now - at.*;
+            at.* = now;
+            // The first tick's window is the whole clock: no slack from it.
+            if (first) continue;
+            const had = @divTrunc(@as(i128, cap) * elapsed, 1000);
+            const lent = @divTrunc(@max(had - used, 0) * slack_lent_pct, 100);
+            pool.tokens.store(@intCast(lent), .monotonic);
         }
 
         for (self.active.items) |tenant| {

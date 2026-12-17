@@ -266,6 +266,82 @@ test "tenants: what the shared tenant spent comes off the box first" {
     try near(a.cpu.rate.load(.monotonic), 32 * hz());
 }
 
+test "tenants: the slack is what the box had and nobody spent" {
+    meter.capacity = box;
+    var ts = Tenants.init(std.testing.allocator, plan(1));
+    defer ts.deinit();
+    const a = try ts.get(1, t0);
+    const b = try ts.get(2, t0);
+    const io = @intFromEnum(fiber.meter.Kind.io);
+    const cpu = @intFromEnum(fiber.meter.Kind.cpu);
+
+    // The first tick has no window behind it.
+    ts.tick(t0);
+    try expectEqual(0, ts.slack[io].balance());
+    try expectEqual(0, ts.slack[cpu].balance());
+
+    // A second of the device is a million pages; the tenants moved
+    // 400K between them, so 600K is unspent and 80% of it lent:
+    // another test may charge the shared tenant millions of pages
+    // meanwhile, so io is bounded from above only. No tenant ran on
+    // a core, and the shared tenant's cpu is other tests' fiber
+    // steps: 80% of the box's second is slack, near enough.
+    const pct = Tenants.slack_lent_pct;
+    const box_cpu = @divTrunc(32 * hz() * pct, 100);
+    a.charge(.io, .fg, 300_000, t0 + 500);
+    b.charge(.io, .bg, 100_000, t0 + 500);
+    ts.tick(t0 + 1000);
+    try expect(ts.slack[io].balance() <= @divTrunc(600_000 * pct, 100));
+    try near(ts.slack[cpu].balance(), box_cpu);
+
+    // Set each tick, not added to: a quiet second is one second's slack.
+    ts.tick(t0 + 2000);
+    try near(ts.slack[cpu].balance(), box_cpu);
+    try expect(ts.slack[io].balance() <= @divTrunc(1_000_000 * pct, 100));
+
+    // Spent to the hilt and past: nothing.
+    a.charge(.io, .fg, 2_000_000, t0 + 2500);
+    ts.tick(t0 + 3000);
+    try expectEqual(0, ts.slack[io].balance());
+}
+
+test "pay: a fg debt is settled from the slack, bg waits on its share" {
+    var ts = Tenants.init(std.testing.allocator, plan(1));
+    defer ts.deinit();
+    const t = try ts.get(1, utils.coarseMs());
+    const io = @intFromEnum(fiber.meter.Kind.io);
+    ts.slack[io].tokens.store(10_000, .monotonic);
+
+    // 3000 pages on a 1000-page burst: 2000 owed. The next request
+    // takes the debt from the slack and goes through at once.
+    t.acquire(.io, .fg, 3000);
+    try expect(t.io.bucket(.fg).balance() <= -1900);
+    const start = utils.coarseMs();
+    t.acquire(.io, .fg, 1);
+    try expect(utils.coarseMs() - start < 50);
+    // The debt is a little under 2000 if the rate earned between the
+    // two requests.
+    const lent = ts.slack[io].balance();
+    try expect(lent >= 8000 and lent <= 8100);
+    try expect(t.totals.borrowed[io].load(.monotonic) >= 1900);
+    try expectEqual(3001, t.totals.io_pages.load(.monotonic));
+
+    // bg in debt by one waits for the rate, slack or no slack.
+    t.acquire(.io, .bg, 1001);
+    const bg_start = utils.coarseMs();
+    t.acquire(.io, .bg, 1);
+    try expect(utils.coarseMs() - bg_start >= 50);
+    try expectEqual(lent, ts.slack[io].balance());
+
+    // A slack short of the whole debt lends none of it.
+    ts.slack[io].tokens.store(100, .monotonic);
+    t.acquire(.io, .fg, 3000);
+    const short_start = utils.coarseMs();
+    t.acquire(.io, .fg, 1);
+    try expect(utils.coarseMs() - short_start >= 150);
+    try expectEqual(100, ts.slack[io].balance());
+}
+
 test "tenant: a charge moves the bucket, the totals and the stamp" {
     var t = Tenant.init(7, plan(2), 0);
     try expectEqual(2 * hz(), t.cpu.rate.load(.monotonic));
