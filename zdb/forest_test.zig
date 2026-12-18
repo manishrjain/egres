@@ -4473,6 +4473,79 @@ test "forest: evictTables evicts a compacted-away file; its blocks go with the t
     try std.testing.expect(f.ground.cache.contains(out_id));
 }
 
+test "forest: evictTables drops one table of a packed file; the file stays" {
+    const alloc = std.testing.allocator;
+    var tmp = try vfs.TmpDir.init(alloc);
+    defer tmp.deinit();
+    const f_live = try flags.Live(Config).create(alloc, .{
+        .lmax_target_bytes = push_lmax,
+    });
+    defer f_live.destroy();
+    var store = try vfs.Store.initFile(alloc, tmp.path, vfs.g());
+    defer store.deinit();
+    const f = try Forest.open(alloc, f_live, &store);
+    defer f.close();
+    const table1: TableKey = .{ .namespace = 1, .table_id = 1 };
+    _ = try createTree(f, ns1_table0, .{}, .posting_index);
+    _ = try createTree(f, table1, .{}, .posting_index);
+
+    // One memtable with a row in each table: the flush packs both
+    // trees' tables into one file.
+    try f.newMemtable(1);
+    try putRow(f, "a", 1, "one");
+    var row1 = [_]zdb.kv.Item{.{
+        .key = .{ .namespace = 1, .table_id = 1, .primary = "b" },
+        .versions = .{ .one = .{ .ts = 1, .meta = .{}, .value = "two" } },
+    }};
+    try f.put(&row1);
+    try f.newMemtable(2);
+    var both = (try f.buildFlush()) orelse return error.TestExpectedFlush;
+    defer both.changes.deinit(alloc);
+    try f.applyFlush(3, both.changes.items, both.newest_memtable_id);
+    try std.testing.expectEqual(@as(usize, 2), both.changes.items.len);
+    const file = both.changes.items[0].sst_id;
+    try std.testing.expectEqual(file, both.changes.items[1].sst_id);
+
+    // A second table for table 1's tree alone, in its own file.
+    row1[0].versions.one.ts = 2;
+    try f.put(&row1);
+    try f.newMemtable(4);
+    var own = (try f.buildFlush()) orelse return error.TestExpectedFlush;
+    defer own.changes.deinit(alloc);
+    try f.applyFlush(5, own.changes.items, own.newest_memtable_id);
+    try std.testing.expectEqual(@as(usize, 1), own.changes.items.len);
+    const own_file = own.changes.items[0].sst_id;
+    const tree1_id = own.changes.items[0].tree_id;
+
+    var off0: u64 = 0;
+    var off1: u64 = 0;
+    for (both.changes.items) |c| {
+        if (c.tree_id == tree1_id) off1 = c.offset else off0 = c.offset;
+    }
+    try std.testing.expect(off0 != off1);
+
+    for ([_]u64{ off0, off1 }) |off|
+        try std.testing.expect(f.ground.cache.containsTable(file, off));
+    try std.testing.expect(f.ground.cache.contains(own_file));
+
+    // Tree 1 merges its two L0 tables: its slice of the packed file
+    // and the whole second file leave the cache, tree 0's slice and
+    // the packed file stay. Only the second file is retired.
+    const tree1 = f.getTree(1, tree1_id) orelse return error.TestExpectedTree;
+    defer tree1.release();
+    var comp = try buildCompaction(tree1, 0);
+    defer comp.deinit(alloc);
+    try tree1.applyCompaction(20, comp.items);
+    try f.evictTables();
+
+    try std.testing.expect(f.ground.cache.containsTable(file, off0));
+    try std.testing.expect(!f.ground.cache.containsTable(file, off1));
+    try std.testing.expect(f.ground.cache.contains(file));
+    try std.testing.expect(!f.ground.cache.contains(own_file));
+    try std.testing.expect(!f.ground.manifest.to_delete.contains(file));
+    try std.testing.expect(f.ground.manifest.to_delete.contains(own_file));
+}
+
 // ---------------------------------------------------------------------------
 // Multi-memtable flush and L0→L0 merges
 // ---------------------------------------------------------------------------

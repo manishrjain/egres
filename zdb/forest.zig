@@ -1226,29 +1226,34 @@ pub const Forest = struct {
         TableCache.decrRefs(needed);
     }
 
-    /// Let go of every file the manifest unlisted since the last call:
+    /// Let go of every table the manifest unlisted since the last call:
     /// the table cache drops its entry and its ref. Run after each
     /// manifest apply: a compaction's inputs are dead for readers the
     /// moment the apply removes them from the level, so this is usually
     /// the last ref, and the table frees itself, blocks in the block
     /// cache included. A reader or compaction that pinned such a table
     /// before the apply holds its own ref and keeps the open `Table`
-    /// until it releases. The disk chunk cache lets go here too — not
-    /// when the table closes, which a shutdown also does. The files
-    /// themselves wait for `deleteFiles`.
+    /// until it releases. A flush packs one table per tree into a file,
+    /// so a table goes when its own tree merges it away while the file
+    /// stays open for the others; the file's handle and the disk chunk
+    /// cache's pages go with its last table — not when the table
+    /// closes, which a shutdown also does. The files themselves wait
+    /// for `deleteFiles`.
     pub fn evictTables(self: *Forest) !void {
-        const ids = try self.ground.manifest.takeToEvict();
-        defer self.allocator.free(ids);
+        const gone = try self.ground.manifest.takeToEvict();
+        defer self.allocator.free(gone);
 
-        for (ids) |id| {
-            self.ground.cache.evict(id);
-            const name = try sstName(self.allocator, id);
+        for (gone) |e| {
+            self.ground.cache.evictTable(e.sst_id, e.offset);
+            if (!e.last) continue;
+
+            const name = try sstName(self.allocator, e.sst_id);
             defer self.allocator.free(name);
             self.store.forget(name);
         }
-        if (ids.len > 0) log.debug(
-            "evictTables: evicted {d} unlisted file(s)",
-            .{ids.len},
+        if (gone.len > 0) log.debug(
+            "evictTables: evicted {d} unlisted table(s)",
+            .{gone.len},
         );
     }
 
