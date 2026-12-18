@@ -369,7 +369,13 @@ fn expectSameManifest(
     while (sit.next()) |kv| {
         const g = got.ssts.get(kv.key_ptr.*) orelse
             return error.TestExpectedEqual;
-        try expectEqual(kv.value_ptr.*, g);
+        try expectEqual(kv.value_ptr.raft_index, g.raft_index);
+        try expectEqual(kv.value_ptr.refs, g.refs);
+        try expectEqual(kv.value_ptr.table_refs.count(), g.table_refs.count());
+        var tit = kv.value_ptr.table_refs.iterator();
+        while (tit.next()) |at| {
+            try expectEqual(at.value_ptr.*, g.table_refs.get(at.key_ptr.*));
+        }
     }
     try expectEqual(want.namespaces.count(), got.namespaces.count());
     var nit = want.namespaces.iterator();
@@ -1109,7 +1115,9 @@ test "manifest takeToEvict hands over ids whose last listing went, once" {
     {
         const gone = try manifest.takeToEvict();
         defer alloc.free(gone);
-        try std.testing.expectEqualSlices(u64, &.{10}, gone);
+        try std.testing.expectEqualSlices(_manifest.Manifest.ToEvict, &.{
+            .{ .sst_id = 10, .offset = 0, .last = true },
+        }, gone);
     }
     // Drained: nothing until the next unlist.
     {
@@ -1121,8 +1129,57 @@ test "manifest takeToEvict hands over ids whose last listing went, once" {
     {
         const gone = try manifest.takeToEvict();
         defer alloc.free(gone);
-        try std.testing.expectEqualSlices(u64, &.{20}, gone);
+        try std.testing.expectEqualSlices(_manifest.Manifest.ToEvict, &.{
+            .{ .sst_id = 20, .offset = 0, .last = true },
+        }, gone);
     }
+}
+
+test "manifest: a packed file's tables are evicted one by one" {
+    const alloc = std.testing.allocator;
+    var manifest = _manifest.Manifest.init(alloc);
+    defer manifest.deinit();
+
+    try manifest.commit(1, &.{}, &.{
+        createTreeChange(1, 0, &.{}, &.{}, .posting_index),
+        createTreeChange(2, 0, &.{}, &.{}, .posting_index),
+    });
+    // One flush, file 7: tree 1's table at offset 0, tree 2's at 4096.
+    const second: _manifest.Extent = .{
+        .offset = 4096,
+        .size = 0,
+        .index_offset = 0,
+    };
+    try manifest.commit(2, &.{
+        createSSTableChange(7, 0, 1, 0, no_extent),
+        createSSTableChange(7, 0, 2, 0, second),
+    }, &.{});
+    try std.testing.expectEqual(@as(u32, 2), manifest.ssts.get(7).?.refs);
+
+    // Tree 1 merges its table away: that table goes, the file stays
+    // listed by tree 2 and is neither retired nor forgotten.
+    try manifest.commit(3, &.{deleteSSTableChange(7, 0, 1, 0)}, &.{});
+    {
+        const gone = try manifest.takeToEvict();
+        defer alloc.free(gone);
+        try std.testing.expectEqualSlices(_manifest.Manifest.ToEvict, &.{
+            .{ .sst_id = 7, .offset = 0, .last = false },
+        }, gone);
+    }
+    try std.testing.expectEqual(@as(u32, 1), manifest.ssts.get(7).?.refs);
+    try std.testing.expect(!manifest.to_delete.contains(7));
+
+    // Tree 2's goes too: the file's last table, and the file with it.
+    try manifest.commit(4, &.{deleteSSTableChange(7, 0, 2, 0)}, &.{});
+    {
+        const gone = try manifest.takeToEvict();
+        defer alloc.free(gone);
+        try std.testing.expectEqualSlices(_manifest.Manifest.ToEvict, &.{
+            .{ .sst_id = 7, .offset = 4096, .last = true },
+        }, gone);
+    }
+    try std.testing.expect(!manifest.ssts.contains(7));
+    try std.testing.expectEqual(@as(u64, 4), manifest.to_delete.get(7).?);
 }
 
 test "manifest split move in one entry keeps the file listed and unretired" {

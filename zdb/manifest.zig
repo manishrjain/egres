@@ -51,6 +51,13 @@ pub const SstInfo = struct {
     /// every tree it packed, so one file is listed many times; the
     /// record dies when the last listing goes.
     refs: u32,
+    /// The listings per table in the file, by the table's offset:
+    /// `refs` summed by table. A table whose count reaches zero leaves
+    /// the table cache (`to_evict`) while the file lives on for the
+    /// trees still reading theirs, so a packed file does not keep
+    /// every table a compaction merged away open until its last tree
+    /// compacts too.
+    table_refs: std.AutoHashMapUnmanaged(u64, u32) = .empty,
 };
 
 pub const TreeState = struct {
@@ -119,15 +126,15 @@ pub const Manifest = struct {
     /// A record at or below the snapshot index is lost with the map, which
     /// is what `Forest.removeOrphans` cleans up at startup.
     to_delete: std.AutoHashMap(u64, u64),
-    /// Files to evict from memory: the ids whose last listing went since
+    /// Tables to evict from memory: each whose last listing went since
     /// the last `takeToEvict`, in order. Written at the same point as
     /// `to_delete` (`decrSST`), for a different consumer: the forest
-    /// drains it after every apply (`Forest.evictTables`) and drops each
-    /// file's table cache entry right away, and the table's blocks go
-    /// with its last ref. Memory does not wait for the snapshot; the
-    /// file does. Per-process, like `to_delete`; a draft manifest's list
-    /// dies with the draft.
-    to_evict: std.ArrayList(u64),
+    /// drains it after every apply (`Forest.evictTables`) and drops the
+    /// table's cache entry right away, and its blocks go with its last
+    /// ref. Memory does not wait for the snapshot; the file does.
+    /// Per-process, like `to_delete`; a draft manifest's list dies with
+    /// the draft.
+    to_evict: std.ArrayList(ToEvict),
     /// Per-namespace manifest state (see `Namespace`), snapshot-persisted and
     /// maintained by the apply paths on every node — so a re-elected leader
     /// never re-issues a table_id, and database-name resolution is native
@@ -515,6 +522,11 @@ pub const Manifest = struct {
     /// its last listing.
     pub const ToDelete = struct { sst_id: u64, index: u64 };
 
+    /// One unlisted table: its file and its offset in it, and whether
+    /// it was the file's last listing, so the file's handle and disk
+    /// chunks can go with it.
+    pub const ToEvict = struct { sst_id: u64, offset: u64, last: bool };
+
     /// Take every file retired at or below `max_index` out of the `to_delete` map.
     /// Caller owns (and frees) the returned slice; an entry is handed out
     /// exactly once, so the caller is the only one that can unlink it.
@@ -562,10 +574,18 @@ pub const Manifest = struct {
             self.allocator.free(tree_state.right.primary);
     }
 
+    /// Every file record out, with its per-table counts.
+    fn freeSSTs(self: *Manifest) void {
+        var it = self.ssts.valueIterator();
+        while (it.next()) |info| info.table_refs.deinit(self.allocator);
+        self.ssts.clearRetainingCapacity();
+    }
+
     pub fn deinit(self: *Manifest) void {
         var it = self.trees.iterator();
         while (it.next()) |kv| self.freeTree(kv.value_ptr);
         self.trees.deinit();
+        self.freeSSTs();
         self.ssts.deinit();
         self.to_delete.deinit();
         self.to_evict.deinit(self.allocator);
@@ -624,6 +644,17 @@ pub const Manifest = struct {
                 .raft_index = if (tc.raft_index != 0) tc.raft_index else index,
                 .refs = 0,
             };
+            // A record with no listing would trip the next delete's
+            // assert: a fresh one goes if its first table cannot be put.
+            const at = slot.value_ptr.table_refs.getOrPutValue(
+                self.allocator,
+                tc.offset,
+                0,
+            ) catch |err| {
+                if (!slot.found_existing) _ = self.ssts.remove(tc.sst_id);
+                return err;
+            };
+            at.value_ptr.* += 1;
             slot.value_ptr.refs += 1;
         } else if (tc.op == .delete) {
             const tree = self.trees.getPtr(key) orelse
@@ -631,40 +662,61 @@ pub const Manifest = struct {
             // The named level first: a trivial move lists the file at
             // two levels of one tree while its entry applies (creates go
             // first), and the delete must drop the source listing, not
-            // whichever level a scan meets first.
-            if (tc.level < tree.levels.items.len and
-                tree.levels.items[tc.level].tables.remove(tc.sst_id))
-            {
-                try self.decrSST(index, tc.sst_id);
-                return;
+            // whichever level a scan meets first. The listing's extent
+            // says which table of the file goes: a delete carries none.
+            if (tc.level < tree.levels.items.len) {
+                const lm = &tree.levels.items[tc.level];
+                if (lm.tables.fetchRemove(tc.sst_id)) |listed| {
+                    try self.decrSST(index, tc.sst_id, listed.value.offset);
+                    return;
+                }
             }
             // Scan levels to find and remove the table.
             for (tree.levels.items) |*lm| {
-                if (lm.tables.remove(tc.sst_id)) {
-                    try self.decrSST(index, tc.sst_id);
+                if (lm.tables.fetchRemove(tc.sst_id)) |listed| {
+                    try self.decrSST(index, tc.sst_id, listed.value.offset);
                     break;
                 }
             }
         }
     }
 
-    /// Drop one listing of `id`, forgetting the file once the last one
-    /// goes. `index` is the log index of the entry being applied. This is
-    /// the single point at which a file is queued in `to_evict` and
-    /// `to_delete`: every path that can remove a listing (SST delete,
-    /// tree delete) goes through here, so a file can never leave the
-    /// manifest without both records.
+    /// Drop one listing of the table at `offset` of `id`: the table is
+    /// queued in `to_evict` when that was its last listing, the file
+    /// forgotten and queued in `to_delete` when it was the file's.
+    /// `index` is the log index of the entry being applied. This is the
+    /// single point at which either queue is written: every path that
+    /// can remove a listing (SST delete, tree delete) goes through
+    /// here, so a file can never leave the manifest without both
+    /// records.
     /// Caller holds the manifest lock exclusively.
-    fn decrSST(self: *Manifest, index: u64, sst_id: u64) !void {
+    fn decrSST(
+        self: *Manifest,
+        index: u64,
+        sst_id: u64,
+        offset: u64,
+    ) !void {
         // Every listed id has a record; a delete for an unknown id is a
         // bug in the change that carried it, not a case to tolerate.
         const info = self.ssts.getPtr(sst_id).?;
         std.debug.assert(info.refs > 0);
         info.refs -= 1;
+        const at = info.table_refs.getPtr(offset).?;
+        std.debug.assert(at.* > 0);
+        at.* -= 1;
+        if (at.* == 0) {
+            _ = info.table_refs.remove(offset);
+            try self.to_evict.append(self.allocator, .{
+                .sst_id = sst_id,
+                .offset = offset,
+                .last = info.refs == 0,
+            });
+        }
         if (info.refs != 0) return;
 
+        std.debug.assert(info.table_refs.count() == 0);
+        info.table_refs.deinit(self.allocator);
         _ = self.ssts.remove(sst_id);
-        try self.to_evict.append(self.allocator, sst_id);
         // index 0 means "no raft entry behind this apply" (restoreFrom,
         // and the single-node/test paths that pass 0 to `commit`). There
         // is no snapshot index that can ever pass 0, so retiring the file
@@ -674,9 +726,9 @@ pub const Manifest = struct {
         try self.to_delete.put(sst_id, index);
     }
 
-    /// Hand over the ids unlisted since the last call, oldest first, and
-    /// forget them. Freed by the caller with the manifest's allocator.
-    pub fn takeToEvict(self: *Manifest) ![]u64 {
+    /// Hand over the tables unlisted since the last call, oldest first,
+    /// and forget them. Freed by the caller with the manifest's allocator.
+    pub fn takeToEvict(self: *Manifest) ![]ToEvict {
         self.mu.lock(@src());
         defer self.mu.unlock();
         return self.to_evict.toOwnedSlice(self.allocator);
@@ -734,8 +786,12 @@ pub const Manifest = struct {
                 // keys go whether or not a retire below fails to record.
                 defer self.freeTree(&tree);
                 for (tree.levels.items) |lm| {
-                    var tit = lm.tables.keyIterator();
-                    while (tit.next()) |id| try self.decrSST(index, id.*);
+                    var tit = lm.tables.iterator();
+                    while (tit.next()) |listed| try self.decrSST(
+                        index,
+                        listed.key_ptr.*,
+                        listed.value_ptr.offset,
+                    );
                 }
             }
         } else if (tc.op == .update) {
@@ -1016,8 +1072,12 @@ pub const Manifest = struct {
         }
         try self.trees.put(dk, tree);
         for (tree.levels.items) |lm| {
-            var tit = lm.tables.keyIterator();
-            while (tit.next()) |id| self.ssts.getPtr(id.*).?.refs += 1;
+            var tit = lm.tables.iterator();
+            while (tit.next()) |listed| {
+                const info = self.ssts.getPtr(listed.key_ptr.*).?;
+                info.refs += 1;
+                info.table_refs.getPtr(listed.value_ptr.offset).?.* += 1;
+            }
         }
     }
 
@@ -1205,7 +1265,7 @@ pub const Manifest = struct {
             var it = self.trees.iterator();
             while (it.next()) |kv| self.freeTree(kv.value_ptr);
             self.trees.clearRetainingCapacity();
-            self.ssts.clearRetainingCapacity();
+            self.freeSSTs();
             // A snapshot manifest lists only live files, so nothing is
             // retired at restore time. Replay of the entries above the
             // snapshot index re-records every retire above it.

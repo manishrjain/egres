@@ -718,6 +718,7 @@ pub const Tenants = struct {
             at.* = now;
             // The first tick's window is the whole clock: no slack from it.
             if (first) continue;
+
             const had = @divTrunc(@as(i128, cap) * elapsed, 1000);
             const lent = @divTrunc(@max(had - used, 0) * slack_lent_pct, 100);
             pool.tokens.store(@intCast(lent), .monotonic);

@@ -176,13 +176,48 @@ pub const TableCache = struct {
         t.decrRef();
     }
 
+    /// Drop the cache's entry and its ref on the table at `offset` of
+    /// file `id`, for a table the manifest has just unlisted: no level
+    /// points at it any more, so nothing asks the cache for it again. A
+    /// reader or compaction that pinned it keeps it usable until it
+    /// releases. The file's entry and the cache's ref on its handle go
+    /// with its last table; a packed file stays open for the trees
+    /// still listing theirs.
+    pub fn evictTable(self: *TableCache, id: u64, offset: u64) void {
+        const Taken = struct { table: *Table, file: ?*OpenFile };
+        const taken = blk: {
+            self.mu.lock(@src());
+            defer self.mu.unlock();
+            const of = self.files.get(id) orelse return;
+            const kv = of.tables.fetchSwapRemove(offset) orelse return;
+            if (of.tables.count() > 0) {
+                break :blk Taken{ .table = kv.value, .file = null };
+            }
+
+            _ = self.files.remove(id);
+            break :blk Taken{ .table = kv.value, .file = of };
+        };
+        // Outside the lock: the last ref purges the table's blocks, which
+        // takes block cache shard locks.
+        taken.table.decrRef();
+        if (taken.file) |of| self.dropFile(of);
+    }
+
+    /// Whether the table at `offset` of file `id` is in the cache.
+    pub fn containsTable(self: *TableCache, id: u64, offset: u64) bool {
+        self.mu.lockShared(@src());
+        defer self.mu.unlockShared();
+        return self.get(id, offset) != null;
+    }
+
     /// Drop the cache's entry and its own refs on file `id`: every
     /// table in it, and the file. A `Table`, and with the last of them
     /// the file descriptor, and its cached blocks go away when the last
     /// ref goes: a reader or compaction that pinned the table keeps it
     /// usable for the rest of its work and frees it when it releases.
-    /// For a file the manifest has just unlisted: no level points at it
-    /// any more, so nothing will ask the cache for it again.
+    /// For a file the manifest does not know (`Forest.removeFile`) and
+    /// for shutdown; a file the manifest unlists goes table by table
+    /// (`evictTable`).
     pub fn evict(self: *TableCache, id: u64) void {
         const of = blk: {
             self.mu.lock(@src());
