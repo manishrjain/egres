@@ -205,7 +205,7 @@ pub const Projection = union(enum) {
 pub const Aggregate = struct {
     func: AggFunc,
     arg: ?Expr,
-    name: String, // borrowed
+    name: String, // in the statement's arena
 };
 
 pub const AggFunc = enum { count, sum, avg, min, max };
@@ -2407,10 +2407,12 @@ fn parseAggregate(
     const func = std.meta.stringToEnum(AggFunc, name) orelse
         return reject("unsupported aggregate");
 
+    // Copied either way: the parse tree the function's name is read
+    // from is freed before the statement runs.
     const out_name: String = if (rt.name != null)
         try dup(alloc, rt.name)
     else
-        name;
+        try alloc.dupe(u8, name);
     if (fc.agg_star) {
         if (func != .count) return reject("only count takes *");
 

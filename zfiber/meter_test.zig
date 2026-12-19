@@ -157,6 +157,27 @@ test "tenants: one tenant alone gets the box" {
     try expectEqual(64 * gib, a.mem_soft_limit.load(.monotonic));
 }
 
+test "tenants: a first sight whose create fails leaves no key" {
+    meter.capacity = box;
+    // The map's slots are the first allocation, the tenant the second.
+    var failing = std.testing.FailingAllocator.init(
+        std.testing.allocator,
+        .{ .fail_index = 1 },
+    );
+    var ts = Tenants.init(failing.allocator(), plan(1));
+    defer ts.deinit();
+
+    try std.testing.expectError(error.OutOfMemory, ts.get(1, t0));
+    try expectEqual(0, ts.count());
+
+    // Memory back: the next sight makes the tenant, not a lookup of
+    // the value the failed one left.
+    ts.alloc = std.testing.allocator;
+    const a = try ts.get(1, t0);
+    try expectEqual(1, a.id);
+    try expectEqual(1, ts.count());
+}
+
 test "tenants: the split is by limit, idle tenants are not in it" {
     meter.capacity = box;
     var ts = Tenants.init(std.testing.allocator, plan(1));

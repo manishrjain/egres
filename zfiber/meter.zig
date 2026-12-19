@@ -637,13 +637,16 @@ pub const Tenants = struct {
         if (self.alloc == null) self.alloc = _rt.runtime().allocator;
         const alloc = self.alloc.?;
         const gop = try self.map.getOrPut(alloc, id);
-        if (!gop.found_existing) {
-            const t = try alloc.create(Tenant);
-            t.* = Tenant.init(id, self.default_limit, now_ms);
-            t.slack = &self.slack;
-            gop.value_ptr.* = t;
-        }
-        return gop.value_ptr.*;
+        if (gop.found_existing) return gop.value_ptr.*;
+
+        // The key went in with no value: a failed create takes it out
+        // again, or the next lookup returns that value as a tenant.
+        errdefer self.map.removeByPtr(gop.key_ptr);
+        const t = try alloc.create(Tenant);
+        t.* = Tenant.init(id, self.default_limit, now_ms);
+        t.slack = &self.slack;
+        gop.value_ptr.* = t;
+        return t;
     }
 
     /// A new size for a tenant; its rates follow at the next tick.
