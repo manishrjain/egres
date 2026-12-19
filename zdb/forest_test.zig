@@ -601,7 +601,10 @@ test "forest: a flush built before a drop keeps the tables of what is left" {
     var tmp = try vfs.TmpDir.init(alloc);
     defer tmp.deinit();
 
-    const f_live = try flags.Live(Config).create(alloc, .{});
+    // One flush fiber: the test is of both tables sharing one file.
+    const f_live = try flags.Live(Config).create(alloc, .{
+        .flush_fibers = 1,
+    });
     defer f_live.destroy();
     var store = try vfs.Store.initFile(alloc, tmp.path, vfs.g());
     defer store.deinit();
@@ -654,6 +657,62 @@ test "forest: a flush built before a drop keeps the tables of what is left" {
     try std.testing.expect(listed[0].offset != unlisted[0].offset);
     try f.removeUnlisted(unlisted);
     try std.testing.expect(try sstExists(alloc, &store, listed[0].sst_id));
+}
+
+test "forest: a flush on several fibers writes each tree once" {
+    const alloc = std.testing.allocator;
+    var tmp = try vfs.TmpDir.init(alloc);
+    defer tmp.deinit();
+
+    const f_live = try flags.Live(Config).create(alloc, .{ .flush_fibers = 4 });
+    defer f_live.destroy();
+    var store = try vfs.Store.initFile(alloc, tmp.path, vfs.g());
+    defer store.deinit();
+    const f = try Forest.open(alloc, f_live, &store);
+    defer f.close();
+
+    // Forty namespaces, more than the fibers, so the cuts fall between
+    // tables; the same row of each in three memtables, so a key's
+    // versions must meet in one fiber's merge.
+    const n_ns: u64 = 40;
+    var names: [n_ns][4]u8 = undefined;
+    var ns: u64 = 1;
+    while (ns <= n_ns) : (ns += 1) {
+        const name = try std.fmt.bufPrint(&names[ns - 1], "ns{d}", .{ns});
+        const nc = try f.buildNsCreate(alloc, .{ .given = ns }, name);
+        defer alloc.free(nc.change.tree_changes);
+        defer alloc.free(nc.change.namespaces);
+        try f.applyTrees(ns, nc.change);
+    }
+    var idx: u64 = n_ns + 1;
+    for ([_]String{ "v1", "v2", "v3" }, 1..) |val, ts| {
+        try f.newMemtable(idx);
+        idx += 1;
+        ns = 1;
+        while (ns <= n_ns) : (ns += 1) {
+            try f.put(&.{rowItem(ns, "a", ts * 10, val)});
+        }
+    }
+    try f.newMemtable(idx);
+    idx += 1;
+
+    var flush = (try f.buildFlush()) orelse return error.TestExpectedFlush;
+    defer flush.changes.deinit(alloc);
+    try std.testing.expectEqual(n_ns, flush.changes.items.len);
+    var seen = try zroar.Bitmap.init(alloc);
+    defer seen.deinit();
+    for (flush.changes.items) |c| {
+        try std.testing.expect(!seen.contains(c.namespace_id));
+        _ = try seen.set(c.namespace_id);
+    }
+    try f.applyFlush(idx, flush.changes.items, flush.newest_memtable_id);
+
+    // Every row reads its newest version from the tables, and the
+    // memtables are gone.
+    try expectRow(f, alloc, 1, "a", "v3");
+    try expectRow(f, alloc, 17, "a", "v3");
+    try expectRow(f, alloc, n_ns, "a", "v3");
+    try std.testing.expect((try f.buildFlush()) == null);
 }
 
 test "forest: a change refused at propose keeps a moved file, not a new one" {
@@ -4477,8 +4536,11 @@ test "forest: evictTables drops one table of a packed file; the file stays" {
     const alloc = std.testing.allocator;
     var tmp = try vfs.TmpDir.init(alloc);
     defer tmp.deinit();
+    // One flush fiber: its one pack puts both trees' tables in one
+    // file, which is what the eviction below is about.
     const f_live = try flags.Live(Config).create(alloc, .{
         .lmax_target_bytes = push_lmax,
+        .flush_fibers = 1,
     });
     defer f_live.destroy();
     var store = try vfs.Store.initFile(alloc, tmp.path, vfs.g());

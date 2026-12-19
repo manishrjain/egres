@@ -41,6 +41,7 @@ const ItemRef = _table.table.ItemRef;
 const SkipList = _skl.SkipList;
 const _emitter = @import("emitter.zig");
 const Emitter = _emitter.Emitter;
+const SSTableChanges = std.ArrayList(_manifest.SSTableChange);
 const _mitr = _table.merge_iterator;
 
 pub const sstName = _table.table.sstName;
@@ -797,6 +798,11 @@ pub const Forest = struct {
     /// Several memtables in one flush give each tree one larger table in
     /// place of several small ones, and a key written in more than one of
     /// them lands in that table once, with all its versions.
+    ///
+    /// The build runs on `flush_fibers` fibers, each over its own cut
+    /// of the key space (`tableEdges`), since one fiber walking the
+    /// merge and encoding every table was the ceiling: about 2K tables
+    /// a second, under what 300K tenants wrote.
     pub const FlushResult = struct {
         changes: std.ArrayList(_manifest.SSTableChange),
         newest_memtable_id: u64,
@@ -804,41 +810,183 @@ pub const Forest = struct {
 
     pub fn buildFlush(self: *Forest) !?FlushResult {
         const opts = self.live.cur();
-        // One merge over the oldest frozen memtables up to the flush's
-        // byte budget, newest first: an item is one key with every
-        // version of it across all of them, newest first. Each iterator
-        // holds its own ref on its skiplist; the merge takes them over.
+        // The flush's memtables, oldest first within the byte budget.
+        // These iterators are not walked: they hold the refs through
+        // the build, and each fiber opens its own over the same lists.
         const srcs = try self.memtables.getIterators(
             self.allocator,
             .{ .current = false, .max_bytes = opts.job_max_bytes },
             .{},
             .forward,
         );
-        defer self.allocator.free(srcs);
+        defer {
+            for (srcs) |*it| it.deinit();
+            self.allocator.free(srcs);
+        }
         if (srcs.len == 0) return null;
 
+        const t0 = utils.coarseMs();
         const newest_id = srcs[0].skiplist.skiplist.raft_index;
+        const lists = try self.allocator.alloc(*SkipList, srcs.len);
+        defer self.allocator.free(lists);
+        for (srcs, lists) |*it, *list| list.* = it.skiplist.skiplist;
+
+        const edges = try self.tableEdges(lists, opts.flush_fibers);
+        defer self.allocator.free(edges);
+
+        // One fiber per run between edges, the first from the start and
+        // the last to the end, each placed on a worker of its own
+        // rather than this worker's ring, so they run at once instead
+        // of as they are stolen; each returns its pack's CREATEs.
+        const snapshot_ts = self.snapshotTs();
+        var group = try fiber.Group(?SSTableChanges).initCapacity(
+            self.allocator,
+            edges.len + 1,
+        );
+        defer group.deinit();
+        var lo = Key.inf;
+        for (edges, 0..) |hi, i| {
+            try group.spawn(
+                .{ .name = "flush", .worker_id = @intCast(i % 256) },
+                flushPartition,
+                .{ self, lists, lo, hi, snapshot_ts, opts },
+            );
+            lo = hi;
+        }
+        try group.spawn(
+            .{ .name = "flush", .worker_id = @intCast(edges.len % 256) },
+            flushPartition,
+            .{ self, lists, lo, Key.inf, snapshot_ts, opts },
+        );
+        const results = group.wait();
+        defer for (results) |r_opt| {
+            var r = r_opt orelse continue;
+            r.deinit(self.allocator);
+        };
+
+        // The names' durability barrier: every put above is synced.
+        try self.store.sync();
+
+        var changes: SSTableChanges = .empty;
+        errdefer changes.deinit(self.allocator);
+        var failed = false;
+        for (results) |r_opt| {
+            const r = r_opt orelse {
+                failed = true;
+                continue;
+            };
+            try changes.appendSlice(self.allocator, r.items);
+        }
+        if (failed) return error.FlushFailed;
+
+        if (srcs.len > 1) log.info(
+            "buildFlush: {d} memtables up to id={d} into {d} table(s) " ++
+                "on {d} fiber(s) in {d} ms",
+            .{
+                srcs.len,
+                newest_id,
+                changes.items.len,
+                edges.len + 1,
+                utils.coarseMs() - t0,
+            },
+        );
+        return .{ .changes = changes, .newest_memtable_id = newest_id };
+    }
+
+    /// Where a flush over `lists` is cut for `n` fibers: up to `n - 1`
+    /// ascending table edges dividing the written keys about evenly,
+    /// sampled from the fullest memtable's towers and each moved to
+    /// the left edge of the table it fell in, so a tree's keys are one
+    /// fiber's. Fewer when samples share a table.
+    fn tableEdges(self: *Forest, lists: []const *SkipList, n: usize) ![]Key {
+        var fullest = lists[0];
+        for (lists[1..]) |list| {
+            if (list.memoryUsage() > fullest.memoryUsage()) fullest = list;
+        }
+        const sampled = try fullest.splitKeys(self.allocator, n);
+        defer self.allocator.free(sampled);
+
+        var edges: std.ArrayList(Key) = .empty;
+        errdefer edges.deinit(self.allocator);
+        for (sampled) |key| {
+            const edge = Key.tableLeft(key.tableKey());
+            if (edges.getLastOrNull()) |last| {
+                if (last.eq(edge)) continue;
+            }
+            try edges.append(self.allocator, edge);
+        }
+        return edges.toOwnedSlice(self.allocator);
+    }
+
+    /// One cut of `buildFlush` on its own fiber: `[lo, hi)` of the
+    /// memtables merged into one L0 table per tree met, in a pack of
+    /// its own. Null when it failed, logged here: a fiber's return
+    /// carries no error.
+    fn flushPartition(
+        self: *Forest,
+        lists: []const *SkipList,
+        lo: Key,
+        hi: Key,
+        snapshot_ts: u64,
+        opts: _config.Config,
+    ) ?SSTableChanges {
+        return self.flushPartition_(
+            lists,
+            lo,
+            hi,
+            snapshot_ts,
+            opts,
+        ) catch |err| {
+            log.err("buildFlush: a cut failed: {s}", .{@errorName(err)});
+            return null;
+        };
+    }
+
+    fn flushPartition_(
+        self: *Forest,
+        lists: []const *SkipList,
+        lo: Key,
+        hi: Key,
+        snapshot_ts: u64,
+        opts: _config.Config,
+    ) !SSTableChanges {
+        // One merge over the memtables within `[lo, hi)`: an item is one
+        // key with every version of it across all of them, newest
+        // first. The merge takes the iterators over once it is made.
+        const srcs = try self.allocator.alloc(_mitr.Iterator, lists.len);
+        defer self.allocator.free(srcs);
+        var made: usize = 0;
+        errdefer for (srcs[0..made]) |*it| it.deinit();
+        for (lists, srcs) |list, *it| {
+            it.* = .{ .skiplist = try _skl.Iterator.init(
+                self.allocator,
+                list,
+                .{},
+                .forward,
+            ) };
+            made += 1;
+        }
         var iter = try _mitr.MergeIterator.init(
             self.allocator,
             srcs,
             .forward,
         );
+        made = 0;
         defer iter.deinit();
-        try iter.seekRange(Key.inf, Key.inf);
+        try iter.seekRange(lo, hi);
 
-        // One pack for the whole flush, cutting files at the table
-        // size, and one Emitter per tree in the order the trees are
-        // met. The merge is globally sorted and a tree covers a
-        // contiguous key range of one table, so a tree's keys arrive
-        // as one run: the emitter serves until a key falls outside its
-        // tree, then its table goes into the pack and the emitter
-        // goes, and a tree is never met twice. An item is one key with
-        // every version of it, newest first, which is the order the
-        // emitter wants. At L0 an emitter writes one table, whatever it
-        // weighs, and folds only the roaring delta chains the flushed
-        // memtables hold whole. A finished file goes out on a fiber of
-        // its own, overlapping the walk after it.
-        const snapshot_ts = self.snapshotTs();
+        // One pack for the cut, cutting files at the table size, and
+        // one Emitter per tree in the order the trees are met. The
+        // merge is sorted and a tree covers a contiguous key range of
+        // one table, so a tree's keys arrive as one run: the emitter
+        // serves until a key falls outside its tree, then its table
+        // goes into the pack and the emitter goes, and a tree is never
+        // met twice. An item is one key with every version of it,
+        // newest first, which is the order the emitter wants. At L0 an
+        // emitter writes one table, whatever it weighs, and folds only
+        // the roaring delta chains the flushed memtables hold whole. A
+        // finished file goes out on a fiber of its own, overlapping
+        // the walk after it.
         var pack = try _emitter.PackObject.init(
             &self.ground,
             0,
@@ -879,18 +1027,7 @@ pub const Forest = struct {
             em.tree.release();
             cur = null;
         }
-
-        var changes = try pack.finish();
-        errdefer changes.deinit(self.allocator);
-
-        // The names' durability barrier: every put above is synced.
-        try self.store.sync();
-
-        if (srcs.len > 1) log.info(
-            "buildFlush: {d} memtables up to id={d} into {d} table(s)",
-            .{ srcs.len, newest_id, changes.items.len },
-        );
-        return .{ .changes = changes, .newest_memtable_id = newest_id };
+        return pack.finish();
     }
 
     /// The tree owning `key`, with a ref, or null when no tree does.

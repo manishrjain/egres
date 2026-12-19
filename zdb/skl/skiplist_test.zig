@@ -637,3 +637,41 @@ test "skiplist: a seek never lands below its key while a writer inserts there" {
 
     try testing.expectEqual(@as(u64, 0), below.load(.monotonic));
 }
+
+test "skiplist: splitKeys cuts the list about evenly, at its keys" {
+    var sl = try skiplist.SkipList.init(testing.allocator);
+    defer sl.release();
+
+    // Nothing to cut in an empty list.
+    const none = try sl.splitKeys(testing.allocator, 4);
+    defer testing.allocator.free(none);
+    try testing.expectEqual(0, none.len);
+
+    var buf: [16]u8 = undefined;
+    for (0..4000) |i| {
+        try sl.put(.{ .primary = try writeKey(&buf, i) }, 1, "v");
+    }
+    const cuts = try sl.splitKeys(testing.allocator, 4);
+    defer testing.allocator.free(cuts);
+    try testing.expectEqual(3, cuts.len);
+
+    // Each cut is a key of the list, ascending, within a tenth of a
+    // run of its even rank.
+    for (cuts, 1..) |cut, i| {
+        try testing.expect(sl.getVersion(cut, 1) != null);
+        if (i > 1) try testing.expect(cuts[i - 2].lt(cut));
+        const rank = try std.fmt.parseInt(usize, cut.primary[1..], 10);
+        const even = 1000 * i;
+        try testing.expect(rank + 100 >= even and rank <= even + 100);
+    }
+
+    // A list shorter than the cuts: a key per node after the first.
+    var small = try skiplist.SkipList.init(testing.allocator);
+    defer small.release();
+    for (0..3) |i| {
+        try small.put(.{ .primary = try writeKey(&buf, i) }, 1, "v");
+    }
+    const few = try small.splitKeys(testing.allocator, 8);
+    defer testing.allocator.free(few);
+    try testing.expectEqual(2, few.len);
+}

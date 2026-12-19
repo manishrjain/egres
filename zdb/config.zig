@@ -7,6 +7,7 @@ const utils = @import("utils");
 pub const Error = error{
     InvalidNumCompactors,
     InvalidCompactionFibers,
+    InvalidFlushFibers,
     InvalidTableSize,
     InvalidBlockSize,
     InvalidMaxLevels,
@@ -35,6 +36,13 @@ pub const Config = struct {
     // the old behaviour: flush each memtable as soon as it is frozen.
     flush_min_memtables: u32 = 4,
     flush_max_age_seconds: u32 = 30,
+    /// Fibers a flush's build runs on, each walking its own cut of
+    /// the merged memtables and writing the trees it meets, the cuts
+    /// at table edges so a tree's table is one fiber's. One fiber
+    /// built about 2K tables a second, under the 100K trees a minute
+    /// written at 300K tenants; eight is where flush_bench stops
+    /// gaining on 16 cores.
+    flush_fibers: u8 = 8,
 
     block_bytes: usize = 16 * 1024,
     num_compactors: u8 = 4,
@@ -178,6 +186,8 @@ pub const Config = struct {
             " tree. 1 flushes each memtable as soon as it is frozen.",
         .flush_max_age_seconds = "Flush whatever is waiting once this long" ++
             " has passed since the last flush.",
+        .flush_fibers = "Fibers a flush's build runs on, each writing" ++
+            " the trees of its own cut of the merged memtables.",
         .block_bytes = "Target size of one SST data block, the unit of" ++
             " reads and of the block cache.",
         .num_compactors = "Compaction worker fibers. Must not be 1.",
@@ -251,6 +261,7 @@ pub const Config = struct {
         if (self.num_compactors == 1) return error.InvalidNumCompactors;
         if (self.compaction_fibers == 0 or self.compaction_fibers > 16)
             return error.InvalidCompactionFibers;
+        if (self.flush_fibers == 0) return error.InvalidFlushFibers;
         if (self.table_bytes == 0) return error.InvalidTableSize;
         if (self.block_bytes == 0) return error.InvalidBlockSize;
         // L0 needs an L1 to push into, and only a level below L0 rolls

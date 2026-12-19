@@ -218,6 +218,45 @@ pub const SkipList = struct {
         return if (current == self.head) null else current;
     }
 
+    /// Up to `n - 1` keys that cut the list into `n` runs of about
+    /// equal length, ascending, each borrowed from the arena: for a
+    /// flush that walks a frozen list on `n` fibers. Read off the
+    /// highest tower level holding at least `256 * n` nodes: a few
+    /// thousand hops however long the list, and a cut's rank off even
+    /// by the spread of that many tower heights, under a tenth of a
+    /// run. A list shorter than `n` gives a key per node after the
+    /// first; an empty one gives none.
+    pub fn splitKeys(self: *Self, allocator: Allocator, n: usize) ![]Key {
+        var out: std.ArrayList(Key) = .empty;
+        errdefer out.deinit(allocator);
+        if (n < 2) return out.toOwnedSlice(allocator);
+
+        var level: usize = self.max_height_seen.load(.acquire) - 1;
+        while (true) : (level -= 1) {
+            var count: usize = 0;
+            var cur = self.head.next[level].load(.acquire);
+            while (cur) |node| : (cur = node.next[level].load(.acquire)) {
+                count += 1;
+            }
+            if (count < 256 * n and level > 0) continue;
+
+            // The first node of each run but the first: run `i` holds
+            // the ranks from `count * i / n`.
+            var rank: usize = 0;
+            var run: usize = 0;
+            cur = self.head.next[level].load(.acquire);
+            while (cur) |node| : (cur = node.next[level].load(.acquire)) {
+                const at = rank * n / count;
+                if (at > run) {
+                    try out.append(allocator, Key.init(node.key));
+                    run = at;
+                }
+                rank += 1;
+            }
+            return out.toOwnedSlice(allocator);
+        }
+    }
+
     /// The newest version of `key` at or below `ts`, or null when the key
     /// has no such version. The returned value points into arena memory:
     /// the caller must keep the skiplist alive (via acquire/release) while

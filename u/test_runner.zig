@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fiber = @import("zfiber");
+const galloc = @import("galloc");
 const GuardAllocator = utils.GuardAllocator;
 const context = utils.context;
 
@@ -1210,7 +1211,20 @@ fn runFiberBench(t: std.builtin.TestFn, fctx: *FiberCtx) void {
 }
 
 pub fn main(init: std.process.Init) !void {
-    context.initGlobal(init);
+    // A bench runs on the server's allocator: Zig's process allocator
+    // maps and unmaps every large buffer, so a flush or a compaction
+    // bench on it would measure the kernel. Read off argv here, since
+    // the context comes before the flags are parsed.
+    var only_bench = false;
+    var it = init.minimal.args.iterate();
+    while (it.next()) |a| {
+        if (std.mem.eql(u8, a, "--only-bench")) only_bench = true;
+    }
+    if (only_bench) {
+        context.initGlobalWithAllocator(init, galloc.allocator());
+    } else {
+        context.initGlobal(init);
+    }
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1277,7 +1291,14 @@ pub fn main(init: std.process.Init) !void {
     // outlive `fiber_rt` (its deinit frees through this allocator).
     var guard: GuardAllocator = .init();
     defer guard.deinit();
-    const rt_alloc = if (args.guard) guard.allocator() else std.heap.page_allocator;
+    // The runtime's allocator is every tenant's: a bench runs it on
+    // the server's, as the context above.
+    const rt_alloc = if (args.guard)
+        guard.allocator()
+    else if (args.only_bench)
+        galloc.allocator()
+    else
+        std.heap.page_allocator;
     if (args.guard) std.debug.print(
         "[guard] fiber runtime allocator is page-isolated; UAF/overflow into runtime memory -> SIGSEGV at the write\n",
         .{},
