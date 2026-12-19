@@ -610,11 +610,11 @@ pub const Worker = struct {
             self.wake_async.notify() catch {};
     }
 
-    /// Step one fiber once. Returns true if its body finished this dispatch.
-    /// Does NOT wake the joiner or free the fiber — `Worker.run` does both AFTER
-    /// charging CPU time, so the per-fiber charge can't touch a fiber a joiner
-    /// (or the detached-free) already reclaimed. A non-finished fiber is
-    /// rescheduled / parked here and returns false.
+    /// Step one fiber once. Returns true if its body finished this
+    /// dispatch. On return the fiber is still this worker's alone: not
+    /// in a ring, not parked, its joiner not yet released. The step's
+    /// charge and bookkeeping read it in that state; `releaseFiber`
+    /// then hands it back.
     pub fn runFiber(self: *Worker, f: *Fiber) bool {
         // Catch a clobbered/garbage dispatch BEFORE the step jumps in, on a
         // valid (the dispatching) stack rather than as a silent SIGSEGV. Always
@@ -669,18 +669,27 @@ pub const Worker = struct {
 
             break :blk f.isFinished();
         };
-        // Finished: leave waking the joiner + freeing to `Worker.run` (after it
-        // charges CPU). A finished fiber simply leaves the scheduler — don't
-        // reschedule it.
-        if (finished) return true;
+        return finished;
+    }
 
-        // Guard released and the fiber is now genuinely suspended, so it
-        // is safe to make it re-runnable on any worker.
+    /// The worker's last touch of `f`. A finished fiber's joiner may free
+    /// it the instant `on_finished` sets `released`, so `detached` is read
+    /// first. A fiber that yielded or parked is runnable again once it is
+    /// in a ring: another worker can step it to its end and its joiner
+    /// free it while this one is still in the loop, which is why the
+    /// charge runs before this and nothing reads `f` after it.
+    pub fn releaseFiber(self: *Worker, f: *Fiber, finished: bool) void {
+        if (finished) {
+            const detached = f.detached;
+            if (f.on_finished(f)) |waiter| wake(waiter);
+            if (detached) runtime().freeFiber(f);
+            return;
+        }
+
         switch (f.intent) {
             .reschedule => self.scheduleLocal(f),
             .park => self.commitPark(f),
         }
-        return false;
     }
 
     /// Charges the step's ticks since `ticks.charged` to the fiber's
@@ -859,22 +868,13 @@ pub const Worker = struct {
                 const cycNs = ticksTo(exit -| enter, .ns);
                 f.cpu_total_ns +%= cycNs;
                 self.cpu_total_ns +%= cycNs;
-                // Before the finish below may free `f`.
                 if (rt.stallDue(cycNs)) self.logLongStep(f, cycNs);
 
-                // Body returned: CPU is now charged, so a joiner reading
-                // `cpu_total_ns` sees this final slice. `on_finished` is our
-                // LAST touch of `f`: it sets `released` under the join lock,
-                // after which (or after the wake below) the joiner may reap
-                // and free `f` at any instant — hence `detached` is read
-                // BEFORE the hook, and nothing touches `f` afterward. A
-                // JOINED fiber is freed by its handle's `join()`; a DETACHED
-                // fiber has no handle, so free it here.
-                if (finished) {
-                    const detached = f.detached;
-                    if (f.on_finished(f)) |waiter| wake(waiter);
-                    if (detached) runtime().freeFiber(f);
-                }
+                // Release or reschedule Fiber only after doing the cycNs
+                // accounting. Before, the rescheduling was happening before
+                // accounting which meant another worker could have stolen the
+                // fiber and ran it, causing weird issues.
+                self.releaseFiber(f, finished);
 
                 // Pump libxev when there's I/O to move, without waiting for the
                 // periodic backstop. Both ring peeks are free userspace reads

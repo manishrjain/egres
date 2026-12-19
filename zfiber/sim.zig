@@ -331,11 +331,7 @@ pub const Sim = struct {
                 self.record(f);
                 const finished = w.runFiber(f);
                 _ = w.chargeCpu(f);
-                if (finished) {
-                    const detached = f.detached;
-                    if (f.on_finished(f)) |waiter| _rt.wake(waiter);
-                    if (detached) rt.freeFiber(f);
-                }
+                w.releaseFiber(f, finished);
                 pump(w);
                 continue;
             }
