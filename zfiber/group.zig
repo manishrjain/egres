@@ -157,10 +157,12 @@ pub fn forEachIndex(
     var g = try Group(void).initCapacity(alloc, stride - 1);
     defer g.deinit();
     // A lane that failed to spawn fails the call, after the lanes
-    // already running have stopped: they hold `tse` and `ctx`.
+    // already running have stopped: they hold `tse` and `ctx`. A lane
+    // shows its caller's name: a long step of one names the work.
+    const name = _runtime.currentFiber().name;
     for (1..stride) |first| {
         g.spawn(
-            .{},
+            .{ .name = name },
             Lane.run,
             .{ ctx, first, stride, count, &tse },
         ) catch |err| {

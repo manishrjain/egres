@@ -285,7 +285,11 @@ pub const TableCache = struct {
 
         var g = try fiber.Group(void).initCapacity(self.allocator, 1);
         defer g.deinit();
-        g.spawn(.{}, loadTablesWatchdog, .{ total, &opens.opened }) catch {};
+        g.spawn(
+            .{ .name = "load-watchdog" },
+            loadTablesWatchdog,
+            .{ total, &opens.opened },
+        ) catch {};
         // An error leaves some opens never started, so the count the
         // watchdog waits for may not come: closing releases it. It is
         // joined before `opens` leaves the stack.

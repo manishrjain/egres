@@ -310,8 +310,9 @@ pub const StorageImpl = struct {
             });
             if (took > slow_manifest_apply_us) {
                 log.info(
-                    "applyManifestChange slow idx={d} cmd={t} took={d}us",
-                    .{ index, mcs.cmd, took },
+                    "applyManifestChange slow idx={d} cmd={t} " ++
+                        "changes={d} took={d}us",
+                    .{ index, mcs.cmd, mcs.sstable_changes.len, took },
                 );
             }
         }
@@ -787,11 +788,11 @@ pub const Engine = struct {
         try self.node.proposeAndWaitForApply(payload, .manifest);
     }
 
-    /// Executor only. A move is two records and no I/O, and after a
-    /// flush every tree has one to make: one entry each, they held the
-    /// queue for the length of the storm. So the moves waiting go out
-    /// with this one, in one entry. One whose tree is gone fails on
-    /// its own; the rest share the entry's result.
+    /// Executor only. A move is two records and no I/O, and one entry
+    /// each, a run of them would hold the queue for its length. So the
+    /// moves waiting go out with this one, in one entry, up to
+    /// `ManifestQueue.moves_per_entry` of them. One whose tree is gone
+    /// fails on its own; the rest share the entry's result.
     fn proposeMoves(
         self: *Engine,
         first: []_manifest.SSTableChange,
@@ -1832,9 +1833,11 @@ pub const Engine = struct {
         // the proposal waits for the slower side, not for both in
         // turn. A table of a change that never applies is evicted with
         // its file (`Forest.removeUnlisted`, the orphan scan).
-        var opens = try fiber.spawn(.{}, Forest.prefetch, .{
-            self.forest, needed.items,
-        });
+        var opens = try fiber.spawn(
+            .{ .name = "prefetch" },
+            Forest.prefetch,
+            .{ self.forest, needed.items },
+        );
         // Joined whatever the announce did: `needed` is this frame's.
         const announced = self.node.announceAndWaitForFileQuorum(files.items);
         try opens.join();

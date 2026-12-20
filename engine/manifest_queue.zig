@@ -187,9 +187,16 @@ pub const ManifestQueue = struct {
         return null;
     }
 
-    /// Every background move waiting, out of the queue and appended
-    /// to `out`, oldest first: the executor proposes them in one entry
-    /// with the move it took, and completes each.
+    /// Moves one entry carries at most. An entry's apply is a serial
+    /// pass over its trees on the apply fiber, and every data entry
+    /// behind it waits for the pass, so a storm of moves goes out in
+    /// entries of a bounded size rather than one.
+    pub const moves_per_entry = 1024;
+
+    /// The oldest background moves waiting, out of the queue and
+    /// appended to `out` until it holds `moves_per_entry`: the
+    /// executor proposes them in one entry with the move it took, and
+    /// completes each. The rest go with the next move it takes.
     pub fn takeMoves(
         self: *ManifestQueue,
         out: *std.ArrayList(*Request),
@@ -198,16 +205,20 @@ pub const ManifestQueue = struct {
         defer self.mu.unlock();
 
         const bg = &self.waiting[@intFromEnum(Class.bg)];
-        var i: usize = 0;
-        while (i < bg.items.len) {
-            const req = bg.items[i];
-            if (!isMove(req)) {
-                i += 1;
+        try out.ensureUnusedCapacity(
+            self.allocator,
+            @min(bg.items.len, moves_per_entry),
+        );
+        var kept: usize = 0;
+        for (bg.items) |req| {
+            if (out.items.len < moves_per_entry and isMove(req)) {
+                out.appendAssumeCapacity(req);
                 continue;
             }
-            try out.append(self.allocator, req);
-            _ = bg.orderedRemove(i);
+            bg.items[kept] = req;
+            kept += 1;
         }
+        bg.shrinkRetainingCapacity(kept);
     }
 
     fn isMove(req: *const Request) bool {
