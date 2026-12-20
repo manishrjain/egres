@@ -250,10 +250,22 @@ pub const Tenant = struct {
     mem_soft_limit: std.atomic.Value(i64) = .init(0),
     last_active_ms: std.atomic.Value(i64),
     totals: Totals = .{},
-    /// The slack of the `Tenants` set this tenant is in, by `Kind`;
-    /// null outside a set (the shared tenant, a test's), which waits
-    /// on its own share alone.
-    slack: ?*[kinds]Bucket = null,
+    /// The set this tenant is in; null outside one (the shared tenant,
+    /// a test's), which waits on its own share alone and is in no
+    /// tick's split.
+    tenants: ?*Tenants = null,
+    /// In the set's `active` stack, or in the tick's hands between its
+    /// take and its push back: the next tick settles it, so nobody
+    /// pushes it again. The first charge or touch after a tick let the
+    /// tenant go sets this and pushes it; the tick clears it when it
+    /// lets the tenant go.
+    listed: std.atomic.Value(bool) = .init(false),
+    /// The `active` stack's link: written by the push, and by the tick
+    /// for the tenants it keeps; nobody else writes a listed tenant's.
+    next: ?*Tenant = null,
+    /// `totals` as the tick last read them, by `Kind`: the difference
+    /// is the spend since.
+    at_tick: [kinds]i64 = @splat(0),
 
     /// A tenant's size, in the units a plan is sold in: cpu in
     /// millicores (1000 per core, so 500 is half a core), io in pages
@@ -271,6 +283,13 @@ pub const Tenant = struct {
             std.debug.assert(self.cpu_milli > 0);
             std.debug.assert(self.io_pages_per_s > 0);
             std.debug.assert(self.mem_bytes > 0);
+        }
+
+        /// `other` summed in: the split's denominator.
+        pub fn add(self: *Limit, other: Limit) void {
+            self.cpu_milli += other.cpu_milli;
+            self.io_pages_per_s += other.io_pages_per_s;
+            self.mem_bytes += other.mem_bytes;
         }
 
         /// The cpu limit in ticks per second on a machine whose tick
@@ -341,6 +360,18 @@ pub const Tenant = struct {
     pub fn touch(self: *Tenant, now_ms: i64) void {
         self.last_active_ms.store(now_ms, .monotonic);
         _ = self.totals.statements.fetchAdd(1, .monotonic);
+        self.list();
+    }
+
+    /// Before the next tick: once per quiet spell, by the first charge
+    /// or touch after the tick let the tenant go. A load first: the
+    /// charge after every step must not write a shared line each time.
+    fn list(self: *Tenant) void {
+        const set = self.tenants orelse return;
+        if (self.listed.load(.monotonic)) return;
+        if (self.listed.swap(true, .acq_rel)) return;
+
+        set.push(self, self);
     }
 
     /// `n` bytes taken from, or given back to, an allocator counted
@@ -430,8 +461,8 @@ pub const Tenant = struct {
     /// or there is no set. The cost stays in the totals: the slack is
     /// where the units came from, not a discount on them.
     fn borrow(self: *Tenant, kind: Kind, debt: i64) bool {
-        const slack = self.slack orelse return false;
-        if (!slack[@intFromEnum(kind)].tryTake(debt)) return false;
+        const set = self.tenants orelse return false;
+        if (!set.slack[@intFromEnum(kind)].tryTake(debt)) return false;
 
         self.resource(kind).bucket(.fg).credit(debt);
         _ = self.totals.borrowed[@intFromEnum(kind)].fetchAdd(debt, .monotonic);
@@ -478,6 +509,7 @@ pub const Tenant = struct {
         self.resource(kind).take(class, cost, now_ms);
         _ = self.total(kind).fetchAdd(cost, .monotonic);
         self.last_active_ms.store(now_ms, .monotonic);
+        self.list();
     }
 };
 
@@ -576,18 +608,20 @@ pub const Tenants = struct {
     /// has no allocator to name at comptime. A test gives its own.
     alloc: ?std.mem.Allocator = null,
     map: std.AutoHashMapUnmanaged(u64, *Tenant) = .empty,
-    /// Readers share `map`: a lookup, and the tick, which writes only
-    /// the tenants' atomics. A writer holds it alone: the insert of a
-    /// new tenant, and a new limit, a plain field the tick reads.
+    /// Readers share `map`: a lookup, `forEach`, and the tick, which
+    /// writes only the tenants' atomics and its own fields. A writer
+    /// holds it alone: the insert of a new tenant, and a new limit, a
+    /// plain field the tick reads.
     lock: RWMutex = .{},
     default_limit: Limit,
-    /// The tick's active set, decided once per tick: the stamp a
-    /// tenant becomes active by is written without the lock, so a
-    /// second pass over the map could find one the sum left out.
-    /// Scratch of the one fiber that ticks; keeps its capacity.
-    active: std.ArrayList(*Tenant) = .empty,
-    /// The shared tenant's totals at the last tick, by `Kind`, and when it
-    /// was: what it spent since is off the box this tick.
+    /// The active tenants, as a stack: the ones the last tick kept,
+    /// pushed back as a chain, and the ones that charged or ran a
+    /// statement since, pushed by `Tenant.list` from any fiber. Taken
+    /// whole by the tick, which settles them and pushes back the ones
+    /// still in the window.
+    active: std.atomic.Value(?*Tenant) = .init(null),
+    /// The shared tenant's totals at the last tick, by `Kind`: what it
+    /// spent since is off the box this tick.
     shared_at_tick: [kinds]i64 = @splat(0),
     last_tick_ms: i64 = 0,
     /// `slack_lent_pct` of what the box had over the last tick and no
@@ -595,8 +629,6 @@ pub const Tenants = struct {
     /// tick, drawn by `Tenant.pay`. Empty until the second tick: the
     /// first has no window to measure.
     slack: [kinds]Bucket = @splat(.{}),
-    /// Every tenant's totals summed at the last tick, by `Kind`.
-    spent_at_tick: [kinds]i64 = @splat(0),
 
     const Limit = Tenant.Limit;
     const RWMutex = @import("sync.zig").RWMutex(.untracked);
@@ -620,7 +652,6 @@ pub const Tenants = struct {
         var it = self.map.valueIterator();
         while (it.next()) |t| alloc.destroy(t.*);
         self.map.deinit(alloc);
-        self.active.deinit(alloc);
     }
 
     /// The tenant for `id`, made with the default limit on first sight.
@@ -644,8 +675,10 @@ pub const Tenants = struct {
         errdefer self.map.removeByPtr(gop.key_ptr);
         const t = try alloc.create(Tenant);
         t.* = Tenant.init(id, self.default_limit, now_ms);
-        t.slack = &self.slack;
+        t.tenants = self;
         gop.value_ptr.* = t;
+        // In the first tick's split, as a touched one is.
+        t.list();
         return t;
     }
 
@@ -678,7 +711,10 @@ pub const Tenants = struct {
     /// one's rates and memory soft limit. An idle tenant keeps its last
     /// rates: it is not in the sum, and it has nothing to spend them
     /// on. Then sets the slack to what the whole box had over the tick
-    /// and nobody spent.
+    /// and nobody spent. Sees the `active` stack only: the ones it kept
+    /// last tick and the ones that spent or ran a statement since. The
+    /// rest spent nothing, by construction; a walk of every tenant ran
+    /// a second at 441,000 of them, under the lock an onboarding needs.
     pub fn tick(self: *Tenants, now_ms: i64) void {
         self.lock.lockShared(@src());
         defer self.lock.unlockShared();
@@ -689,45 +725,50 @@ pub const Tenants = struct {
         _ = tick_seq.fetchAdd(1, .monotonic);
         // The box's cores in ticks once, so the shares round once.
         const box_ticks = capacity.cpuTicks(_rt.ticksPerSecond());
-        const left_cpu = self.left(.cpu, box_ticks, elapsed);
-        const left_io = self.left(.io, capacity.io_pages_per_s, elapsed);
+        const caps: [kinds]i64 = .{ box_ticks, capacity.io_pages_per_s };
+        // Spend since the last tick, by `Kind`. The shared tenant's
+        // comes off the box before the tenants split it.
+        var used: [kinds]i64 = @splat(0);
+        settle(&shared, &self.shared_at_tick, &used);
+        const left_cpu = leftOf(caps[0], used[0], elapsed);
+        const left_io = leftOf(caps[1], used[1], elapsed);
+
+        // The active tenants, taken whole. One in the window is kept,
+        // chained for the push back below; one out of it is let go,
+        // and its next charge or touch lists it again, with the spend
+        // since this read counted then, `at_tick` having stayed.
         var sum: Limit = .{
             .cpu_milli = 0,
             .io_pages_per_s = 0,
             .mem_bytes = 0,
         };
-        var spent: [kinds]i64 = .{
-            shared.total(.cpu).load(.monotonic),
-            shared.total(.io).load(.monotonic),
-        };
-        self.active.clearRetainingCapacity();
-        var it = self.map.valueIterator();
-        while (it.next()) |t| {
-            spent[0] += t.*.total(.cpu).load(.monotonic);
-            spent[1] += t.*.total(.io).load(.monotonic);
-            if (!t.*.isActive(now_ms)) continue;
-            // Out of memory: the rates stay what the last tick set.
-            self.active.append(self.alloc.?, t.*) catch return;
-
-            sum.cpu_milli += t.*.limit.cpu_milli;
-            sum.io_pages_per_s += t.*.limit.io_pages_per_s;
-            sum.mem_bytes += t.*.limit.mem_bytes;
+        var head: ?*Tenant = null;
+        var tail: ?*Tenant = null;
+        var next = self.active.swap(null, .acq_rel);
+        while (next) |t| {
+            next = t.next;
+            settle(t, &t.at_tick, &used);
+            if (!t.isActive(now_ms)) {
+                t.listed.store(false, .release);
+                continue;
+            }
+            if (head == null) tail = t;
+            t.next = head;
+            head = t;
+            sum.add(t.limit);
         }
 
-        const caps: [kinds]i64 = .{ box_ticks, capacity.io_pages_per_s };
-        const prev = &self.spent_at_tick;
-        for (&self.slack, prev, spent, caps) |*pool, *at, now, cap| {
-            const used = now - at.*;
-            at.* = now;
+        for (&self.slack, used, caps) |*pool, spent, cap| {
             // The first tick's window is the whole clock: no slack from it.
             if (first) continue;
 
             const had = @divTrunc(@as(i128, cap) * elapsed, 1000);
-            const lent = @divTrunc(@max(had - used, 0) * slack_lent_pct, 100);
+            const lent = @divTrunc(@max(had - spent, 0) * slack_lent_pct, 100);
             pool.tokens.store(@intCast(lent), .monotonic);
         }
 
-        for (self.active.items) |tenant| {
+        var it = head;
+        while (it) |tenant| : (it = tenant.next) {
             const lim = tenant.limit;
             const cpu = share(left_cpu, lim.cpu_milli, sum.cpu_milli);
             const io = share(left_io, lim.io_pages_per_s, sum.io_pages_per_s);
@@ -738,19 +779,47 @@ pub const Tenants = struct {
                 .monotonic,
             );
         }
+        if (tail) |last| self.push(head.?, last);
     }
 
-    /// `cap` less the shared tenant's spend since the tick as a rate:
-    /// what the tenants split, zero when the shared tenant took it all.
-    fn left(self: *Tenants, kind: Kind, cap: i64, elapsed_ms: i64) i64 {
-        const at_tick = &self.shared_at_tick[@intFromEnum(kind)];
-        const total = shared.total(kind).load(.monotonic);
-        const used = total - at_tick.*;
-        at_tick.* = total;
-        const rate = @divTrunc(@as(i128, used) * 1000, elapsed_ms);
-        return cap - @as(i64, @intCast(@min(rate, cap)));
+    /// The chain `head` to `tail` onto the `active` stack, under whatever
+    /// was pushed meanwhile: one tenant from `Tenant.list`, on any
+    /// fiber, or the kept tenants from the tick. Lock-free.
+    fn push(self: *Tenants, head: *Tenant, tail: *Tenant) void {
+        var prev = self.active.load(.acquire);
+        while (true) {
+            // tail points to what was there on active.
+            // head becomes the new active.
+            // head (new active) -> ... -> tail -> prev active -> ...
+            tail.next = prev;
+            prev = self.active.cmpxchgWeak(
+                prev,
+                head,
+                .acq_rel,
+                .acquire,
+            ) orelse return;
+        }
     }
 };
+
+/// `t`'s spend since `at` was last taken added to `used`, by `Kind`,
+/// and `at` moved to now. A tenant's `at` is its own `at_tick`; the
+/// shared tenant's is the set's, so a test's set has its own window.
+fn settle(t: *Tenant, at: *[kinds]i64, used: *[kinds]i64) void {
+    for (std.enums.values(Kind)) |kind| {
+        const k = @intFromEnum(kind);
+        const total = t.total(kind).load(.monotonic);
+        used[k] += total - at[k];
+        at[k] = total;
+    }
+}
+
+/// `cap` less `used` over `elapsed_ms` as a rate: what the tenants
+/// split, zero when the shared tenant took it all.
+fn leftOf(cap: i64, used: i64, elapsed_ms: i64) i64 {
+    const rate = @divTrunc(@as(i128, used) * 1000, elapsed_ms);
+    return cap - @as(i64, @intCast(@min(rate, cap)));
+}
 
 /// `cap × limit / sum`, exact in i128. Called for an active tenant,
 /// whose positive limit is in the sum, so the sum is never zero.
