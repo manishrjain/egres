@@ -904,11 +904,21 @@ pub const Engine = struct {
         at: fiber.Shutdown.Start,
     ) void {
         _ = self.node.shutdown.waitForStart(at, null);
-        var stream = listen_addr.connect(.{}) catch |err| {
-            log.warn("shutdown self-connect failed: {s}", .{@errorName(err)});
+        // Until one connects, or the listener has closed its socket and
+        // refuses. One attempt was not enough: under a reconnect storm
+        // it failed with an errno xev leaves unnamed, and the accept it
+        // did not wake held the shutdown for good.
+        while (true) {
+            var stream = listen_addr.connect(.{}) catch |err| {
+                if (err == error.ConnectionRefused) return;
+                utils.logEvery(.warn, 10, "shutdown self-connect failed: " ++
+                    "{s}, retrying", .{@errorName(err)});
+                fiber.sleepMs(100);
+                continue;
+            };
+            stream.close();
             return;
-        };
-        stream.close();
+        }
     }
 
     /// Block until every background fiber (loops + front-ends) has exited.

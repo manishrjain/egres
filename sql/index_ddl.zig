@@ -297,8 +297,8 @@ pub fn createIndex(
 pub const RowIndexKeys = struct {
     a: std.mem.Allocator,
     unique: bool,
-    v1: std.AutoHashMapUnmanaged(u64, []const String) = .empty,
-    v2: std.AutoHashMapUnmanaged(u64, []const String) = .empty,
+    v1: std.AutoArrayHashMapUnmanaged(u64, []const String) = .empty,
+    v2: std.AutoArrayHashMapUnmanaged(u64, []const String) = .empty,
     /// v1 as (key, egid) pairs sorted by key, kept by `items` so
     /// `holder` can find a key's v1 row by binary search.
     v1Pairs: []const Pair = &.{},

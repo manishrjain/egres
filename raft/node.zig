@@ -305,7 +305,7 @@ pub const Node = struct {
     };
 
     id: NodeId,
-    peers: std.AutoHashMap(NodeId, Peer),
+    peers: std.AutoArrayHashMapUnmanaged(NodeId, Peer) = .empty,
 
     current_term: u64,
     voted_for: ?NodeId,
@@ -436,7 +436,6 @@ pub const Node = struct {
         const node = try allocator.create(Node);
         node.* = .{
             .id = config.id,
-            .peers = std.AutoHashMap(NodeId, Peer).init(allocator),
             .current_term = 0,
             .voted_for = null,
             .log = log,
@@ -467,7 +466,7 @@ pub const Node = struct {
         node.shutdown = fiber.Shutdown.init(allocator);
         errdefer allocator.destroy(node);
         for (peers) |peer| {
-            try node.peers.put(peer.id, peer);
+            try node.peers.put(allocator, peer.id, peer);
         }
         node.recomputeQuorum();
         node.resetElectionTimeout(.init);
@@ -575,11 +574,10 @@ pub const Node = struct {
         self.inbound_ch.deinit();
         self.votes_received.deinit();
         self.prevotes_received.deinit();
-        var pit = self.peers.valueIterator();
-        while (pit.next()) |p| {
+        for (self.peers.values()) |p| {
             if (p.addr.len > 0) self.allocator.free(p.addr);
         }
-        self.peers.deinit();
+        self.peers.deinit(self.allocator);
         // Free the watermark waiter tables. `shutdownWatchLoop` already
         // `close()`d both, so no fiber is still parked on them here.
         self.commit_index.deinit();
@@ -1009,8 +1007,7 @@ pub const Node = struct {
         };
 
         var i: usize = 1;
-        var it = self.peers.valueIterator();
-        while (it.next()) |peer| {
+        for (self.peers.values()) |peer| {
             cs_peers[i] = .{
                 .id = peer.id,
                 .addr = try self.allocator.dupe(u8, peer.addr),
@@ -1073,8 +1070,7 @@ pub const Node = struct {
         if (self.state != .leader) return oldest;
 
         const stale = self.config.election_timeout_max_ticks;
-        var it = self.peers.valueIterator();
-        while (it.next()) |peer| {
+        for (self.peers.values()) |peer| {
             if (peer.role != .voter or peer.min_read_ts == 0) continue;
             if (self.tick_count - peer.min_read_tick > stale) continue;
             oldest = @min(oldest, peer.min_read_ts);
@@ -2512,8 +2508,7 @@ pub const Node = struct {
         // The leader's own vote: what is durable, not what is appended.
         matches.append(self.allocator, self.log.syncedIndex()) catch return;
 
-        var it = self.peers.valueIterator();
-        while (it.next()) |peer| {
+        for (self.peers.values()) |peer| {
             if (peer.role != .voter) continue;
             matches.append(self.allocator, peer.last_index) catch return;
         }
@@ -2653,7 +2648,7 @@ pub const Node = struct {
         const owned_addr = self.allocator.dupe(u8, addr) catch {
             @panic("raft: addPeer out of memory");
         };
-        _ = self.peers.put(id, .{
+        _ = self.peers.put(self.allocator, id, .{
             .id = id,
             .next_index = self.log.lastIndex() + 1,
             .last_index = 0,
@@ -2667,7 +2662,7 @@ pub const Node = struct {
     }
 
     fn removePeer(self: *Node, id: NodeId) void {
-        if (self.peers.fetchRemove(id)) |kv| {
+        if (self.peers.fetchOrderedRemove(id)) |kv| {
             if (kv.value.addr.len > 0) self.allocator.free(kv.value.addr);
         }
         self.recomputeQuorum();
@@ -2709,8 +2704,7 @@ pub const Node = struct {
     fn recomputeQuorum(self: *Node) void {
         var voters: usize = 0;
         if (self.state != .learner) voters += 1;
-        var it = self.peers.valueIterator();
-        while (it.next()) |peer| {
+        for (self.peers.values()) |peer| {
             if (peer.role == .voter) voters += 1;
         }
         self.quorum_size = (voters / 2) + 1;

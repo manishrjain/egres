@@ -71,7 +71,7 @@ pub const Server = struct {
     /// the database — see `database` for why creation must precede the
     /// txn's read_ts.
     databases_mu: fiber.Mutex(.tracked) = .{},
-    databases: std.AutoHashMap(u64, *Database),
+    databases: std.AutoArrayHashMapUnmanaged(u64, *Database) = .empty,
     /// The commit oracle of every database (see oracle.zig for why
     /// there is one). Each Database holds its address.
     oracle: Oracle,
@@ -97,7 +97,6 @@ pub const Server = struct {
             .listen_addr = listen_addr,
             .backlog = backlog,
             .catalogs = catalogs,
-            .databases = std.AutoHashMap(u64, *Database).init(alloc),
             .oracle = oracle,
             .column_sink = .{
                 .forest = eng.forest,
@@ -123,12 +122,11 @@ pub const Server = struct {
     pub fn deinit(self: *Server) void {
         const alloc = self.engine.allocator;
         self.catalogs.deinit(alloc);
-        var dbs = self.databases.valueIterator();
-        while (dbs.next()) |d| {
-            d.*.deinit();
-            alloc.destroy(d.*);
+        for (self.databases.values()) |d| {
+            d.deinit();
+            alloc.destroy(d);
         }
-        self.databases.deinit();
+        self.databases.deinit(alloc);
         self.oracle.deinit();
         self.ddl_mu.deinit();
         self.databases_mu.deinit();
@@ -145,10 +143,10 @@ pub const Server = struct {
     pub fn database(self: *Server, ns: u64) !*Database {
         self.databases_mu.lock(@src());
         defer self.databases_mu.unlock();
-        const gop = try self.databases.getOrPut(ns);
+        const gop = try self.databases.getOrPut(self.engine.allocator, ns);
         if (!gop.found_existing) {
             const d = self.engine.allocator.create(Database) catch |err| {
-                _ = self.databases.remove(ns);
+                _ = self.databases.swapRemove(ns);
                 return err;
             };
             d.* = Database.init(self.engine.allocator, ns, &self.oracle);
@@ -209,10 +207,7 @@ pub const Server = struct {
         {
             self.databases_mu.lock(@src());
             defer self.databases_mu.unlock();
-            dbs.ensureTotalCapacity(alloc, self.databases.count()) catch
-                return;
-            var it = self.databases.valueIterator();
-            while (it.next()) |db| dbs.appendAssumeCapacity(db.*);
+            dbs.appendSlice(alloc, self.databases.values()) catch return;
         }
         for (dbs.items) |db| {
             fiber.ctx().meter() catch return;

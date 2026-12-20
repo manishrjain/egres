@@ -298,8 +298,12 @@ pub fn levelTarget(opts: _config.Config, level: usize) i64 {
 /// tells apart all the pick needs to.
 pub const CompactQueue = struct {
     mu: fiber.Mutex(.untracked) = .{},
-    /// Where each queued tree sits.
-    slots: std.AutoHashMapUnmanaged(TreeKey, Slot) = .empty,
+    /// Where each queued tree sits. An array map: the std hash map
+    /// leaves a tombstone per remove that every later probe walks
+    /// past, and gives the room back, so a churn of posts and
+    /// withdraws never rehashes it. At 450,000 tenants a flush's
+    /// 100,000 posts took 3.4 s walking tombstones.
+    slots: std.AutoArrayHashMapUnmanaged(TreeKey, Slot) = .empty,
     /// The trees at each integer score. A bucket's order means nothing.
     buckets: [n_buckets]std.ArrayList(TreeKey) = @splat(.empty),
     allocator: std.mem.Allocator,
@@ -342,7 +346,7 @@ pub const CompactQueue = struct {
     pub fn withdraw(self: *CompactQueue, key: TreeKey) void {
         self.mu.lock(@src());
         defer self.mu.unlock();
-        const kv = self.slots.fetchRemove(key) orelse return;
+        const kv = self.slots.fetchSwapRemove(key) orelse return;
         self.unlist(key, kv.value);
     }
 

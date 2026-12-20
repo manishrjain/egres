@@ -358,9 +358,8 @@ fn expectSameManifest(
         try expectEqual(w.levels.items.len, g.levels.items.len);
         for (w.levels.items, g.levels.items) |wl, gl| {
             try expectEqual(wl.tables.count(), gl.tables.count());
-            var tit = wl.tables.keyIterator();
-            while (tit.next()) |id| {
-                try std.testing.expect(gl.tables.contains(id.*));
+            for (wl.tables.keys()) |id| {
+                try std.testing.expect(gl.tables.contains(id));
             }
         }
     }

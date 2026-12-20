@@ -178,7 +178,7 @@ pub const Txn = struct {
     /// cancels. Keyed by the marshaled index Key. A dirty key is
     /// written to `writes` as one RoaringDelta before any read merges
     /// the write set (materializePostings).
-    postings: std.StringHashMapUnmanaged(Posting) = .empty,
+    postings: std.StringArrayHashMapUnmanaged(Posting) = .empty,
 
     pub const Posting = struct {
         adds: zroar.Bitmap,
@@ -601,7 +601,7 @@ pub const Txn = struct {
             return gop.value_ptr;
         }
         errdefer {
-            self.postings.removeByPtr(gop.key_ptr);
+            _ = self.postings.swapRemove(marshaled);
             self.allocator.free(marshaled);
         }
 

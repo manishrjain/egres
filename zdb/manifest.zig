@@ -37,7 +37,7 @@ pub const LevelState = struct {
     /// The files listed at this level, each with the extent of the
     /// table the tree reads in it: a flush packs many trees' tables
     /// into one file, so the extent is the listing's, not the file's.
-    tables: std.AutoHashMap(u64, Extent),
+    tables: std.AutoArrayHashMapUnmanaged(u64, Extent) = .empty,
 };
 
 /// What the manifest knows about one SST file, independent of which trees
@@ -57,7 +57,7 @@ pub const SstInfo = struct {
     /// trees still reading theirs, so a packed file does not keep
     /// every table a compaction merged away open until its last tree
     /// compacts too.
-    table_refs: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    table_refs: std.AutoArrayHashMapUnmanaged(u64, u32) = .empty,
 };
 
 pub const TreeState = struct {
@@ -125,7 +125,7 @@ pub const Manifest = struct {
     /// entry above the snapshot index because replay re-applies them.
     /// A record at or below the snapshot index is lost with the map, which
     /// is what `Forest.removeOrphans` cleans up at startup.
-    to_delete: std.AutoHashMap(u64, u64),
+    to_delete: std.AutoArrayHashMapUnmanaged(u64, u64) = .empty,
     /// Tables to evict from memory: each whose last listing went since
     /// the last `takeToEvict`, in order. Written at the same point as
     /// `to_delete` (`decrSST`), for a different consumer: the forest
@@ -163,15 +163,14 @@ pub const Manifest = struct {
         /// allocator-owned dupes. Registered on create_tree apply (the
         /// TreeChange carries the name), unregistered on drop_tree apply;
         /// freed wholesale by deinit.
-        tables: std.StringHashMapUnmanaged(u32) = .empty,
+        tables: std.StringArrayHashMapUnmanaged(u32) = .empty,
 
         /// Free the owned strings (database name + table-name keys) and the
         /// map. The caller removes `name` from the Manifest.names reverse
         /// index first — its key borrows the string freed here.
         pub fn deinit(self: *Namespace, allocator: std.mem.Allocator) void {
             if (self.name.len > 0) allocator.free(self.name);
-            var it = self.tables.keyIterator();
-            while (it.next()) |k| allocator.free(k.*);
+            for (self.tables.keys()) |k| allocator.free(k);
             self.tables.deinit(allocator);
         }
     };
@@ -181,7 +180,6 @@ pub const Manifest = struct {
             .allocator = allocator,
             .trees = std.AutoHashMap(TreeKey, TreeState).init(allocator),
             .ssts = std.AutoHashMap(u64, SstInfo).init(allocator),
-            .to_delete = std.AutoHashMap(u64, u64).init(allocator),
             .to_evict = .empty,
             .namespaces = std.AutoHashMap(u64, Namespace).init(allocator),
             .names = std.StringHashMap(u64).init(allocator),
@@ -373,11 +371,9 @@ pub const Manifest = struct {
         self.mu.lock(@src());
         defer self.mu.unlock();
         const ns = self.namespaces.getPtr(table_key.namespace) orelse return;
-        var it = ns.tables.iterator();
-        while (it.next()) |kv| {
-            if (kv.value_ptr.* != table_key.table_id) continue;
-            const owned = kv.key_ptr.*;
-            ns.tables.removeByPtr(kv.key_ptr);
+        for (ns.tables.keys(), ns.tables.values(), 0..) |owned, id, i| {
+            if (id != table_key.table_id) continue;
+            ns.tables.swapRemoveAt(i);
             self.allocator.free(owned);
             return;
         }
@@ -548,7 +544,7 @@ pub const Manifest = struct {
                 .index = kv.value_ptr.*,
             });
         }
-        for (out.items) |r| _ = self.to_delete.remove(r.sst_id);
+        for (out.items) |r| _ = self.to_delete.swapRemove(r.sst_id);
         return out.toOwnedSlice(alloc);
     }
 
@@ -566,7 +562,7 @@ pub const Manifest = struct {
     }
 
     fn freeTree(self: *Manifest, tree_state: *TreeState) void {
-        for (tree_state.levels.items) |*lm| lm.tables.deinit();
+        for (tree_state.levels.items) |*lm| lm.tables.deinit(self.allocator);
         tree_state.levels.deinit(self.allocator);
         if (tree_state.left.primary.len > 0)
             self.allocator.free(tree_state.left.primary);
@@ -587,7 +583,7 @@ pub const Manifest = struct {
         self.trees.deinit();
         self.freeSSTs();
         self.ssts.deinit();
-        self.to_delete.deinit();
+        self.to_delete.deinit(self.allocator);
         self.to_evict.deinit(self.allocator);
         self.names.deinit(); // keys borrow the names owned below
         var nit = self.namespaces.valueIterator();
@@ -623,15 +619,13 @@ pub const Manifest = struct {
             const tree = self.trees.getPtr(key) orelse
                 return ManifestError.TreeNotFound;
             while (tree.levels.items.len <= @as(usize, tc.level)) {
-                const lm = LevelState{
-                    .tables = std.AutoHashMap(u64, Extent).init(self.allocator),
-                };
-                try tree.levels.append(self.allocator, lm);
+                try tree.levels.append(self.allocator, .{});
             }
             // Already listed at this level: a re-apply during WAL replay
             // over snapshot-restored state must not bump refs a second time.
-            if (tree.levels.items[tc.level].tables.contains(tc.sst_id)) return;
-            try tree.levels.items[tc.level].tables.put(tc.sst_id, .{
+            const lm = &tree.levels.items[tc.level];
+            if (lm.tables.contains(tc.sst_id)) return;
+            try lm.tables.put(self.allocator, tc.sst_id, .{
                 .offset = tc.offset,
                 .size = tc.size,
                 .index_offset = tc.index_offset,
@@ -666,14 +660,14 @@ pub const Manifest = struct {
             // says which table of the file goes: a delete carries none.
             if (tc.level < tree.levels.items.len) {
                 const lm = &tree.levels.items[tc.level];
-                if (lm.tables.fetchRemove(tc.sst_id)) |listed| {
+                if (lm.tables.fetchSwapRemove(tc.sst_id)) |listed| {
                     try self.decrSST(index, tc.sst_id, listed.value.offset);
                     return;
                 }
             }
             // Scan levels to find and remove the table.
             for (tree.levels.items) |*lm| {
-                if (lm.tables.fetchRemove(tc.sst_id)) |listed| {
+                if (lm.tables.fetchSwapRemove(tc.sst_id)) |listed| {
                     try self.decrSST(index, tc.sst_id, listed.value.offset);
                     break;
                 }
@@ -705,7 +699,7 @@ pub const Manifest = struct {
         std.debug.assert(at.* > 0);
         at.* -= 1;
         if (at.* == 0) {
-            _ = info.table_refs.remove(offset);
+            _ = info.table_refs.swapRemove(offset);
             try self.to_evict.append(self.allocator, .{
                 .sst_id = sst_id,
                 .offset = offset,
@@ -723,7 +717,7 @@ pub const Manifest = struct {
         // would only pin it in the map forever; leave it to
         // `Forest.removeOrphans`.
         if (index == 0) return;
-        try self.to_delete.put(sst_id, index);
+        try self.to_delete.put(self.allocator, sst_id, index);
     }
 
     /// Hand over the tables unlisted since the last call, oldest first,
@@ -1060,13 +1054,9 @@ pub const Manifest = struct {
             tree.kind = s.kind;
             for (s.levels.items) |lm| {
                 var copy = LevelState{
-                    .tables = std.AutoHashMap(u64, Extent).init(self.allocator),
+                    .tables = try lm.tables.clone(self.allocator),
                 };
-                errdefer copy.tables.deinit();
-                var tit = lm.tables.iterator();
-                while (tit.next()) |listed| {
-                    try copy.tables.put(listed.key_ptr.*, listed.value_ptr.*);
-                }
+                errdefer copy.tables.deinit(self.allocator);
                 try tree.levels.append(self.allocator, copy);
             }
         }
