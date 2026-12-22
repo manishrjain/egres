@@ -19,7 +19,10 @@ test "sql.parse: CREATE/DROP DATABASE parse to typed statements" {
     try testing.expect(create.create_database.source == null);
 
     const drop = try parse.statement(alloc, "drop database app");
-    try testing.expectEqualStrings("app", drop.drop_database);
+    try testing.expectEqualStrings("app", drop.drop_database.name);
+    try testing.expect(!drop.drop_database.missing_ok);
+    const quiet = try parse.statement(alloc, "DROP DATABASE IF EXISTS app");
+    try testing.expect(quiet.drop_database.missing_ok);
 
     // Both spellings Postgres accepts for a source database.
     const b1 = try parse.statement(alloc, "CREATE DATABASE b TEMPLATE app");
@@ -306,6 +309,46 @@ test "sql.parse: CREATE TABLE semantic rejections carry a reason" {
         const stmt = try parse.statement(alloc, case.sql);
         try testing.expect(stmt == .invalid);
         try testing.expect(std.mem.indexOf(u8, stmt.invalid, case.needle) != null);
+    }
+}
+
+test "sql.parse: clauses the parser once read past are refused" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const cases = [_]struct { sql: String, needle: String }{
+        .{ .sql = "CREATE TEMP TABLE t (a int4);", .needle = "TEMPORARY" },
+        .{ .sql = "CREATE UNLOGGED TABLE t (a int4);", .needle = "UNLOGGED" },
+        .{
+            .sql = "CREATE TABLE t (a int4) INHERITS (p);",
+            .needle = "INHERITS",
+        },
+        .{
+            .sql = "CREATE TABLE t (a int4) PARTITION BY RANGE (a);",
+            .needle = "PARTITION BY",
+        },
+        .{
+            .sql = "CREATE TABLE t (a int4) WITH (fillfactor = 70);",
+            .needle = "WITH (...)",
+        },
+        .{ .sql = "CREATE TABLE t (a int4[]);", .needle = "array" },
+        .{ .sql = "SELECT '{1}'::int4[] FROM t;", .needle = "array" },
+        .{ .sql = "WITH x AS (SELECT 1) SELECT * FROM x;", .needle = "WITH" },
+        .{
+            .sql = "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x;",
+            .needle = "WITH",
+        },
+        .{ .sql = "SELECT a INTO t2 FROM t;", .needle = "INTO" },
+        .{ .sql = "SELECT t.* FROM t;", .needle = "t.*" },
+        .{ .sql = "SELECT *, a FROM t;", .needle = "* beside" },
+        .{ .sql = "SELECT a, * FROM t;", .needle = "* beside" },
+    };
+    for (cases) |case| {
+        const stmt = try parse.statement(alloc, case.sql);
+        try testing.expect(stmt == .invalid);
+        const found = std.mem.indexOf(u8, stmt.invalid, case.needle);
+        try testing.expect(found != null);
     }
 }
 

@@ -53,6 +53,11 @@ pub const DropTable = struct {
     missing_ok: bool = false, // IF EXISTS
 };
 
+pub const DropDatabase = struct {
+    name: String, // database name (borrowed)
+    missing_ok: bool = false, // IF EXISTS
+};
+
 /// CREATE TABLE `name` AS TABLE `source` [WITH [NO] DATA], or AS
 /// SELECT * FROM `source`: the new table is a branch of the source,
 /// every row and index as of the statement
@@ -509,7 +514,7 @@ pub const Show = struct {
 
 pub const Stmt = union(enum) {
     create_database: CreateDatabase,
-    drop_database: String, // database name (borrowed)
+    drop_database: DropDatabase,
     create_table: CreateTable,
     create_table_as: CreateTableAs,
     drop_table: DropTable,
@@ -581,8 +586,10 @@ pub fn statement(alloc: std.mem.Allocator, sql: String) parser.ParseError!Stmt {
     // name in `dbname`.
     if (parser.cast(c.CreatedbStmt, node)) |s|
         return parseCreateDatabase(alloc, s);
-    if (parser.cast(c.DropdbStmt, node)) |s|
-        return .{ .drop_database = try dup(alloc, s.dbname) };
+    if (parser.cast(c.DropdbStmt, node)) |s| return .{ .drop_database = .{
+        .name = try dup(alloc, s.dbname),
+        .missing_ok = s.missing_ok,
+    } };
     if (parser.cast(c.CreateStmt, node)) |s| return parseCreateTable(alloc, s);
     if (parser.cast(c.CreateTableAsStmt, node)) |s|
         return parseCreateTableAs(alloc, s);
@@ -732,6 +739,10 @@ fn parseTypeName(
     tn_ptr: [*c]c.TypeName,
 ) parser.ParseError!ParsedType {
     const tn = tn_ptr.*;
+    // `int4[]` would otherwise read as its element type.
+    if (parser.items(tn.arrayBounds).len > 0)
+        return .{ .stmt = invalid("array types are not supported") };
+
     const tyname = try lastName(alloc, tn.names) orelse
         return .{ .stmt = .unsupported };
     var ty = _value.Type.fromName(tyname) orelse return .{
@@ -788,6 +799,18 @@ fn parseCreateTable(
     alloc: std.mem.Allocator,
     cs: *const c.CreateStmt,
 ) parser.ParseError!Stmt {
+    // Each of these would otherwise make an ordinary table and say
+    // nothing: a TEMP table shared by every session, a partitioned
+    // one with no partitions.
+    if (cs.relation != null and cs.relation.*.relpersistence != 'p')
+        return invalid("TEMPORARY and UNLOGGED tables are not supported");
+    if (parser.items(cs.inhRelations).len > 0)
+        return invalid("INHERITS is not supported");
+    if (cs.partspec != null)
+        return invalid("PARTITION BY is not supported");
+    if (parser.items(cs.options).len > 0)
+        return invalid("WITH (...) on CREATE TABLE is not supported");
+
     var columns: std.ArrayList(ColumnDef) = .empty;
     var pkey_seen = false;
     for (parser.items(cs.tableElts)) |cell| {
@@ -990,6 +1013,8 @@ fn parseInsert(
     alloc: std.mem.Allocator,
     is: *const c.InsertStmt,
 ) parser.ParseError!Stmt {
+    if (is.withClause != null) return invalid("WITH is not supported");
+
     // VALUES rows nest under a SelectStmt with `valuesLists`; an
     // INSERT ... SELECT has one without, parsed as a SELECT is.
     const sel = parser.cast(c.SelectStmt, is.selectStmt) orelse
@@ -1831,6 +1856,11 @@ fn parseSelect(
     alloc: std.mem.Allocator,
     ss: *const c.SelectStmt,
 ) parser.ParseError!Stmt {
+    // Ignored, a CTE's name would read a stored table and an INTO
+    // would create nothing.
+    if (ss.withClause != null) return invalid("WITH is not supported");
+    if (ss.intoClause != null)
+        return invalid("SELECT ... INTO is not supported");
     if (ss.groupClause != null or ss.distinctClause != null or
         ss.havingClause != null)
         return invalid("GROUP BY / DISTINCT / HAVING are not supported");
@@ -2156,10 +2186,18 @@ fn parseTargets(
             }
         }
         if (parser.cast(c.ColumnRef, rt.val)) |cr| {
-            for (parser.items(cr.fields)) |f| {
-                if (parser.cast(c.A_Star, f.ptr_value) != null) star = true;
+            const fields = parser.items(cr.fields);
+            const last = fields[fields.len - 1];
+            if (parser.cast(c.A_Star, last.ptr_value) != null) {
+                // `t.*` is one source's columns, which the projection
+                // cannot say yet; it would expand to every source's.
+                if (fields.len > 1) return .{
+                    .stmt = invalid("t.* is not supported"),
+                };
+
+                star = true;
+                continue;
             }
-            if (star) continue;
         }
         const node = parser.asNode(rt.val);
         const expr = switch (try parseExpr(alloc, params, node)) {
@@ -2176,6 +2214,10 @@ fn parseTargets(
     if (aggs.items.len > 0 and (star or outs.items.len > 0)) return .{
         .stmt = invalid("column must appear in the GROUP BY clause or " ++
             "be used in an aggregate function"),
+    };
+    // The projection is `*` or a target list, not both.
+    if (star and outs.items.len > 0) return .{
+        .stmt = invalid("* beside other targets is not supported"),
     };
     if (aggs.items.len > 0) return .{
         .projection = .{ .aggregates = try aggs.toOwnedSlice(alloc) },

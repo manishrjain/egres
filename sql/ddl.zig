@@ -84,7 +84,12 @@ pub fn createDatabase(
     try state.sendCommandComplete("CREATE DATABASE");
 }
 
-pub fn dropDatabase(self: *Handler, state: *pgwire.ConnState, name: String) !void {
+pub fn dropDatabase(
+    self: *Handler,
+    state: *pgwire.ConnState,
+    dd: _parse.DropDatabase,
+) !void {
+    const name = dd.name;
     const eng = self.srv.engine;
     self.srv.ddl_mu.lock(@src());
     defer self.srv.ddl_mu.unlock();
@@ -92,12 +97,14 @@ pub fn dropDatabase(self: *Handler, state: *pgwire.ConnState, name: String) !voi
 
     if (std.mem.eql(u8, name, default_database))
         return replyError(state, "cannot drop the default database");
-    const ns = eng.forest.ground.manifest.lookupNamespace(name) orelse
+    const ns = eng.forest.ground.manifest.lookupNamespace(name) orelse {
+        if (dd.missing_ok) return state.sendCommandComplete("DROP DATABASE");
         return replyErrorCode(
             state,
             pgwire.sqlstate.invalid_catalog_name,
             "database does not exist",
         );
+    };
 
     // Set `dropped` first, then take and release every table lock
     // exclusive, ONE AT A TIME: each take waits for the statements

@@ -1032,6 +1032,7 @@ pub const Handler = struct {
                 .create_database,
                 .drop_database,
                 .create_table,
+                .create_table_as,
                 .drop_table,
                 .create_index,
                 .drop_index,
@@ -1042,7 +1043,7 @@ pub const Handler = struct {
 
         switch (stmt) {
             .create_database => |cd| try _ddl.createDatabase(self, state, cd),
-            .drop_database => |name| try _ddl.dropDatabase(self, state, name),
+            .drop_database => |dd| try _ddl.dropDatabase(self, state, dd),
             .create_table => |ct| try _ddl.createTable(self, state, ct),
             .create_table_as => |cta| try _ddl.createTableAs(self, state, cta),
             .drop_table => |dt| try _ddl.dropTable(self, state, dt),

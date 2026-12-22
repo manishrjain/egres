@@ -189,6 +189,15 @@ if grep -q "25001" "$D/out2"; then
     ok "DDL in txn block rejected with 25001"
 else bad "DDL in txn block was not rejected"; fi
 send 2 "ROLLBACK;"
+# A fresh block: the refusal above failed the last one, and a failed
+# block answers 25P02 to everything.
+send 2 "BEGIN;"
+send 2 "CREATE TABLE t3 AS TABLE t;"
+sync_session 2
+if [ "$(grep -c "25001" "$D/out2")" -ge 2 ]; then
+    ok "CREATE TABLE AS in txn block rejected with 25001"
+else bad "CREATE TABLE AS in txn block was not rejected"; fi
+send 2 "ROLLBACK;"
 sync_session 2
 
 # --- table intent lock: DROP TABLE queues behind an open DML txn -------------

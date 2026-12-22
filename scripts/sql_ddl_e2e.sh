@@ -72,6 +72,7 @@ expect "interval pkey rejected" "interval columns" \
 expect "DROP TABLE" "DROP TABLE" psql "$E" -X -c "DROP TABLE t;"
 expect "second DROP errors" "does not exist" psql "$E" -X -c "DROP TABLE t;"
 expect "IF EXISTS is quiet" "DROP TABLE" psql "$E" -X -c "DROP TABLE IF EXISTS t;"
+expect "DROP DATABASE IF EXISTS is quiet" "DROP DATABASE" psql "$E" -X -c "DROP DATABASE IF EXISTS nothing_here;"
 expect "re-CREATE after drop" "CREATE TABLE" psql "$E" -X -c "CREATE TABLE t (id int8 PRIMARY KEY);"
 # First 't' consumed 16 (table) + 17 (its _pkey index); re-CREATE gets 18.
 grep -q "created table 't' -> ns=16 table_id=18" "$LOG" && ok "dropped ids not reused (got 18)" || bad "table_id reuse"
