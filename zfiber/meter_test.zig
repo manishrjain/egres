@@ -513,7 +513,7 @@ test "cpu: maybeYield parks a tenant in debt until its rate covers it" {
     try expect(utils.coarseMs() - again < 50);
 }
 
-test "slack: a fiber that borrowed runs low until the tick lifts it" {
+test "slack: a fiber that borrowed runs low until it is within share" {
     // Skipped under `--sim-seed`: cpu there is a virtual cost per step
     // and the clock does not move while a fiber spins.
     if (fiber.isSim()) return error.SkipZigTest;
@@ -539,14 +539,12 @@ test "slack: a fiber that borrowed runs low until the tick lifts it" {
     try expectEqual(.low, self.priority);
     try expect(t.totals.borrowed[cpu].load(.monotonic) >= 9 * hz());
 
-    // The tick turns and the worker lifts its low ring before the
-    // next pick: back from the yield, the fiber is normal again.
-    _ = meter.tick_seq.fetchAdd(1, .monotonic);
+    // A yield keeps the ring: nothing has changed for the tenant.
     fiber.yield();
-    try expectEqual(.normal, self.priority);
+    try expectEqual(.low, self.priority);
 
     // In debt again with no slack to borrow, the yield parks as it
-    // always did, and a fiber that paid its own way stays normal.
+    // always did, and a fiber that paid its own way is normal again.
     ts.slack[cpu].tokens.store(0, .monotonic);
     t.cpu.setRate(100 * hz(), 100 * hz());
     t.cpu.take(.fg, @divTrunc(hz(), 100), utils.coarseMs());

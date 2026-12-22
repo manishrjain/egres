@@ -903,7 +903,7 @@ pub const Fetch = struct {
             try self.egids.open(ctx);
             self.opened = true;
             const cap: usize = @max(1, @min(
-                row_cap,
+                batch.row_limit,
                 self.egids.sizeHint(batch.row_limit),
             ));
             self.key_bytes = try ctx.arloc.alloc(u8, cap * 8);

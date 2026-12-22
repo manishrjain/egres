@@ -199,12 +199,13 @@ pub const default_stack_size: usize = 1 * 1024 * 1024;
 
 /// Which of a worker's rings a fiber waits in. `high` is pinned to
 /// its home worker and runs before anything else; `normal` is the
-/// rest. `low` is a normal fiber running on borrowed time: its
-/// tenant's cpu debt was settled from the meter's slack, so it runs
-/// only when no normal fiber is ready and gives the worker back at
-/// its next yield. Set by the meter at a yield (`setOnSlack`), never
-/// at spawn, and lifted back to normal at the next tick (`liftSlack`)
-/// if its own yields have not done so.
+/// rest. `low` is a fiber whose statement has run a millisecond, or
+/// that runs on borrowed time, its tenant's cpu debt settled from the
+/// meter's slack (`setRing`): it runs when no normal fiber is ready
+/// and on every fourth pick otherwise (`Worker.nextFiber`). Never set
+/// at spawn; normal again at a yield that finds the tenant within its
+/// share with the statement under a millisecond, and at the end of
+/// the statement (`Ctx.finish`).
 pub const Priority = enum(u2) {
     low = 0,
     normal = 1,

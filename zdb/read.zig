@@ -11,6 +11,7 @@ const std = @import("std");
 const vfs = @import("vfs");
 const zroar = @import("zroar");
 const utils = @import("utils");
+const fiber = @import("zfiber");
 const String = utils.String;
 const _level = @import("level.zig");
 const _table = @import("table.zig");
@@ -79,10 +80,7 @@ fn fillMultiGet(self: *Forest, mg: *MultiGet) !void {
             alloc.free(srcs);
         }
         for (srcs) |*it| {
-            for (mg.pending.items) |node| {
-                if (node.done()) continue;
-                try mg.takeVersions(node, it);
-            }
+            try mg.takeRun(mg.pending.items, it);
             MultiGet.removeDone(&mg.pending);
             if (mg.pending.items.len == 0) break;
         }
@@ -239,6 +237,11 @@ pub const MultiGet = struct {
     /// and the blocks those seeks land in.
     accepted: std.ArrayList(*Node) = .empty,
     blocks: std.ArrayList(usize) = .empty,
+    /// The storage the versions are borrows of: one pin per block or
+    /// memtable the walk took from, not per row. Rows come off a
+    /// source in key order, so a row's pin is the last one taken or
+    /// a new one. Released by `deinit`, with every borrow.
+    pins: std.ArrayList(Pin) = .empty,
 
     pub const Options = struct {
         /// Versions above this are not visible. Must be at or above
@@ -265,7 +268,6 @@ pub const MultiGet = struct {
         /// kv.bloomHash(key), once per key: every table probe reuses it.
         hash: u64,
         versions: std.ArrayList(kv.Version) = .empty,
-        pins: std.ArrayList(Pin) = .empty,
 
         /// Versions above this are not wanted from the next source:
         /// the oldest taken ts - 1 once something was taken, so the
@@ -344,9 +346,7 @@ pub const MultiGet = struct {
 
     /// Drops every pin and every borrow handed out.
     pub fn deinit(self: *MultiGet) void {
-        for (self.nodes) |node| {
-            for (node.pins.items) |pin| pin.release();
-        }
+        for (self.pins.items) |pin| pin.release();
         self.arena.deinit();
     }
 
@@ -512,9 +512,7 @@ pub const MultiGet = struct {
             .forward,
         ) };
         defer it.deinit();
-        for (self.accepted.items) |node| {
-            try self.takeVersions(node, &it);
-        }
+        try self.takeRun(self.accepted.items, &it);
     }
 
     /// Before a table's seeks: the blocks they will land in, read in
@@ -539,33 +537,52 @@ pub const MultiGet = struct {
         );
     }
 
-    /// Take `node`'s versions from one positioned source, newest first,
-    /// until the node is done or the source leaves the key. The seek is
-    /// unbounded and lands on the key's newest version; of each item
+    /// Take the nodes' versions from one source, in key order. The
+    /// source is sought to a node's key when it stands below it or
+    /// nowhere, and stepped once a node is settled: a run of keys the
+    /// source holds is one seek and a step per key, which a fetch of
+    /// a row range is. A seek is bounded by the run's last key: a miss
+    /// lands on the next key the source holds inside the run, whose
+    /// whole version chain the memtable iterator copies before the
+    /// key compare can reject it, or on nothing, which ends the run
+    /// for this source, since no later node's key is inside the bound
+    /// either; a hot row past the run, the next table's, is never
+    /// read. Of each item at the key
     /// the versions at or below what the node still wants are taken,
-    /// down to the first terminal. The key check ends the walk, and it
-    /// compares whole keys because the memtable sources span
-    /// namespaces and tables. A source that yields one version per
-    /// item (an SST until it packs) is walked item by item; a merged
-    /// source hands the whole key over in one item.
-    fn takeVersions(self: *MultiGet, node: *Node, it: *Iterator) !void {
-        const read_ts = self.opts.read_ts;
-        const start = self.keyAt(node);
+    /// down to the first terminal. The key check compares whole keys
+    /// because the memtable sources span namespaces and tables. A
+    /// source that yields one version per item (an SST until it
+    /// packs) is walked item by item; a merged source hands the whole
+    /// key over in one item. A unit of the meter per node.
+    fn takeRun(self: *MultiGet, nodes: []const *Node, it: *Iterator) !void {
+        if (nodes.len == 0) return;
 
-        // Bound the seek to this one key. An unbounded seek that misses
-        // lands on the next key in order, and the memtable iterator
-        // copies that key's whole version chain before the key compare
-        // below can reject it; after a table's last row that neighbour
-        // is a hot row of the next table with thousands of versions.
-        try it.seekRange(start, start.after());
-        while (it.itemRef()) |found| {
-            if (!found.key.eq(start)) return;
-            if (found.visibleAt(node.maxTs(read_ts), .fold)) |chain| {
-                var buf: [1]Pin = undefined;
-                try self.take(node, &chain, it.currentPins(&buf));
-                if (node.done()) return;
+        const read_ts = self.opts.read_ts;
+        const end = self.keyAt(nodes[nodes.len - 1]).after();
+        for (nodes) |node| {
+            if (node.done()) continue;
+            try fiber.ctx().meter();
+
+            const start = self.keyAt(node);
+            const on = it.itemRef();
+            if (on == null or on.?.key.lt(start)) {
+                try it.seekRange(start, end);
+                if (it.itemRef() == null) return;
             }
-            try it.next();
+            while (it.itemRef()) |found| {
+                if (!found.key.eq(start)) break;
+                if (found.visibleAt(node.maxTs(read_ts), .fold)) |chain| {
+                    var buf: [1]Pin = undefined;
+                    try self.take(node, &chain, it.currentPins(&buf));
+                    if (node.done()) {
+                        // The step: onto the next node's key when the
+                        // source holds it, else off the bound.
+                        try it.next();
+                        break;
+                    }
+                }
+                try it.next();
+            }
         }
     }
 
@@ -578,8 +595,13 @@ pub const MultiGet = struct {
     ) !void {
         const arloc = self.arena.allocator();
         try node.versions.appendSlice(arloc, wanted.versions.slice());
-        try node.pins.ensureUnusedCapacity(arloc, pins.len);
-        for (pins) |pin| node.pins.appendAssumeCapacity(pin.acquire());
+        for (pins) |pin| {
+            const covered = self.pins.items.len > 0 and
+                std.meta.eql(self.pins.getLast(), pin);
+            if (covered) continue;
+            try self.pins.ensureUnusedCapacity(arloc, 1);
+            self.pins.appendAssumeCapacity(pin.acquire());
+        }
     }
 };
 

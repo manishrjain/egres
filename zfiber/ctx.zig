@@ -98,6 +98,11 @@ pub const Ctx = struct {
     counted: bool = false,
     /// Units of work the statement has put through `meter`.
     metered: u32 = 0,
+    /// Cpu this fiber has used since the context start, in
+    /// ticks, charged with the tenant's (`Worker.chargeCpu`): a
+    /// statement past a millisecond of it runs in the low ring
+    /// (`setRing`).
+    cpu_ticks: u64 = 0,
     /// What every read and write on the fiber runs as; vfs and the
     /// caches look them up with `current()`, nothing passes them. A
     /// fiber sets its own; a spawn copies the spawner's.
@@ -168,6 +173,15 @@ pub const Ctx = struct {
         if (self.counted) _shutdown.installed().?.leaveCtx();
         if (!offer(self, arena, self.elapsedUs())) arena.deinit();
         self.* = .{ .tenant = self.tenant };
+        // After the reset: the next statement starts in the normal
+        // ring, whatever this one ran down to.
+        _rt.setRing(false);
+    }
+
+    /// Whether this fiber is inside a statement, as its root or a
+    /// helper of it: the fibers the scheduler may demote.
+    pub fn inStatement(self: *Ctx) bool {
+        return self.root().arena != null;
     }
 
     /// The context the records go to: the statement's, through
@@ -289,8 +303,12 @@ pub const Ctx = struct {
         if (_rt.currentWorkerOrNull()) |w| {
             if (w.current_fiber) |f| _ = w.chargeCpu(f);
         }
-        if (self.waits) _rt.setOnSlack(self.tenant.pay(.cpu, self.class));
-        // After the pay: a statement it parked resumes on a new step.
+        // Set before the pay, which may park: the wake lands in the
+        // ring the statement's cpu says; a pay that borrowed runs low.
+        _rt.setRing(false);
+        if (self.waits and self.tenant.pay(.cpu, self.class)) {
+            _rt.setRing(true);
+        }
         _rt.yieldIfSliceDue();
     }
 };

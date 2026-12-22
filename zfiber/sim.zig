@@ -141,7 +141,6 @@ pub const Sim = struct {
     /// when all are empty. One worker, so a ring only grows under the
     /// pick and a drawn slot is always there.
     pub fn pick(self: *Sim, w: *_rt.Worker) ?*Fiber {
-        w.liftSlack();
         const high = &w.ready[@intFromEnum(Priority.high)];
         const normal = &w.ready[@intFromEnum(Priority.normal)];
         const low = &w.ready[@intFromEnum(Priority.low)];

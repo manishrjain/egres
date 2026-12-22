@@ -186,8 +186,8 @@ pub const Worker = struct {
     /// bursty load; the high ring (≈1 resident in practice, measured)
     /// effectively never — so `push` never rejects.
     ready: [Priority.count]LockedLocalQueue,
-    /// The meter tick the low ring was last lifted at (`liftSlack`).
-    slack_tick: u64 = 0,
+    /// Picks so far, for the low ring's turn (`nextFiber`).
+    picks: u8 = 0,
 
     /// Cross-thread wake mechanism. A producer that pushed a fiber into one
     /// of our rings (high direct, normal via `injectNormal`) calls
@@ -309,29 +309,18 @@ pub const Worker = struct {
     /// re-queues at the back, so everything ahead of it drains first; nothing
     /// can be starved by a worker keeping itself locally busy (the old
     /// per-N-dispatch global poll is gone with the queue it served).
+    /// The low ring holds the statements past a millisecond of cpu and
+    /// the fibers on slack: it runs when the normal ring is empty, and
+    /// on every fourth pick when it is not, so a tenant whose share
+    /// refilled still moves on a worker that is never idle.
     fn nextFiber(self: *Worker) ?*Fiber {
         if (self.ready[@intFromEnum(Priority.high)].pop()) |f| return f;
-        self.liftSlack();
+        self.picks +%= 1;
+        if (self.picks % 4 == 0) {
+            if (self.ready[@intFromEnum(Priority.low)].pop()) |f| return f;
+        }
         if (self.ready[@intFromEnum(Priority.normal)].pop()) |f| return f;
         return self.ready[@intFromEnum(Priority.low)].pop();
-    }
-
-    /// Once per meter tick, the low ring moves to the back of the normal
-    /// one. A fiber is demoted for a debt the last tick's slack paid; the
-    /// tick that follows has refilled its tenant's share, and a fiber that
-    /// cannot run cannot find that out, so the lift is the worker's. A fiber
-    /// still past its share borrows and is demoted again at its next yield.
-    pub fn liftSlack(self: *Worker) void {
-        const seq = _meter.tick_seq.load(.monotonic);
-        if (seq == self.slack_tick) return;
-
-        self.slack_tick = seq;
-        const low = &self.ready[@intFromEnum(Priority.low)];
-        const normal = &self.ready[@intFromEnum(Priority.normal)];
-        while (low.pop()) |f| {
-            f.priority = .normal;
-            normal.push(f) catch @panic("out of memory lifting the low ring");
-        }
     }
 
     /// Pre-park recheck of our own rings, BOTH under their locks so a
@@ -705,6 +694,7 @@ pub const Worker = struct {
             // factor.)
             const cost = sim.stepCost();
             self.ticks.charged += cost;
+            f.ctx.cpu_ticks +%= cost;
             f.ctx.tenant.charge(
                 .cpu,
                 f.ctx.class,
@@ -717,6 +707,7 @@ pub const Worker = struct {
         const now = readTicks();
         const ticks = now -| self.ticks.charged;
         self.ticks.charged = now;
+        f.ctx.cpu_ticks +%= ticks;
         if (ticks > 0) f.ctx.tenant.charge(
             .cpu,
             f.ctx.class,
@@ -1719,22 +1710,34 @@ pub fn yield() void {
     f.coro.yield();
 }
 
-/// The current fiber's ring from here on: low while its tenant runs on
-/// the meter's slack (`Tenant.pay` borrowed), normal once it is within
-/// its share again. A high fiber is pinned and never moves.
-pub fn setOnSlack(borrowed: bool) void {
+/// Cpu a statement runs before its parks and yields put it in the low
+/// ring: a point read never gets there, a scan does in its first steps.
+const low_after_ns = std.time.ns_per_ms;
+
+/// The current fiber's ring at its next park or yield: low while its
+/// tenant runs on the meter's slack (`borrowed`, what `Tenant.pay`
+/// returned) and once its statement has `low_after_ns` of cpu behind
+/// it, within its share or not; normal otherwise. `Ctx.maybeYield`
+/// sets it before the pay, so a wake from the meter's sleep lands
+/// where the statement's cpu says, and after it with the borrow. A
+/// fiber outside a statement, the apply loop or a flush, is low only
+/// on slack. A high fiber is pinned and never moves.
+pub fn setRing(borrowed: bool) void {
     const w = currentWorkerOrNull() orelse return;
     const f = w.current_fiber orelse return;
     if (f.priority == .high) return;
 
-    f.priority = if (borrowed) .low else .normal;
+    const past = f.ctx.inStatement() and
+        ticksTo(f.ctx.cpu_ticks, .ns) >= low_after_ns;
+    f.priority = if (borrowed or past) .low else .normal;
 }
 
 /// The time slice, for `Ctx.maybeYield`: yields if the running step is
-/// due to give way (`Worker.sliceDue`). The fiber goes to the back of
-/// its ring and is marked `gave_way`, so what waited runs first and
-/// so does what the worker's next pump wakes. It may resume on another
-/// worker. A no-op off any fiber.
+/// due to give way (`Worker.sliceDue`). The fiber is marked `gave_way`
+/// and goes to the back of the ring `setRing` chose: a fiber a
+/// completion wakes lands in the normal ring and runs first, whatever
+/// else already had its steps. It may resume on another worker. A
+/// no-op off any fiber.
 pub fn yieldIfSliceDue() void {
     const w = currentWorkerOrNull() orelse return;
     if (w.current_fiber == null or !w.sliceDue()) return;

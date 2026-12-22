@@ -379,7 +379,9 @@ pub const Tenant = struct {
     /// unless it is the shared tenant (`mem_held_total`).
     pub fn holdMem(self: *Tenant, n: i64) void {
         const held = self.mem_held.fetchAdd(n, .monotonic) + n;
-        _ = self.totals.mem_peak.fetchMax(held, .monotonic);
+        // A load first: the peak rarely moves, and the max is a CAS loop.
+        if (held > self.totals.mem_peak.load(.monotonic))
+            _ = self.totals.mem_peak.fetchMax(held, .monotonic);
         if (self != &shared) _ = mem_held_total.fetchAdd(n, .monotonic);
     }
 
@@ -578,10 +580,6 @@ pub var query_mem_bytes: std.atomic.Value(i64) = .init(0);
 /// refused.
 pub var mem_wait_ms: u64 = 5000;
 
-/// Counts the ticks: a worker lifts its low ring once per tick
-/// (`Worker.liftSlack`), so a fiber demoted for borrowing is never
-/// stuck past the tick that lent to it.
-pub var tick_seq: std.atomic.Value(u64) = .init(0);
 const mem_poll_ms: u64 = 2;
 
 /// Every tenant's limit until one is set for it, so they weigh the
@@ -722,7 +720,6 @@ pub const Tenants = struct {
         const first = self.last_tick_ms == 0;
         const elapsed = @max(now_ms - self.last_tick_ms, 1);
         self.last_tick_ms = now_ms;
-        _ = tick_seq.fetchAdd(1, .monotonic);
         // The box's cores in ticks once, so the shares round once.
         const box_ticks = capacity.cpuTicks(_rt.ticksPerSecond());
         const caps: [kinds]i64 = .{ box_ticks, capacity.io_pages_per_s };
