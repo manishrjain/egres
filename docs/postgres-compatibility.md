@@ -100,8 +100,9 @@ FROM one_table
 | `count(*)`, `count(expression)`, `sum`, `min`, `max`, `avg` | Yes | Without `GROUP BY`: one row over every row the `FROM` and `WHERE` yield, under a `LIMIT 0` or an `OFFSET` none. Aggregates and plain targets do not mix (no `GROUP BY` yet). `count(*)` alone reads no row bytes. Types as in Postgres: `count` is `int8`; `sum` of `int2` or `int4` is `int8`, of `int8` `numeric`, of a float or `numeric` its own type; `avg` of an integer or `numeric` is `numeric`, of a float `float8`; `min` and `max` keep the argument's type, any type that compares. Not yet: `DISTINCT`, `FILTER`, an aggregate inside an expression, `array_agg`, `string_agg`. |
 | Casts: `expr::type`, `CAST(expr AS type)`, `type 'literal'` | Yes | To any supported column type. A literal is read as the type, as it would be for a column of that type (`'0x10'::int4`, `'NaN'::float8`); a numeric literal rounds into an integer. An expression converts between numbers and strings at eval. Against a bare column in a WHERE, a cast literal takes the column's type, as a bare literal does. |
 | `CASE`, subqueries in the target list | Not&nbsp;yet | |
-| One table in `FROM`, named directly | Yes | |
-| `JOIN`, subqueries, `VALUES` in `FROM`, table aliases | Not&nbsp;yet | |
+| One table in `FROM`, named directly or under an alias | Yes | |
+| `INNER JOIN`, `LEFT JOIN`, `FROM a, b WHERE a.x = b.y` | Yes | Run as an index join: the `ON`, or the `WHERE` for an inner join, must equate an expression over one side to an indexed column of the other, which is probed per batch of the first side's rows; an inner join picks either side, a `LEFT` join probes the right. Other `ON` and `WHERE` terms apply where `LEFT`'s NULL-extension allows. Joins chain to the left (`a JOIN b ... JOIN c ...`). `EXPLAIN` shows the join with its index and key. Not yet: `FULL`, `USING`, `NATURAL`, a parenthesised join on the right, and a join with no indexed equality on either side; that last one is next, as a hash join. |
+| Subqueries and `VALUES` in `FROM` | Not&nbsp;yet | |
 | `WHERE` | Partial | See below. |
 | `FOR UPDATE` | Yes | Locks every matching row for the rest of the transaction. Not with an aggregate. |
 | `FOR SHARE`, `NOWAIT`, `SKIP LOCKED`, `FOR UPDATE OF` | Not&nbsp;yet | |
