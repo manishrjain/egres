@@ -343,6 +343,9 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
 
     const scope = query.out;
     const proj = query.proj;
+    // Branch-only diagnostic for the soak panic: the field names as
+    // bound, checked again right before the row description goes out.
+    const diag = FieldDiag.capture(proj.fields);
     var emitter = RowEmitter{
         .state = state,
         .scope = scope,
@@ -388,7 +391,10 @@ pub fn select(self: *Handler, state: *pgwire.ConnState, sel: _parse.Select) !voi
                 err,
             );
         if (first) {
-            if (self.mode == .simple) try state.sendRowDescription(proj.fields);
+            if (self.mode == .simple) {
+                diag.check(proj.fields);
+                try state.sendRowDescription(proj.fields);
+            }
             first = false;
         }
         // An invalid batch is an empty one (RowNode.next): nothing to
@@ -1276,6 +1282,93 @@ fn projectionOf(
         .out = scope,
     };
 }
+
+/// Branch-only diagnostic for the soak panic: a copy of each field's
+/// name, length and address at bind time, compared with the fields the
+/// row description is about to send. A difference, or a name with a
+/// NUL at bind time, is logged with the statement and panics.
+const FieldDiag = struct {
+    const max_fields = 8;
+    const max_len = 64;
+
+    fields_ptr: usize,
+    fields_len: usize,
+    lens: [max_fields]usize = .{0} ** max_fields,
+    ptrs: [max_fields]usize = .{0} ** max_fields,
+    bytes: [max_fields][max_len]u8 = .{.{0} ** max_len} ** max_fields,
+
+    fn capture(fields: []const pgwire.FieldDescription) FieldDiag {
+        var d: FieldDiag = .{
+            .fields_ptr = @intFromPtr(fields.ptr),
+            .fields_len = fields.len,
+        };
+        for (fields, 0..) |f, i| {
+            if (i >= max_fields) break;
+            if (f.name.len > 4096 or
+                std.mem.indexOfScalar(u8, f.name, 0) != null)
+            {
+                log.err(
+                    "select: field {d} of {d} is bad at bind: len={d} " ++
+                        "ptr=0x{x} statement '{s}'",
+                    .{
+                        i,                fields.len,
+                        f.name.len,       @intFromPtr(f.name.ptr),
+                        fiber.ctx().name,
+                    },
+                );
+                @panic("bad field name at bind");
+            }
+            d.lens[i] = f.name.len;
+            d.ptrs[i] = @intFromPtr(f.name.ptr);
+            const n = @min(f.name.len, max_len);
+            @memcpy(d.bytes[i][0..n], f.name[0..n]);
+        }
+        return d;
+    }
+
+    fn check(d: *const FieldDiag, fields: []const pgwire.FieldDescription) void {
+        var bad = fields.len != d.fields_len or
+            @intFromPtr(fields.ptr) != d.fields_ptr;
+        if (!bad) for (fields, 0..) |f, i| {
+            if (i >= max_fields) break;
+            const n = @min(d.lens[i], max_len);
+            if (f.name.len != d.lens[i] or
+                @intFromPtr(f.name.ptr) != d.ptrs[i] or
+                !std.mem.eql(u8, f.name[0..n], d.bytes[i][0..n]))
+            {
+                bad = true;
+                break;
+            }
+        };
+        if (!bad) return;
+
+        log.err(
+            "select: row description changed since bind: statement '{s}' " ++
+                "fields.ptr 0x{x} -> 0x{x}, fields.len {d} -> {d}",
+            .{
+                fiber.ctx().name,        d.fields_ptr,
+                @intFromPtr(fields.ptr), d.fields_len,
+                fields.len,
+            },
+        );
+        for (fields, 0..) |f, i| {
+            if (i >= max_fields) break;
+            const was = d.bytes[i][0..@min(d.lens[i], max_len)];
+            const now_len = @min(f.name.len, max_len);
+            log.err(
+                "  field {d}: bound len={d} ptr=0x{x} '{s}'; now len={d} " ++
+                    "ptr=0x{x} bytes={x}",
+                .{
+                    i,                  d.lens[i],
+                    d.ptrs[i],          was,
+                    f.name.len,         @intFromPtr(f.name.ptr),
+                    f.name[0..now_len],
+                },
+            );
+        }
+        @panic("row description changed since bind");
+    }
+};
 
 /// The wire description of each output, under its name.
 fn fieldsOf(

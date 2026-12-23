@@ -107,11 +107,24 @@ jobs:
           pgbin = "${{ steps.pg.outputs.bin }}"
           EOF
 
+      # Branch-only diagnostics for the row description panic: a short
+      # load (the panic comes within a minute of the readers starting),
+      # a core dump beside the run dir on Linux, uploaded with the
+      # binary that wrote it.
       - name: Soak
         env:
           SOAK_CACHE: ${{ matrix.cache }}
           SOAK_STREAMS: ${{ matrix.streams }}
-        run: scripts/soak.sh
+          SOAK_LOAD_SECS: 240
+          SOAK_SETTLE_SECS: 30
+          SOAK_WORKLOAD_SECS: 30
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo sysctl -w kernel.core_pattern="$SOAK_ROOT/core.%e.%p"
+          fi
+          ulimit -c unlimited || true
+          ulimit -c
+          scripts/soak.sh
 
       # The harness's `current` is a symlink to the run dir; the upload
       # follows symlinks, so without the exclusion the run dir is in the
@@ -124,4 +137,7 @@ jobs:
             ${{ env.SOAK_ROOT }}/out
             !${{ env.SOAK_ROOT }}/out/current
             !${{ env.SOAK_ROOT }}/out/current/**
+            ${{ env.SOAK_ROOT }}/core.*
+            zig-out/bin/egres
           if-no-files-found: ignore
+          compression-level: 1

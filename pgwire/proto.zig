@@ -23,6 +23,8 @@ const utils = @import("utils");
 const String = utils.String;
 const _types = @import("types.zig");
 
+const log = std.log.scoped(.pgwire);
+
 /// Byte tag a backend may send. Names follow the protocol docs (single
 /// uppercase letter on the wire), but we keep readable Zig identifiers.
 pub const BackendTag = enum(u8) {
@@ -439,6 +441,28 @@ pub fn writeFrameEmpty(out: *std.Io.Writer, tag: BackendTag) std.Io.Writer.Error
     try out.writeInt(u32, 4, .big);
 }
 
+/// Branch-only diagnostic for the soak panic: a field name with a NUL
+/// in it, or of an absurd length, is logged with its bytes and where
+/// it points before the assert in writeCString would fire.
+fn checkFieldName(fields: []const _types.FieldDescription, i: usize) void {
+    const name = fields[i].name;
+    const bad = name.len > 4096 or
+        std.mem.indexOfScalar(u8, name, 0) != null;
+    if (!bad) return;
+
+    const shown = name[0..@min(name.len, 64)];
+    log.err(
+        "row description: field {d} of {d} has a bad name: len={d} " ++
+            "ptr=0x{x} fields.ptr=0x{x} bytes={x}",
+        .{
+            i,                       fields.len,
+            name.len,                @intFromPtr(name.ptr),
+            @intFromPtr(fields.ptr), shown,
+        },
+    );
+    @panic("bad field name in the row description");
+}
+
 fn writeCString(w: *std.Io.Writer, s: String) std.Io.Writer.Error!void {
     // Embedded NUL would split the field on the wire — receiver would
     // parse the inner NUL as the field terminator, corrupting every
@@ -518,7 +542,8 @@ pub fn encodeRowDescription(
     resetScratch(scratch);
     const w = &scratch.writer;
     try w.writeInt(i16, @intCast(fields.len), .big);
-    for (fields) |f| {
+    for (fields, 0..) |f, i| {
+        checkFieldName(fields, i);
         try writeCString(w, f.name);
         try w.writeInt(u32, f.table_oid, .big);
         try w.writeInt(i16, f.column_attr, .big);
