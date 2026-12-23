@@ -568,24 +568,28 @@ test "payForMem: waits only while the pool is full" {
     try expect(utils.coarseMs() - start < 50);
 
     // The pool full, read live: waits the bound out, then refuses.
+    // The hold goes with the block: a failed expect must not leave
+    // the pool full for every test after this one.
     meter.mem_wait_ms = 100;
     defer meter.mem_wait_ms = 5000;
-    t.holdMem(box.mem_bytes);
-    try expect(meter.memPressure());
-    start = utils.coarseMs();
-    try std.testing.expectError(error.MemShare, t.payForMem());
-    // The coarse clock can read a ms under the sleeps it measures.
-    const waited = utils.coarseMs() - start;
-    try expect(waited >= 90 and waited <= 2000);
-    try expect(t.totals.parked_ms.load(.monotonic) >= 100);
+    {
+        t.holdMem(box.mem_bytes);
+        defer t.releaseMem(box.mem_bytes);
+        try expect(meter.memPressure());
+        start = utils.coarseMs();
+        try std.testing.expectError(error.MemShare, t.payForMem());
+        // The coarse clock can read a ms under the sleeps it measures.
+        const waited = utils.coarseMs() - start;
+        try expect(waited >= 90 and waited <= 2000);
+        try expect(t.totals.parked_ms.load(.monotonic) >= 100);
 
-    // The pool full: a statement holding more than the tenant's whole
-    // share is over it, one holding less is not.
-    try expect(t.overShare(1001));
-    try expect(!t.overShare(1000));
+        // The pool full: a statement holding more than the tenant's
+        // whole share is over it, one holding less is not.
+        try expect(t.overShare(1001));
+        try expect(!t.overShare(1000));
+    }
 
-    // Room given back meanwhile: admitted, and no statement is over.
-    t.releaseMem(box.mem_bytes);
+    // Room given back: admitted, and no statement is over.
     try t.payForMem();
     try expect(!t.overShare(1 << 40));
     try expect(!meter.shared.overShare(1 << 40));

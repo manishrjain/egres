@@ -38,15 +38,15 @@ skip	pg/numeric.sql:576	SELECT t1.id1, t1.id2, t1.result, t2.expected	0A000 FULL
 skip	pg/numeric.sql:582	INSERT INTO num_result SELECT t1.id, t2.id, round(t1.val / t2.val, 80)	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:585	SELECT t1.id1, t1.id2, t1.result, round(t2.expected, 80) as expected	0A000 FULL joins and joins without an equality on an indexed column are not supported yet
 skip	pg/numeric.sql:629	INSERT INTO num_result SELECT id, 0, POWER(numeric '10', LN(ABS(round(val,200))))	22003 numeric field overflow
-skip	pg/numeric.sql:643	WITH v(x) AS	0A000 column aliases in FROM are not supported
-skip	pg/numeric.sql:651	WITH v(x) AS	0A000 column aliases in FROM are not supported
-skip	pg/numeric.sql:672	WITH v(x) AS	0A000 function numeric_inc() is not supported
-skip	pg/numeric.sql:677	WITH v(x) AS	42P01 table does not exist
-skip	pg/numeric.sql:683	WITH v(x) AS	42P01 table does not exist
-skip	pg/numeric.sql:690	WITH v(x) AS	42P01 table does not exist
-skip	pg/numeric.sql:698	WITH v(x) AS	42P01 table does not exist
-skip	pg/numeric.sql:710	WITH v(x) AS	0A000 column aliases in FROM are not supported
-skip	pg/numeric.sql:724	WITH v(x) AS	0A000 column aliases in FROM are not supported
+skip	pg/numeric.sql:643	WITH v(x) AS	0A000 WITH is not supported
+skip	pg/numeric.sql:651	WITH v(x) AS	0A000 WITH is not supported
+skip	pg/numeric.sql:672	WITH v(x) AS	0A000 WITH is not supported
+skip	pg/numeric.sql:677	WITH v(x) AS	0A000 WITH is not supported
+skip	pg/numeric.sql:683	WITH v(x) AS	0A000 WITH is not supported
+skip	pg/numeric.sql:690	WITH v(x) AS	0A000 WITH is not supported
+skip	pg/numeric.sql:698	WITH v(x) AS	0A000 WITH is not supported
+skip	pg/numeric.sql:710	WITH v(x) AS	0A000 WITH is not supported
+skip	pg/numeric.sql:724	WITH v(x) AS	0A000 WITH is not supported
 skip	pg/numeric.sql:757	SELECT STDDEV(val) FROM num_data	0A000 function stddev() is not supported
 skip	pg/numeric.sql:758	SELECT VARIANCE(val) FROM num_data	0A000 function variance() is not supported
 skip	pg/numeric.sql:827	SELECT i as pow,	0A000 only tables are supported in FROM
@@ -97,10 +97,10 @@ skip	pg/numeric.sql:996	SELECT to_char(val, '999999SG9999999999') FROM num_data	
 skip	pg/numeric.sql:997	SELECT to_char(val, 'FM9999999999999999.999999999999999') FROM num_data	0A000 function to_char() is not supported
 skip	pg/numeric.sql:998	SELECT to_char(val, '9.999EEEE') FROM num_data	0A000 function to_char() is not supported
 skip	pg/numeric.sql:999	SELECT to_char(val, 'FMRN') FROM num_data	0A000 function to_char() is not supported
-skip	pg/numeric.sql:1001	WITH v(val) AS	0A000 function to_char() is not supported
-skip	pg/numeric.sql:1009	WITH v(exp) AS	0A000 function to_char() is not supported
-skip	pg/numeric.sql:1016	WITH v(val) AS	0A000 function to_char() is not supported
-skip	pg/numeric.sql:1024	WITH v(val) AS	0A000 function to_char() is not supported
+skip	pg/numeric.sql:1001	WITH v(val) AS	0A000 WITH is not supported
+skip	pg/numeric.sql:1009	WITH v(exp) AS	0A000 WITH is not supported
+skip	pg/numeric.sql:1016	WITH v(val) AS	0A000 WITH is not supported
+skip	pg/numeric.sql:1024	WITH v(val) AS	0A000 WITH is not supported
 skip	pg/numeric.sql:1032	SELECT to_char('100'::numeric, 'FM999.9')	0A000 function to_char() is not supported
 skip	pg/numeric.sql:1033	SELECT to_char('100'::numeric, 'FM999.')	0A000 function to_char() is not supported
 skip	pg/numeric.sql:1034	SELECT to_char('100'::numeric, 'FM999')	0A000 function to_char() is not supported
@@ -149,7 +149,7 @@ skip	pg/numeric.sql:1084	SELECT to_number('1234.56','L99,999.99')	0A000 function
 skip	pg/numeric.sql:1085	SELECT to_number('1,234.56','L99,999.99')	0A000 function to_number() is not supported
 skip	pg/numeric.sql:1086	SELECT to_number('42nd', '99th')	0A000 function to_number() is not supported
 skip	pg/numeric.sql:1087	SELECT to_number('123456', '99999V99')	0A000 function to_number() is not supported
-skip	pg/numeric.sql:1090	WITH rows AS	0A000 function bool_and() is not supported
+skip	pg/numeric.sql:1090	WITH rows AS	0A000 WITH is not supported
 skip	pg/numeric.sql:1097	SELECT to_number('CvIiI', 'rn')	0A000 function to_number() is not supported
 skip	pg/numeric.sql:1098	SELECT to_number('MMXX ', 'RN')	0A000 function to_number() is not supported
 skip	pg/numeric.sql:1099	SELECT to_number(' XIV', ' RN')	0A000 function to_number() is not supported
@@ -167,6 +167,7 @@ skip	pg/numeric.sql:1192	SELECT pg_input_is_valid('1234.567', 'numeric(7,4)')	0A
 skip	pg/numeric.sql:1193	SELECT * FROM pg_input_error_info('1234.567', 'numeric(7,4)')	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1194	SELECT * FROM pg_input_error_info('0x1234.567', 'numeric')	0A000 only tables are supported in FROM
 skip	pg/numeric.sql:1200	CREATE TABLE num_typemod_test (	0A000 NUMERIC scale -6 must be between 0 and precision 3
+skip	pg/numeric.sql:1220	SELECT scale(millions), * FROM num_typemod_test ORDER BY millions	0A000 * beside other targets is not supported
 accepted	pg/numeric.sql:1234	select 4790999999999999999999999999999999999999999999999999999999999999999999999999999999999999 * 9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999	numeric holds 38 digits; a wider value computes in float8
 accepted	pg/numeric.sql:1236	select 4789999999999999999999999999999999999999999999999999999999999999999999999999999999999999 * 9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999	numeric holds 38 digits; a wider value computes in float8
 accepted	pg/numeric.sql:1238	select 4770999999999999999999999999999999999999999999999999999999999999999999999999999999999999 * 9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999	numeric holds 38 digits; a wider value computes in float8

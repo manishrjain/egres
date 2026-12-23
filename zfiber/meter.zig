@@ -416,12 +416,19 @@ pub const Tenant = struct {
     /// refusal. Polls: a waiter exists only under pressure, and a
     /// wake on every release would cost more than a sleep this short.
     pub fn payForMem(self: *Tenant) error{MemShare}!void {
-        var waited: u64 = 0;
+        if (!self.overMem()) return;
+
+        // The bound is on the clock, not the polls: a sleep on a
+        // loaded box runs long, and the parked time is what it took.
+        const start = _clock.ms();
+        defer _ = self.totals.parked_ms.fetchAdd(
+            @intCast(@max(_clock.ms() - start, 0)),
+            .monotonic,
+        );
+        const wait: i64 = @intCast(mem_wait_ms);
         while (self.overMem()) {
-            if (waited >= mem_wait_ms) return error.MemShare;
+            if (_clock.ms() - start >= wait) return error.MemShare;
             sleepMs(mem_poll_ms);
-            waited += mem_poll_ms;
-            _ = self.totals.parked_ms.fetchAdd(mem_poll_ms, .monotonic);
         }
     }
 

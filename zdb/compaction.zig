@@ -1173,7 +1173,15 @@ fn runPartition(
     snapshot_ts: u64,
 ) ?_emitter.Result {
     return runPartition_(self, job, part, snapshot_ts) catch |err| {
-        // The engine's loop takes a failed job again after a wait.
+        // A shutdown drops the job; any other failure the engine's
+        // loop takes again after a wait.
+        if (err == error.Shutdown) {
+            log.info("compact tree={d} L{d}->L{d} partition stopped: " ++
+                "shutdown", .{
+                self.tree_id, job.src_level, job.dest_level,
+            });
+            return null;
+        }
         utils.logEvery(.err, 30, "compact tree={d} L{d}->L{d} partition " ++
             "failed: {s}", .{
             self.tree_id, job.src_level, job.dest_level, @errorName(err),

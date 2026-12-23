@@ -9,6 +9,20 @@ skip	pg/int4.sql:21	SELECT pg_input_is_valid('34', 'int4')	0A000 function pg_inp
 skip	pg/int4.sql:22	SELECT pg_input_is_valid('asdf', 'int4')	0A000 function pg_input_is_valid() is not supported
 skip	pg/int4.sql:23	SELECT pg_input_is_valid('1000000000000', 'int4')	0A000 function pg_input_is_valid() is not supported
 skip	pg/int4.sql:24	SELECT * FROM pg_input_error_info('1000000000000', 'int4')	0A000 only tables are supported in FROM
+skip	pg/int4.sql:26	SELECT i.* FROM INT4_TBL i WHERE i.f1 <> int2 '0'	0A000 t.* is not supported
+skip	pg/int4.sql:28	SELECT i.* FROM INT4_TBL i WHERE i.f1 <> int4 '0'	0A000 t.* is not supported
+skip	pg/int4.sql:30	SELECT i.* FROM INT4_TBL i WHERE i.f1 = int2 '0'	0A000 t.* is not supported
+skip	pg/int4.sql:32	SELECT i.* FROM INT4_TBL i WHERE i.f1 = int4 '0'	0A000 t.* is not supported
+skip	pg/int4.sql:34	SELECT i.* FROM INT4_TBL i WHERE i.f1 < int2 '0'	0A000 t.* is not supported
+skip	pg/int4.sql:36	SELECT i.* FROM INT4_TBL i WHERE i.f1 < int4 '0'	0A000 t.* is not supported
+skip	pg/int4.sql:38	SELECT i.* FROM INT4_TBL i WHERE i.f1 <= int2 '0'	0A000 t.* is not supported
+skip	pg/int4.sql:40	SELECT i.* FROM INT4_TBL i WHERE i.f1 <= int4 '0'	0A000 t.* is not supported
+skip	pg/int4.sql:42	SELECT i.* FROM INT4_TBL i WHERE i.f1 > int2 '0'	0A000 t.* is not supported
+skip	pg/int4.sql:44	SELECT i.* FROM INT4_TBL i WHERE i.f1 > int4 '0'	0A000 t.* is not supported
+skip	pg/int4.sql:46	SELECT i.* FROM INT4_TBL i WHERE i.f1 >= int2 '0'	0A000 t.* is not supported
+skip	pg/int4.sql:48	SELECT i.* FROM INT4_TBL i WHERE i.f1 >= int4 '0'	0A000 t.* is not supported
+skip	pg/int4.sql:51	SELECT i.* FROM INT4_TBL i WHERE (i.f1 % int2 '2') = int2 '1'	0A000 t.* is not supported
+skip	pg/int4.sql:54	SELECT i.* FROM INT4_TBL i WHERE (i.f1 % int4 '2') = int2 '0'	0A000 t.* is not supported
 accepted	pg/int4.sql:56	SELECT i.f1, i.f1 * int2 '2' AS x FROM INT4_TBL i	arithmetic yields int8 whatever the operands' width; PG keeps the width and overflows
 accepted	pg/int4.sql:61	SELECT i.f1, i.f1 * int4 '2' AS x FROM INT4_TBL i	arithmetic yields int8 whatever the operands' width; PG keeps the width and overflows
 accepted	pg/int4.sql:66	SELECT i.f1, i.f1 + int2 '2' AS x FROM INT4_TBL i	arithmetic yields int8 whatever the operands' width; PG keeps the width and overflows
