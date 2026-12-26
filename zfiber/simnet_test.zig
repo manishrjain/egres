@@ -230,3 +230,253 @@ test "simnet: closing a listener ends its parked accept" {
     srv.close();
     for (group.wait()) |r| try r;
 }
+
+// Two machines of a simulated cluster. A test's own fiber is on
+// neither until it says so.
+const host_a = "10.0.0.1";
+const host_b = "10.0.0.2";
+
+fn hostNamed(ip: String) !fiber.simnet.Host {
+    var buf: [32]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "{s}:0", .{ip});
+    return fiber.simnet.hostOf((try net.IpAddress.parseIpAndPort(text)).inner);
+}
+
+fn addrAt(ip: String, port: u16) !net.IpAddress {
+    var buf: [32]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "{s}:{d}", .{ ip, port });
+    return net.IpAddress.parseIpAndPort(text);
+}
+
+/// A connection from machine `host_a` to a listener on `host_b`, both
+/// ends in this fiber's hands, which goes back to no machine.
+const Pair = struct {
+    srv: net.Server,
+    a: net.Stream,
+    b: net.Stream,
+    host_a: fiber.simnet.Host,
+    host_b: fiber.simnet.Host,
+
+    fn open(port: u16) !Pair {
+        const from = try hostNamed(host_a);
+        const to = try hostNamed(host_b);
+        const srv = try (try addrAt(host_b, port)).listen(.{});
+        errdefer srv.close();
+        const was = fiber.setHost(from);
+        defer _ = fiber.setHost(was);
+        const a = try (try addrAt(host_b, port)).connect(.{});
+        errdefer a.close();
+        const b = try srv.accept(.{});
+        return .{ .srv = srv, .a = a, .b = b, .host_a = from, .host_b = to };
+    }
+
+    fn close(self: Pair) void {
+        self.a.close();
+        self.b.close();
+        self.srv.close();
+    }
+};
+
+test "simnet: each machine has its own ports" {
+    _ = fiber.simNet() orelse return error.SkipZigTest;
+    const on_a = try (try addrAt(host_a, 7000)).listen(.{});
+    defer on_a.close();
+    const on_b = try (try addrAt(host_b, 7000)).listen(.{});
+    defer on_b.close();
+    try testing.expectError(
+        error.AddressInUse,
+        (try addrAt(host_a, 7000)).listen(.{}),
+    );
+    try testing.expectError(
+        error.ConnectionRefused,
+        (try addrAt(host_a, 7001)).connect(.{}),
+    );
+}
+
+const Reader = struct {
+    stream: net.Stream,
+    buf: [5]u8 = undefined,
+    got: bool = false,
+
+    fn run(self: *Reader) anyerror!void {
+        try self.stream.readAll(&self.buf);
+        self.got = true;
+    }
+};
+
+test "simnet: a cut link holds what is sent until it heals" {
+    const sim = fiber.simNet() orelse return error.SkipZigTest;
+    const pair = try Pair.open(7100);
+    defer pair.close();
+    defer sim.heal(pair.host_a, pair.host_b);
+
+    // One direction: a to b is cut, b to a is not.
+    try sim.cut(pair.host_a, pair.host_b);
+    try pair.a.writeAll("hello");
+    var reader: Reader = .{ .stream = pair.b };
+    var group = Group.init(testing.allocator);
+    defer group.deinit();
+    try group.spawn(.{}, Reader.run, .{&reader});
+    fiber.sleepMs(5000);
+    try testing.expect(!reader.got);
+
+    try pair.b.writeAll("world");
+    var buf: [5]u8 = undefined;
+    try pair.a.readAll(&buf);
+    try testing.expectEqualStrings("world", &buf);
+
+    sim.heal(pair.host_a, pair.host_b);
+    for (group.wait()) |r| try r;
+    try testing.expectEqualStrings("hello", &reader.buf);
+}
+
+test "simnet: a close across a cut link arrives when it heals" {
+    const sim = fiber.simNet() orelse return error.SkipZigTest;
+    const pair = try Pair.open(7101);
+    defer pair.srv.close();
+    defer pair.b.close();
+    defer sim.heal(pair.host_a, pair.host_b);
+
+    try sim.cut(pair.host_a, pair.host_b);
+    pair.a.close();
+    var reading: Reading = .{ .stream = pair.b };
+    var group = Group.init(testing.allocator);
+    defer group.deinit();
+    try group.spawn(.{}, Reading.run, .{&reading});
+    fiber.sleepMs(5000);
+    try testing.expect(!reading.ended);
+    // The reset is in flight too: the write is taken.
+    try pair.b.writeAll("anyone?");
+
+    sim.heal(pair.host_a, pair.host_b);
+    for (group.wait()) |r| try r;
+    try testing.expect(reading.ended);
+    try testing.expectError(error.BrokenPipe, pair.b.write("x"));
+}
+
+test "simnet: a connect across a cut link times out, either direction" {
+    const sim = fiber.simNet() orelse return error.SkipZigTest;
+    const from = try hostNamed(host_a);
+    const to = try hostNamed(host_b);
+    const addr = try addrAt(host_b, 7102);
+    const srv = try addr.listen(.{});
+    defer srv.close();
+    const was = fiber.setHost(from);
+    defer _ = fiber.setHost(was);
+
+    for ([_][2]fiber.simnet.Host{ .{ from, to }, .{ to, from } }) |link| {
+        try sim.cut(link[0], link[1]);
+        defer sim.heal(link[0], link[1]);
+        try testing.expectError(error.TimedOut, addr.connect(.{}));
+        // Nobody listens there, and the refusal does not arrive.
+        try testing.expectError(
+            error.TimedOut,
+            (try addrAt(host_b, 7103)).connect(.{}),
+        );
+    }
+    const c = try addr.connect(.{});
+    c.close();
+    // The machine reaches itself whatever is cut.
+    try sim.cut(from, to);
+    defer sim.heal(from, to);
+    _ = fiber.setHost(to);
+    const self_conn = try addr.connect(.{});
+    self_conn.close();
+}
+
+const Spawned = struct {
+    host: fiber.simnet.Host = 0,
+
+    fn run(self: *Spawned) anyerror!void {
+        self.host = fiber.currentFiber().host;
+    }
+};
+
+test "simnet: a slow link delivers later, and in order" {
+    const sim = fiber.simNet() orelse return error.SkipZigTest;
+    const pair = try Pair.open(7110);
+    defer pair.close();
+    defer sim.undelayAll();
+    const run = fiber.runtime().simState().?;
+
+    // One direction: a to b is slow, b to a is not.
+    try sim.delay(pair.host_a, pair.host_b, 300);
+    const began = run.elapsedMs();
+    try pair.a.writeAll("hello");
+    try pair.b.writeAll("world");
+    var buf: [5]u8 = undefined;
+    try pair.a.readAll(&buf);
+    try testing.expectEqualStrings("world", &buf);
+    try testing.expect(run.elapsedMs() - began < 100);
+
+    try pair.b.readAll(&buf);
+    try testing.expectEqualStrings("hello", &buf);
+    try testing.expect(run.elapsedMs() - began >= 300);
+
+    // What is sent once the link is fast again waits its turn.
+    try pair.a.writeAll("first");
+    try sim.delay(pair.host_a, pair.host_b, 0);
+    try pair.a.writeAll("after");
+    const sent = run.elapsedMs();
+    try pair.b.readAll(&buf);
+    try testing.expectEqualStrings("first", &buf);
+    try pair.b.readAll(&buf);
+    try testing.expectEqualStrings("after", &buf);
+    try testing.expect(run.elapsedMs() - sent >= 300);
+}
+
+const Resetting = struct {
+    stream: net.Stream,
+    failed: bool = false,
+
+    fn run(self: *Resetting) anyerror!void {
+        var buf: [8]u8 = undefined;
+        try testing.expectError(
+            error.ConnectionResetByPeer,
+            self.stream.read(&buf),
+        );
+        self.failed = true;
+    }
+};
+
+test "simnet: a reset fails both ends and loses what was in flight" {
+    const sim = fiber.simNet() orelse return error.SkipZigTest;
+    const pair = try Pair.open(7111);
+    defer pair.close();
+
+    try pair.a.writeAll("hello");
+    var parked: Resetting = .{ .stream = pair.a };
+    var group = Group.init(testing.allocator);
+    defer group.deinit();
+    try group.spawn(.{}, Resetting.run, .{&parked});
+    fiber.sleepMs(100);
+    try testing.expect(!parked.failed);
+
+    sim.reset(pair.host_b, pair.host_a);
+    for (group.wait()) |r| try r;
+    try testing.expect(parked.failed);
+    var buf: [5]u8 = undefined;
+    try testing.expectError(error.ConnectionResetByPeer, pair.b.read(&buf));
+    try testing.expectError(error.BrokenPipe, pair.a.write("x"));
+    try testing.expectError(error.BrokenPipe, pair.b.write("x"));
+
+    // The machines still reach each other.
+    const again = try Pair.open(7112);
+    defer again.close();
+    try again.a.writeAll("hello");
+    try again.b.readAll(&buf);
+    try testing.expectEqualStrings("hello", &buf);
+}
+
+test "simnet: a spawned fiber is on its spawner's machine" {
+    const from = try hostNamed(host_a);
+    const was = fiber.setHost(from);
+    var spawned: Spawned = .{};
+    var group = Group.init(testing.allocator);
+    defer group.deinit();
+    try group.spawn(.{}, Spawned.run, .{&spawned});
+    _ = fiber.setHost(was);
+    for (group.wait()) |r| try r;
+    try testing.expectEqual(from, spawned.host);
+    try testing.expectEqual(was, fiber.currentFiber().host);
+}

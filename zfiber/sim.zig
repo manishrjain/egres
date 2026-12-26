@@ -208,8 +208,10 @@ pub const Sim = struct {
             // Says where memory comes from, not what the op does.
             std.mem.Allocator => return,
             xev.TCP => return self.recordValue(v.fd),
-            // One host: an address is its port.
-            std.Io.net.IpAddress => return self.recordValue(v.getPort()),
+            std.Io.net.IpAddress => {
+                self.recordValue(_simnet.hostOf(v));
+                return self.recordValue(v.getPort());
+            },
             else => {},
         }
         switch (@typeInfo(T)) {

@@ -14,9 +14,20 @@
 //! from the network's own PRNG, as the disk's ops do: a socket op stays
 //! a yield point, and a run of one seed replays the same durations.
 //!
-//! One host: an address is its port. Nothing is lost, cut or delayed
-//! beyond that. One worker runs every fiber under a sim, so nothing in
-//! here locks.
+//! A machine is its IPv4 address (`Host`): a listener is on the machine
+//! its address names, a connect comes from the machine its fiber is on
+//! (`Fiber.host`). The link from one machine to another can be cut
+//! (`cut`), one direction at a time, as a partition or a machine
+//! without power does: what is sent stays in flight, so the far end
+//! reads nothing, not even the close, and a connect times out. A
+//! connection across it is not ended: `heal` delivers what was in
+//! flight, and until then only the code above, with its own timeouts,
+//! gives up on it. A link can be slow (`delay`): what is sent arrives
+//! that much later, in order. And the connections between two machines
+//! can be reset (`reset`), as a middlebox that lost its state does it:
+//! both ends fail, what was in flight is lost. Nothing is lost,
+//! reordered or delayed beyond that.
+//! One worker runs every fiber under a sim, so nothing in here locks.
 
 const std = @import("std");
 const xev = @import("xev");
@@ -38,6 +49,26 @@ pub const window: usize = 64 << 10;
 /// Where a listen on port 0 starts looking for a port.
 const first_port: u16 = 49152;
 
+/// A machine: its IPv4 address as a number, 10.0.0.2 is 0x0a000002.
+/// 0 is a fiber that was put on none, a test's own.
+pub const Host = u32;
+
+/// The machine `addr` is on. An IPv6 address is folded to a number of
+/// its own; no simulation has listened on one yet.
+pub fn hostOf(addr: std.Io.net.IpAddress) Host {
+    return switch (addr) {
+        .ip4 => |ip4| std.mem.readInt(u32, &ip4.bytes, .big),
+        .ip6 => |ip6| @truncate(std.hash.Wyhash.hash(0, &ip6.bytes)),
+    };
+}
+
+/// How long a connect across a cut link waits for the link before it
+/// fails with `TimedOut`, and how often it looks. The kernel's SYN
+/// retries take minutes; nothing above has a connect deadline of its
+/// own yet, so the simulation's is short.
+const connect_timeout_ms: u64 = 1000;
+const connect_poll_ms: u64 = 100;
+
 pub const SimNet = struct {
     alloc: Allocator,
     /// The durations. Its own, apart from the scheduler's and the
@@ -49,8 +80,23 @@ pub const SimNet = struct {
     ends: std.ArrayList(?*End) = .empty,
     /// The next port a listen on port 0 tries.
     next_port: u16 = first_port,
+    /// The links that are cut, each one direction.
+    cuts: std.ArrayList(Cut) = .empty,
+    /// The links that are slow, each one direction.
+    delays: std.ArrayList(Delay) = .empty,
+
+    /// Nothing sent from `from` arrives at `to`.
+    const Cut = struct { from: Host, to: Host };
+
+    /// What `from` sends arrives at `to` `ms` later.
+    const Delay = struct { from: Host, to: Host, ms: u64 };
+
+    /// The last `len` bytes of an inbox that are still on a slow
+    /// link, until `at_ms` of the run.
+    const Due = struct { at_ms: u64, len: usize };
 
     const Listener = struct {
+        host: Host,
         port: u16,
         /// The server ends of connects not accepted yet, oldest first.
         /// They have no fd until the accept.
@@ -64,10 +110,19 @@ pub const SimNet = struct {
     };
 
     const End = struct {
+        /// The machine this end is on, and the one its peer is on, kept
+        /// here since the peer may be gone.
+        host: Host,
+        remote: Host,
         /// The other end; null once either end closed.
         peer: ?*End = null,
         /// What the peer wrote and this end has not read yet.
         inbox: std.ArrayList(u8) = .empty,
+        /// The tail of `inbox` that has not arrived yet, in the order
+        /// it was written: a slow link's bytes (`delay`).
+        due: std.ArrayList(Due) = .empty,
+        /// The connection was reset (`reset`): reads and writes fail.
+        reset: bool = false,
         /// No more bytes will arrive: the peer closed or shut down its
         /// sending side, or this end shut down its receiving side.
         ended: bool = false,
@@ -101,6 +156,129 @@ pub const SimNet = struct {
         self.listeners.deinit(self.alloc);
         for (self.ends.items) |slot| if (slot) |end| self.destroyEnd(end);
         self.ends.deinit(self.alloc);
+        self.cuts.deinit(self.alloc);
+        self.delays.deinit(self.alloc);
+    }
+
+    // ───────────────────────── links ─────────────────────────
+
+    /// Cuts the link from `from` to `to`: what `from` sends from now
+    /// on, and what it sent that `to` has not read yet, stays in
+    /// flight. A partition of two machines is a cut each way.
+    pub fn cut(self: *SimNet, from: Host, to: Host) !void {
+        if (from == to or self.isCut(from, to)) return;
+        try self.cuts.append(self.alloc, .{ .from = from, .to = to });
+    }
+
+    /// The link from `from` to `to` works again, and what was in
+    /// flight on it arrives.
+    pub fn heal(self: *SimNet, from: Host, to: Host) void {
+        for (self.cuts.items, 0..) |c, i| {
+            if (c.from != from or c.to != to) continue;
+            _ = self.cuts.swapRemove(i);
+            break;
+        } else return;
+
+        for (self.ends.items) |slot| {
+            const end = slot orelse continue;
+            if (end.host == to and end.remote == from) wake(&end.reader);
+        }
+    }
+
+    /// Every link works again.
+    pub fn healAll(self: *SimNet) void {
+        while (self.cuts.items.len > 0) {
+            const last = self.cuts.items[self.cuts.items.len - 1];
+            self.heal(last.from, last.to);
+        }
+    }
+
+    /// Whether what `from` sends is kept from `to`. A machine always
+    /// reaches itself.
+    pub fn isCut(self: *const SimNet, from: Host, to: Host) bool {
+        if (from == to) return false;
+        for (self.cuts.items) |c| {
+            if (c.from == from and c.to == to) return true;
+        }
+        return false;
+    }
+
+    /// Whether what the peer of `end` sends arrives at it.
+    fn arrives(self: *const SimNet, end: *const End) bool {
+        return !self.isCut(end.remote, end.host);
+    }
+
+    /// What `from` sends from now on arrives at `to` `ms` later than
+    /// it would, in the order it was sent. 0 makes the link as fast as
+    /// it was; what is already on its way keeps its time.
+    pub fn delay(self: *SimNet, from: Host, to: Host, ms: u64) !void {
+        for (self.delays.items, 0..) |*d, i| {
+            if (d.from != from or d.to != to) continue;
+            if (ms == 0) _ = self.delays.swapRemove(i) else d.ms = ms;
+            return;
+        }
+        if (ms == 0 or from == to) return;
+
+        try self.delays.append(self.alloc, .{
+            .from = from,
+            .to = to,
+            .ms = ms,
+        });
+    }
+
+    /// Every link is as fast as it was.
+    pub fn undelayAll(self: *SimNet) void {
+        self.delays.clearRetainingCapacity();
+    }
+
+    fn delayOf(self: *const SimNet, from: Host, to: Host) u64 {
+        for (self.delays.items) |d| {
+            if (d.from == from and d.to == to) return d.ms;
+        }
+        return 0;
+    }
+
+    /// Every connection between `a` and `b` is reset, as when a
+    /// middlebox between them drops its state: each end's reads fail
+    /// with `ConnectionResetByPeer` and its writes with `BrokenPipe`,
+    /// and what either had sent and the other not read is lost. A
+    /// connect made after it is a new connection.
+    pub fn reset(self: *SimNet, a: Host, b: Host) void {
+        for (self.ends.items) |slot| {
+            const end = slot orelse continue;
+            const between = (end.host == a and end.remote == b) or
+                (end.host == b and end.remote == a);
+            if (!between or end.closed) continue;
+            if (end.peer) |peer| resetEnd(peer);
+            resetEnd(end);
+            detach(end);
+        }
+    }
+
+    fn resetEnd(end: *End) void {
+        end.reset = true;
+        end.ended = true;
+        end.inbox.clearRetainingCapacity();
+        end.due.clearRetainingCapacity();
+        wake(&end.reader);
+        wake(&end.writer);
+    }
+
+    fn nowMs() u64 {
+        return _rt.runtime().simState().?.elapsedMs();
+    }
+
+    /// How many bytes of `end`'s inbox have arrived, after moving
+    /// what was due by now out of `due`.
+    fn arrived(end: *End) usize {
+        const now = nowMs();
+        var late: usize = 0;
+        var came: usize = 0;
+        for (end.due.items) |seg| {
+            if (late == 0 and seg.at_ms <= now) came += 1 else late += seg.len;
+        }
+        end.due.replaceRangeAssumeCapacity(0, came, &.{});
+        return end.inbox.items.len - late;
     }
 
     /// Run one op against the network, after its wait. An error carries
@@ -148,17 +326,18 @@ pub const SimNet = struct {
 
     fn listen(self: *SimNet, op: Op.Listen) !Server {
         var addr = op.addr.inner;
+        const host = hostOf(addr);
         var port = addr.getPort();
         if (port == 0) {
-            port = self.freePort();
-        } else if (self.listenerOn(port) != null) {
+            port = self.freePort(host);
+        } else if (self.listenerOn(host, port) != null) {
             return error.AddressInUse;
         }
         addr.setPort(port);
 
         const fd = try freeSlot(Listener, self.alloc, &self.listeners);
         const l = try self.alloc.create(Listener);
-        l.* = .{ .port = port };
+        l.* = .{ .host = host, .port = port };
         self.listeners.items[fd] = l;
         return .{ .tcp = xev.TCP.initFd(@intCast(fd)), .bound_addr = addr };
     }
@@ -206,22 +385,22 @@ pub const SimNet = struct {
         return if (l.closed) null else l;
     }
 
-    fn listenerOn(self: *SimNet, port: u16) ?*Listener {
+    fn listenerOn(self: *SimNet, host: Host, port: u16) ?*Listener {
         for (self.listeners.items) |slot| {
             const l = slot orelse continue;
-            if (!l.closed and l.port == port) return l;
+            if (!l.closed and l.host == host and l.port == port) return l;
         }
         return null;
     }
 
-    fn freePort(self: *SimNet) u16 {
+    fn freePort(self: *SimNet, host: Host) u16 {
         while (true) {
             const port = self.next_port;
             self.next_port = if (port == std.math.maxInt(u16))
                 first_port
             else
                 port + 1;
-            if (self.listenerOn(port) == null) return port;
+            if (self.listenerOn(host, port) == null) return port;
         }
     }
 
@@ -238,15 +417,26 @@ pub const SimNet = struct {
     // ───────────────────────── connections ─────────────────────────
 
     fn connect(self: *SimNet, addr: _net.IpAddress) !Stream {
-        const l = self.listenerOn(addr.inner.getPort()) orelse
+        const from = _rt.currentFiber().host;
+        const to = hostOf(addr.inner);
+        // The handshake needs both directions, and a cut one hides a
+        // refusal as well.
+        var waited_ms: u64 = 0;
+        while (self.isCut(from, to) or self.isCut(to, from)) {
+            if (waited_ms >= connect_timeout_ms) return error.TimedOut;
+            _dl.sleepMs(connect_poll_ms);
+            waited_ms += connect_poll_ms;
+        }
+
+        const l = self.listenerOn(to, addr.inner.getPort()) orelse
             return error.ConnectionRefused;
         const fd = try freeSlot(End, self.alloc, &self.ends);
         const client = try self.alloc.create(End);
         errdefer self.alloc.destroy(client);
         const server = try self.alloc.create(End);
         errdefer self.alloc.destroy(server);
-        client.* = .{ .peer = server };
-        server.* = .{ .peer = client };
+        client.* = .{ .host = from, .remote = to, .peer = server };
+        server.* = .{ .host = to, .remote = from, .peer = client };
 
         try l.pending.append(self.alloc, server);
         self.ends.items[fd] = client;
@@ -261,18 +451,32 @@ pub const SimNet = struct {
         end.parked += 1;
         defer self.unpark(fd, end);
 
-        while (end.inbox.items.len == 0) {
+        // Across a cut link neither the bytes nor the peer's close
+        // have arrived; its own shutdown of this side needs no link.
+        var ready: usize = 0;
+        while (true) {
             if (end.closed) return error.Unexpected;
-            if (end.ended) return error.EOF;
+            if (end.reset) return error.ConnectionResetByPeer;
+            if (end.recv_shut) return error.EOF;
+            if (self.arrives(end)) {
+                ready = arrived(end);
+                if (ready > 0) break;
+                // On a slow link: nothing wakes a reader for bytes
+                // that only time brings.
+                if (end.due.items.len > 0) {
+                    _dl.sleepMs(end.due.items[0].at_ms -| nowMs());
+                    continue;
+                }
+                if (end.ended) return error.EOF;
+            }
             std.debug.assert(end.reader == null);
 
             end.reader = _rt.currentFiber();
             _rt.park();
             end.reader = null;
         }
-        if (end.closed) return error.Unexpected;
 
-        const n = self.some(@min(op.buf.len, end.inbox.items.len));
+        const n = self.some(@min(op.buf.len, ready));
         @memcpy(op.buf[0..n], end.inbox.items[0..n]);
         end.inbox.replaceRangeAssumeCapacity(0, n, &.{});
         // Room again for a writer the window held.
@@ -288,14 +492,19 @@ pub const SimNet = struct {
         defer self.unpark(fd, end);
         while (true) {
             if (end.closed) return error.Unexpected;
-            if (end.send_shut) return error.BrokenPipe;
-            const peer = end.peer orelse return error.BrokenPipe;
+            if (end.reset or end.send_shut) return error.BrokenPipe;
+            const peer = end.peer orelse {
+                // The peer's reset has not arrived either: the bytes
+                // are taken, and go nowhere.
+                if (!self.arrives(end)) return op.data.len;
+                return error.BrokenPipe;
+            };
             if (peer.recv_shut) return op.data.len;
 
             const room = window -| peer.inbox.items.len;
             if (room > 0) {
                 const n = self.some(@min(op.data.len, room));
-                try peer.inbox.appendSlice(self.alloc, op.data[0..n]);
+                try self.send(end, peer, op.data[0..n]);
                 wake(&peer.reader);
                 return n;
             }
@@ -304,6 +513,29 @@ pub const SimNet = struct {
             _rt.park();
             end.writer = null;
         }
+    }
+
+    /// `data` from `end` into `peer`'s inbox, due later when the link
+    /// between them is slow, and never before what was sent ahead
+    /// of it.
+    fn send(self: *SimNet, end: *End, peer: *End, data: []const u8) !void {
+        const ms = self.delayOf(end.host, peer.host);
+        const due = &peer.due;
+        if (ms > 0 or due.items.len > 0) {
+            var at_ms = nowMs() + ms;
+            if (due.items.len > 0) {
+                const last = &due.items[due.items.len - 1];
+                at_ms = @max(at_ms, last.at_ms);
+                if (last.at_ms == at_ms) {
+                    last.len += data.len;
+                    return peer.inbox.appendSlice(self.alloc, data);
+                }
+            }
+            try due.append(self.alloc, .{ .at_ms = at_ms, .len = data.len });
+            errdefer _ = due.pop();
+            return peer.inbox.appendSlice(self.alloc, data);
+        }
+        try peer.inbox.appendSlice(self.alloc, data);
     }
 
     /// How many of the `n` bytes a read or a write could move it does
@@ -330,6 +562,7 @@ pub const SimNet = struct {
             end.recv_shut = true;
             end.ended = true;
             end.inbox.clearRetainingCapacity();
+            end.due.clearRetainingCapacity();
             wake(&end.reader);
             // Its bytes go nowhere now, so nothing holds it back.
             if (end.peer) |peer| wake(&peer.writer);
@@ -381,6 +614,7 @@ pub const SimNet = struct {
 
     fn destroyEnd(self: *SimNet, end: *End) void {
         end.inbox.deinit(self.alloc);
+        end.due.deinit(self.alloc);
         self.alloc.destroy(end);
     }
 

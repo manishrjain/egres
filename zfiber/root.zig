@@ -39,6 +39,7 @@ pub const simdisk = @import("simdisk.zig");
 pub const simDisk = _rt.simDisk;
 pub const simnet = @import("simnet.zig");
 pub const simNet = _rt.simNet;
+pub const setHost = _rt.setHost;
 pub const Deadlines = _rt.Deadlines;
 pub const Timeout = _rt.Timeout;
 pub const Stats = _rt.Stats;

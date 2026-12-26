@@ -395,6 +395,11 @@ pub const Fiber = struct {
     /// in the simulation's dispatch trace, where a pointer would differ
     /// between two runs of one seed.
     seq: u64,
+    /// The simulated machine the fiber runs on, as `simnet.Host` names
+    /// it: where its connects come from, so a link between two machines
+    /// can be cut. A spawn copies the spawner's (`setHost`). 0 outside a
+    /// simulated cluster, and there for a fiber of no machine.
+    host: u32 = 0,
 
     /// This fiber's OWN deadline timeout (see `Timeout`). Reused across every
     /// timed op — `sleepMs`, watermark timed waits, and future timed I/O. Lives

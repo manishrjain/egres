@@ -1655,6 +1655,7 @@ fn spawn_(
     // outlives it and its records go there; a detached fiber has no
     // such bound and records nothing.
     if (currentFiberOrNull()) |parent| {
+        f.host = parent.host;
         f.ctx.class = parent.ctx.class;
         f.ctx.cache = parent.ctx.cache;
         f.ctx.tenant = parent.ctx.tenant;
@@ -1870,6 +1871,16 @@ pub fn simDisk() ?*_simdisk.SimDisk {
 pub fn simNet() ?*_simnet.SimNet {
     const sim = runtime().simState() orelse return null;
     return &sim.net;
+}
+
+/// Puts the current fiber, and every fiber it spawns from here on, on
+/// the simulated machine `host` (`Fiber.host`). Returns the machine it
+/// was on, for the caller that only visits.
+pub fn setHost(host: u32) u32 {
+    const f = currentFiber();
+    const was = f.host;
+    f.host = host;
+    return was;
 }
 
 /// The current worker's randomness: OS-seeded in production, seeded
