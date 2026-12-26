@@ -564,7 +564,9 @@ pub const ConnState = struct {
 
             const body = self.frame;
             const is_ext_msg = switch (tag) {
-                .parse, .bind, .execute, .describe, .close, .flush => true,
+                .parse, .bind, .execute, .describe, .close => true,
+                // Not Flush: a client that sent one instead of a Sync
+                // is waiting for the error itself.
                 else => false,
             };
             if (self.ext_failed and is_ext_msg) continue;
