@@ -35,6 +35,13 @@ pub const Transport = struct {
         ctx: *anyopaque,
         on_message_p0: _serial.Serial.OnMessageFn,
         on_message_p1: _serial.Serial.OnMessageFn,
+        /// Whether the node with this id was removed from the cluster,
+        /// by what is committed here. Its connections are refused, and
+        /// it is told why (`Purpose.removed`). Null: no node ever is.
+        is_removed: ?*const fn (ctx: *anyopaque, node_id: u64) bool = null,
+        /// A node of the cluster refused this one as removed. Null:
+        /// the dial goes on.
+        on_removed: ?*const fn (ctx: *anyopaque) void = null,
     };
 
     const PeerSlot = struct {
@@ -351,12 +358,37 @@ pub const Transport = struct {
             self.cfg.self_id, hs.node_id, @tagName(hs.priority), @tagName(hs.purpose),
         });
 
+        // Only an answer says so.
+        if (hs.purpose == .removed) {
+            conn.close();
+            return;
+        }
+
         if (hs.cluster_id != self.cfg.cluster_id) {
             log.warn("node {d}: rejected inbound from node {d}: cluster mismatch (got {d}, want {d})", .{
                 self.cfg.self_id, hs.node_id, hs.cluster_id, self.cfg.cluster_id,
             });
             conn.close();
             return;
+        }
+
+        // No member dials a node that was removed, so it hears of it
+        // here, when it dials one: an entry is sent to members only,
+        // the one that removes it and its commit often not to it.
+        if (self.cfg.is_removed) |is_removed| {
+            if (is_removed(self.cfg.ctx, hs.node_id)) {
+                utils.logEvery(.info, 10, "node {d}: refused node {d}," ++
+                    " which was removed", .{ self.cfg.self_id, hs.node_id });
+                sendHandshake(
+                    conn,
+                    self.cfg.cluster_id,
+                    self.cfg.self_id,
+                    hs.priority,
+                    .removed,
+                ) catch {};
+                conn.close();
+                return;
+            }
         }
 
         sendHandshake(conn, self.cfg.cluster_id, self.cfg.self_id, hs.priority, hs.purpose) catch {
@@ -507,6 +539,19 @@ pub const Transport = struct {
                 continue;
             }
 
+            // This node was removed, by what the peer has committed.
+            // The node stops: no member sends it anything again.
+            if (hs.purpose == .removed) {
+                conn.close();
+                if (self.cfg.on_removed) |on_removed| {
+                    on_removed(self.cfg.ctx);
+                    return;
+                }
+                fiber.sleepMs(backoff_ms);
+                backoff_ms = @min(backoff_ms * 2, 5000);
+                continue;
+            }
+
             // The address is another node's now: this peer moved, or
             // was removed and its address given away.
             if (hs.node_id != peer_id) {
@@ -576,6 +621,19 @@ pub const Transport = struct {
                 var peer_it = self.peers.iterator();
                 while (peer_it.next()) |kv| {
                     const slot = kv.value_ptr.*;
+                    // A node whose removal committed after its
+                    // connection was taken has no slot of a peer, and
+                    // nothing else ends what it dialed: it dials
+                    // again, and is refused (`handleInbound`).
+                    if (self.cfg.is_removed) |is_removed| {
+                        if (is_removed(self.cfg.ctx, kv.key_ptr.*)) {
+                            for (&slot.conn) |*c| {
+                                if (c.*) |s| s.closeConn();
+                                c.* = null;
+                            }
+                            continue;
+                        }
+                    }
                     // Check dial loop health. A peer that only dials
                     // in, as one that was removed still does, has no
                     // address to dial.
@@ -673,7 +731,11 @@ pub const Transport = struct {
         s.deinit();
     }
 
-    pub const Purpose = enum(u8) { permanent = 0, join = 1 };
+    /// What a connection is for, in the dialer's handshake. In the
+    /// answer, `removed`: the dialer's id is one this node knows was
+    /// removed from the cluster, and the connection ends there. An id
+    /// is never used again, so that holds for good.
+    pub const Purpose = enum(u8) { permanent = 0, join = 1, removed = 2 };
 
     pub const Handshake = struct {
         cluster_id: u64,
@@ -737,6 +799,7 @@ pub const Transport = struct {
         const purpose: Purpose = switch (buf[17]) {
             0 => .permanent,
             1 => .join,
+            2 => .removed,
             else => return error.InvalidHandshake,
         };
         return .{
