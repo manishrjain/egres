@@ -326,6 +326,10 @@ pub const Node = struct {
     leader_id: ?NodeId,
     pending_conf_change: bool,
     quorum_size: usize,
+    /// Stamps the entries this node appends as leader. Raised past the
+    /// log's last entry at every election won (`becomeLeader`), so a
+    /// leader's timestamps go on from those of the leaders before it.
+    hlc: utils.hlc.Clock = .{},
 
     votes_received: std.AutoHashMap(NodeId, void),
     prevotes_received: std.AutoHashMap(NodeId, void),
@@ -473,7 +477,7 @@ pub const Node = struct {
 
         // Seed the HLC clock with the current wall-clock second so peek()
         // returns a sensible value even before the first `next()` call.
-        utils.hlc.g().seed(.{ .seconds = coarseSeconds(), .logical = 0 });
+        node.hlc.seed(.{ .seconds = coarseSeconds(), .logical = 0 });
 
         // Restore persisted state from WAL if present.
         if (node.log.lastIndex() > 0) {
@@ -488,7 +492,7 @@ pub const Node = struct {
             // past every previously-committed one.
             const seed_ts = node.log.lastTimestamp();
             if (seed_ts != 0) {
-                utils.hlc.g().seed(utils.hlc.HLC.fromU64(seed_ts));
+                node.hlc.seed(utils.hlc.HLC.fromU64(seed_ts));
             }
         }
 
@@ -1191,6 +1195,10 @@ pub const Node = struct {
             kv.value_ptr.last_index = 0;
         }
 
+        // The entries appended while this node followed were stamped by
+        // other leaders' clocks: this term's go on from the last.
+        self.hlc.seed(utils.hlc.HLC.fromU64(self.log.lastTimestamp()));
+
         // The term's first entry, queued for the loop to append. On
         // bootstrap it is the self-add conf change, so joiners learn
         // our address from the log; after that an empty entry, as the
@@ -1807,7 +1815,7 @@ pub const Node = struct {
             // Assign the HLC inside this critical section so log order matches
             // timestamp order — the invariant that makes applied_timestamp a
             // safe bound for consistent follower reads.
-            const ts = utils.hlc.g().next().asU64();
+            const ts = self.hlc.next().asU64();
             const data = try zen.marshalRoot(self.allocator, zen.LogEntryStruct{
                 .index = index,
                 .term = self.current_term,
@@ -2824,7 +2832,7 @@ pub const Node = struct {
         try writer.set(.{
             .index = new_index,
             .term = self.current_term,
-            .timestamp = utils.hlc.g().next().asU64(),
+            .timestamp = self.hlc.next().asU64(),
             .data = data,
             .entry_type = zen.EntryTypeEnum.data,
             .conf_change = zen.NullOffset,

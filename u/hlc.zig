@@ -93,13 +93,6 @@ pub const Clock = struct {
     }
 };
 
-// Global singleton — mirrors the `vfs.g()` / `metrics.g()` pattern.
-var g_clock: Clock = .{};
-
-pub fn g() *Clock {
-    return &g_clock;
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
