@@ -61,6 +61,12 @@ pub const Transport = struct {
         }
     };
 
+    const Pending = struct {
+        conn: fiber.net.Stream,
+        /// Null: no limit, a join that waits for its commit.
+        since_ms: ?i64,
+    };
+
     allocator: Allocator,
     cfg: Config,
     listen_addr: fiber.net.IpAddress,
@@ -68,6 +74,14 @@ pub const Transport = struct {
     peers: std.AutoHashMap(u64, *PeerSlot),
     group: fiber.Group(void),
     slots_made: u64 = 0,
+    /// The connections that are in no slot, under `mu`, by the order
+    /// they were made in: one whose handshake is still to be read,
+    /// and one a node joins through. `deinit` ends them from here,
+    /// and `livenessLoop` a handshake the other side leaves
+    /// unanswered. A read has no limit of its own, and a peer that
+    /// is cut off in the middle never answers.
+    pending: std.AutoArrayHashMapUnmanaged(u64, Pending) = .empty,
+    pending_made: u64 = 0,
     listener: ?fiber.net.Server,
     shutting_down: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
@@ -105,6 +119,13 @@ pub const Transport = struct {
                 }
             }
         }
+        // Their readers wake, close them and leave (`greeted`).
+        {
+            self.mu.lock(@src());
+            defer self.mu.unlock();
+            for (self.pending.values()) |held|
+                held.conn.shutdown(.both) catch {};
+        }
         log.debug("Transport close Conns are done {d}", .{num_closed});
 
         // Wake the accept loop: it is parked in `accept`, and nothing
@@ -132,6 +153,7 @@ pub const Transport = struct {
             slot_ptr.*.deinit(self.allocator);
         }
         self.peers.deinit();
+        self.pending.deinit(self.allocator);
         self.mu.deinit();
     }
 
@@ -316,8 +338,9 @@ pub const Transport = struct {
         log.debug("handleInbound for Transport", .{});
         defer log.debug("handleInbound DONE", .{});
 
-        const hs = recvHandshake(conn) catch |err| {
-            log.warn(
+        const hs = self.greeted(conn) catch |err| {
+            // `deinit` ended it.
+            if (!self.shutting_down.load(.acquire)) log.warn(
                 "node {d}: inbound handshake failed. err: {}",
                 .{ self.cfg.self_id, err },
             );
@@ -351,11 +374,18 @@ pub const Transport = struct {
         if (hs.purpose == .join) {
             // Temporary join connection — handle inline, don't install.
             defer s.deinit();
+
+            const nth = self.hold(conn, null) catch return;
+            defer self.release(nth);
+
             const on_message = self.cfg.on_message_p0;
             log.info("node {d}: join conn from node {d}", .{ self.cfg.self_id, hs.node_id });
             // Read and handle the single join request message.
             const msg = s.recvOne() catch |err| {
-                log.err("node {d}: join recvOne failed: {s}", .{ self.cfg.self_id, @errorName(err) });
+                if (!self.shutting_down.load(.acquire)) log.err(
+                    "node {d}: join recvOne failed: {s}",
+                    .{ self.cfg.self_id, @errorName(err) },
+                );
                 return;
             };
             defer if (msg.payload.len > 0) self.allocator.free(msg.payload);
@@ -458,8 +488,10 @@ pub const Transport = struct {
                 continue;
             };
 
-            const hs = recvHandshake(conn) catch {
+            const hs = self.greeted(conn) catch {
                 conn.close();
+                if (self.shutting_down.load(.acquire)) return;
+
                 fiber.sleepMs(backoff_ms);
                 backoff_ms = @min(backoff_ms * 2, 5000);
                 continue;
@@ -531,6 +563,16 @@ pub const Transport = struct {
                 defer self.mu.unlock();
 
                 const now = utils.coarseMs();
+                for (self.pending.values()) |held| {
+                    const since_ms = held.since_ms orelse continue;
+                    if (now - since_ms <= dead_threshold_ms) continue;
+
+                    utils.logEvery(.warn, 10, "node {d}: no handshake" ++
+                        " in {d}ms; closing", .{
+                        self.cfg.self_id, now - since_ms,
+                    });
+                    held.conn.shutdown(.both) catch {};
+                }
                 var peer_it = self.peers.iterator();
                 while (peer_it.next()) |kv| {
                     const slot = kv.value_ptr.*;
@@ -647,6 +689,36 @@ pub const Transport = struct {
         buf[16] = @backingInt(priority);
         buf[17] = @backingInt(purpose);
         conn.writeAll(&buf) catch return error.HandshakeFailed;
+    }
+
+    /// The other side's handshake on `conn`, read where `deinit` and
+    /// `livenessLoop` can end the wait. The caller closes `conn`.
+    fn greeted(self: *Transport, conn: fiber.net.Stream) !Handshake {
+        const nth = try self.hold(conn, utils.coarseMs());
+        defer self.release(nth);
+        return recvHandshake(conn);
+    }
+
+    /// `conn` is among `pending` until `release`, which comes
+    /// before the caller closes it.
+    fn hold(self: *Transport, conn: fiber.net.Stream, since_ms: ?i64) !u64 {
+        self.mu.lock(@src());
+        defer self.mu.unlock();
+        // `deinit` has been through the ones it found.
+        if (self.shutting_down.load(.acquire)) return error.HandshakeFailed;
+
+        self.pending_made += 1;
+        try self.pending.put(self.allocator, self.pending_made, .{
+            .conn = conn,
+            .since_ms = since_ms,
+        });
+        return self.pending_made;
+    }
+
+    fn release(self: *Transport, nth: u64) void {
+        self.mu.lock(@src());
+        defer self.mu.unlock();
+        _ = self.pending.swapRemove(nth);
     }
 
     pub fn recvHandshake(conn: fiber.net.Stream) !Handshake {
