@@ -10,28 +10,18 @@ const Serial = _serial.Serial;
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.transport);
 
-const builtin = @import("builtin");
-
 const handshake_size: usize = 18;
 
+/// Raft's policy for a peer that went silent, on top of the NODELAY
+/// `fiber.net` sets on every stream: probes after 5 s idle, one a
+/// second, three unanswered end the connection, so about 8 s.
 fn configureSocket(conn: fiber.net.Stream) void {
-    // NODELAY is applied at socket creation by fiber.net. Here we add raft's
-    // aggressive keepalive policy (peer-death detection) on top.
     conn.setKeepAlive(true) catch {};
-
-    // Set keepalive parameters: 5s idle, 1s interval, 3 probes → ~8s detection.
-    const os_tag = comptime builtin.os.tag;
-    if (os_tag == .windows) return;
-
-    const is_macos = os_tag == .macos;
-    const TCP = if (is_macos) std.c.TCP else std.os.linux.TCP;
-    const IDLE = if (is_macos) TCP.KEEPALIVE else TCP.KEEPIDLE;
-
-    const fd = conn.handle();
-    const tcp_proto = std.posix.IPPROTO.TCP;
-    std.posix.setsockopt(fd, tcp_proto, IDLE, &std.mem.toBytes(@as(c_int, 5))) catch {};
-    std.posix.setsockopt(fd, tcp_proto, TCP.KEEPINTVL, &std.mem.toBytes(@as(c_int, 1))) catch {};
-    std.posix.setsockopt(fd, tcp_proto, TCP.KEEPCNT, &std.mem.toBytes(@as(c_int, 3))) catch {};
+    conn.setKeepAliveProbes(.{
+        .idle_s = 5,
+        .interval_s = 1,
+        .count = 3,
+    }) catch {};
 }
 
 /// Transport holds 2 TCP connections per peer (P0 and P1) using simple serial framing.
@@ -472,11 +462,7 @@ pub const Transport = struct {
     fn livenessLoop(self: *Transport) void {
         defer log.debug("exiting liveness loop", .{});
 
-        var to_probe = std.ArrayList(*Serial).empty;
-        defer to_probe.deinit(self.allocator);
-
         while (!self.shutting_down.load(.acquire)) {
-            to_probe.clearRetainingCapacity();
             fiber.sleepMs(1000);
             if (self.shutting_down.load(.acquire)) {
                 return;
@@ -503,16 +489,10 @@ pub const Transport = struct {
                             s.closeConn();
                             c.* = null;
                         } else if (elapsed > probe_interval_ms) {
-                            to_probe.append(self.allocator, s) catch {};
+                            s.queueMsg(_serial.msg_type_ping, null);
                         }
                     }
                 }
-            }
-
-            for (to_probe.items) |s| {
-                s.send(_serial.msg_type_ping, &.{}) catch |err| {
-                    log.err("liveness: ping failed: {s}", .{@errorName(err)});
-                };
             }
         }
     }

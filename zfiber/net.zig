@@ -460,6 +460,41 @@ pub const Stream = struct {
         try posix.setsockopt(self.tcp.fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, &std.mem.toBytes(@as(c_int, if (on) 1 else 0)));
     }
 
+    /// When a silent peer is given up on, once keepalive is on: the
+    /// first probe after `idle_s` seconds with nothing received, one
+    /// every `interval_s` after it, and the connection is ended at
+    /// `count` unanswered.
+    pub const KeepAliveProbes = struct {
+        idle_s: c_int,
+        interval_s: c_int,
+        count: c_int,
+    };
+
+    pub fn setKeepAliveProbes(self: Stream, probes: KeepAliveProbes) !void {
+        if (_rt.isSim()) return;
+        const os_tag = comptime builtin.os.tag;
+        if (os_tag == .windows) return;
+
+        const is_macos = os_tag == .macos;
+        const TCP = if (is_macos) std.c.TCP else std.os.linux.TCP;
+        const IDLE = if (is_macos) TCP.KEEPALIVE else TCP.KEEPIDLE;
+        const proto = posix.IPPROTO.TCP;
+        const fd = self.tcp.fd;
+        try posix.setsockopt(fd, proto, IDLE, &std.mem.toBytes(probes.idle_s));
+        try posix.setsockopt(
+            fd,
+            proto,
+            TCP.KEEPINTVL,
+            &std.mem.toBytes(probes.interval_s),
+        );
+        try posix.setsockopt(
+            fd,
+            proto,
+            TCP.KEEPCNT,
+            &std.mem.toBytes(probes.count),
+        );
+    }
+
     /// Buffered reader exposing a `std.Io.Reader` via `.interface`.
     pub fn reader(self: Stream, buffer: []u8) Reader {
         return Reader.init(self, buffer);

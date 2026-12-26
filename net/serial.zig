@@ -22,8 +22,9 @@ pub const OutboundMsg = struct {
     message_type: u16,
     /// Refcounted payload. The queue holds one ref; writerLoop decrRefs
     /// after sending. Multiple peers can share the same RefValue via
-    /// `incrRef` so fan-out sends avoid memcpy.
-    value: *utils.RefValue,
+    /// `incrRef` so fan-out sends avoid memcpy. Null for a message
+    /// that is its type alone, a ping or a pong.
+    value: ?*utils.RefValue,
 };
 
 pub const Serial = struct {
@@ -73,7 +74,7 @@ pub const Serial = struct {
     pub fn closeConn(self: *Serial) void {
         self.outbound.close(.graceful);
         while (self.outbound.tryReceive()) |msg| {
-            msg.value.decrRef();
+            if (msg.value) |value| value.decrRef();
         } else |_| {}
 
         if (!self.closed) {
@@ -82,16 +83,39 @@ pub const Serial = struct {
         }
     }
 
-    /// Queue an outbound message. Non-blocking; drops on full channel.
-    /// Borrows `value` — `incrRef`s on successful enqueue (the writer fiber
-    /// decrRefs after sending). On drop or full channel, no incrRef happens
-    /// so the caller's refcount is unchanged. Caller retains its ref.
-    pub fn queueMsg(self: *Serial, message_type: u16, value: *utils.RefValue) void {
-        if (self.drop_messages.load(.acquire)) return;
-        _ = value.incrRef();
-        self.outbound.trySend(.{ .message_type = message_type, .value = value }) catch |err| {
-            log.err("queueMsg: channel full, dropping message: {s}", .{@errorName(err)});
-            value.decrRef();
+    /// Queue an outbound message: non-blocking, dropped when the queue
+    /// is full. `value` is borrowed: it is incrRef'd once queued, and
+    /// the writer loop decrRefs it after sending, so the caller keeps
+    /// its ref either way. Without one the message is its type alone,
+    /// a ping or a pong.
+    ///
+    /// Those are queued as well, since only the writer loop writes to
+    /// the socket: a reader that answered a ping itself would wait
+    /// behind a writer the peer's full window holds, stop reading, and
+    /// so hold the peer's writer in turn, for good. One that is dropped
+    /// leaves the peer hearing nothing, and it closes a connection
+    /// that is as good as dead.
+    pub fn queueMsg(
+        self: *Serial,
+        message_type: u16,
+        value: ?*utils.RefValue,
+    ) void {
+        // A ping or a pong goes all the same: `drop_messages` cuts the
+        // peer off, and the connection is to stay up under it.
+        if (value) |held| {
+            if (self.drop_messages.load(.acquire)) return;
+
+            _ = held.incrRef();
+        }
+        self.outbound.trySend(.{
+            .message_type = message_type,
+            .value = value,
+        }) catch |err| {
+            log.err(
+                "queueMsg: channel full, dropping message: {s}",
+                .{@errorName(err)},
+            );
+            if (value) |held| held.decrRef();
         };
     }
 
@@ -135,10 +159,7 @@ pub const Serial = struct {
         const payload = try self.allocator.alloc(u8, length);
         errdefer self.allocator.free(payload);
 
-        reader.readSliceAll(payload) catch {
-            self.allocator.free(payload);
-            return error.EndOfStream;
-        };
+        reader.readSliceAll(payload) catch return error.EndOfStream;
 
         return .{ .message_type = message_type, .payload = payload };
     }
@@ -176,9 +197,7 @@ pub const Serial = struct {
             self.last_recv_ms.store(utils.coarseMs(), .release);
             if (msg.message_type == msg_type_pong) continue; // liveness ack, nothing to do
             if (msg.message_type == msg_type_ping) {
-                self.send(msg_type_pong, &.{}) catch |err| {
-                    log.err("pong send failed: {s}", .{@errorName(err)});
-                };
+                self.queueMsg(msg_type_pong, null);
                 continue;
             }
 
@@ -191,8 +210,9 @@ pub const Serial = struct {
     fn writerLoop(self: *Serial) void {
         while (true) {
             const msg = self.outbound.receive() catch return;
-            defer msg.value.decrRef();
-            self.send(msg.message_type, msg.value.data) catch |err| {
+            defer if (msg.value) |value| value.decrRef();
+            const payload: String = if (msg.value) |value| value.data else &.{};
+            self.send(msg.message_type, payload) catch |err| {
                 log.err("writerLoop send failed: {s}", .{@errorName(err)});
                 return;
             };
