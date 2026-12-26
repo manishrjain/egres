@@ -597,11 +597,7 @@ fn bootstrap(allocator: std.mem.Allocator, argv: []const String) !void {
         exit(1);
     };
 
-    // The replicated storage engine, one node of it: opens the raft WAL
-    // (a new one gets its genesis entry, the default database), the
-    // raft node and the forest, and wires the apply state machine and
-    // the raft runtime between them.
-    const eng = try engine.Engine.open(allocator, .{
+    const node_opts: engine.Engine.OpenOptions = .{
         .wal_dir = wal_dir,
         .wal = .{
             .vfs = wal_vfs,
@@ -615,13 +611,53 @@ fn bootstrap(allocator: std.mem.Allocator, argv: []const String) !void {
             .cluster_id = raft_cfg.cluster_id,
             .listen_addr = raft_addr,
             .tick_interval_ms = raft_cfg.tick_ms,
+            .learner = seeds.len > 0,
         },
         .store = &store,
         .database = default_database,
         .zdb_cfg = live_zdb,
         .snapshot_cfg = live_snapshot,
         .runtime_cfg = live_runtime,
-    });
+    };
+    // A snapshot is loaded by a start, and only there. A node that
+    // takes the leader's, because its log fell behind what the leader
+    // still has or the store lost its files, stops and is opened
+    // again here, in the same process, on what its log names now.
+    while (true) {
+        const ended = try runNode(
+            allocator,
+            node_opts,
+            &args,
+            sql_addr,
+            listen.sql_backlog,
+        );
+        switch (ended) {
+            .stopped => return,
+            .failed => return error.NodeFailed,
+            .to_load => log.info(
+                "opening the node again to load the leader's snapshot",
+                .{},
+            ),
+        }
+    }
+}
+
+const Ended = enum { stopped, failed, to_load };
+
+/// One run of the node, from its log as it is to its stop: the
+/// engine and the front-ends over it are opened, run and closed.
+fn runNode(
+    allocator: std.mem.Allocator,
+    opts: engine.Engine.OpenOptions,
+    args: *const Args,
+    sql_addr: String,
+    sql_backlog: u31,
+) !Ended {
+    // The replicated storage engine, one node of it: opens the raft WAL
+    // (a new one gets its genesis entry, the default database), the
+    // raft node and the forest, and wires the apply state machine and
+    // the raft runtime between them.
+    const eng = try engine.Engine.open(allocator, opts);
     defer deinitWithLog("engine", eng);
 
     // The admin protocol front-end over the engine.
@@ -634,7 +670,7 @@ fn bootstrap(allocator: std.mem.Allocator, argv: []const String) !void {
     // changes (see sql/server.zig).
     // Before the engine starts: it gives the engine the hook that feeds
     // the commit stream to its per-table state.
-    const sql_srv = try sql.Server.create(eng, sql_addr, listen.sql_backlog);
+    const sql_srv = try sql.Server.create(eng, sql_addr, sql_backlog);
     defer deinitWithLog("sql_srv", sql_srv);
 
     log.info("all components initialized", .{});
@@ -642,13 +678,16 @@ fn bootstrap(allocator: std.mem.Allocator, argv: []const String) !void {
     var handle = try fiber.spawn(
         .{ .name = "app-main" },
         appMain,
-        .{ eng, &admin_srv, sql_srv, &args },
+        .{ eng, &admin_srv, sql_srv, args },
     );
     handle.join();
 
     log.info("shutting down...", .{});
     // Read before the deferred teardown frees the node.
-    if (eng.node.shutdown.hasFailed()) return error.NodeFailed;
+    if (eng.stoppedToLoad()) return .to_load;
+    if (eng.node.shutdown.hasFailed()) return .failed;
+
+    return .stopped;
 }
 
 /// Drives the node lifecycle: bring up transport, (optionally) join the
@@ -674,7 +713,19 @@ fn appMain(
     // add_learner entry instead of bootstrapping as a single-node cluster.
     if (args.seeds.len > 0) {
         log.info("appMain: joining cluster via seeds", .{});
-        runJoin(args, eng.allocator);
+        eng.join(args.seeds) catch |err| {
+            // Its id is one the cluster removed, and never takes
+            // again: there is nothing for this node to wait for.
+            if (err == error.NodeRemoved) {
+                log.info("this node was removed from the cluster", .{});
+                return;
+            }
+            // Started all the same, a node with no log elects
+            // itself, a second cluster under the same id.
+            log.err("cluster join failed: {s}", .{@errorName(err)});
+            node.shutdown.fail();
+            return;
+        };
     }
 
     // The engine owns recovery + applyCommits + the raft/compaction/snapshot
@@ -689,15 +740,20 @@ fn appMain(
         .{admin_srv},
     ) catch |err| {
         log.err("appMain: spawn admin server failed: {s}", .{@errorName(err)});
+        eng.stop();
         return;
     };
-    sql_srv.start() catch |err| {
+    // A node waiting for the leader's snapshot has nothing to answer
+    // from; it stops once the snapshot is in, and is started again.
+    if (!eng.awaitsSnapshot()) sql_srv.start() catch |err| {
         log.err("appMain: sql server start failed: {s}", .{@errorName(err)});
+        eng.stop();
         return;
     };
 
     node.shutdown.install() catch |err| {
         log.err("appMain: installing signal handlers failed: {s}", .{@errorName(err)});
+        eng.stop();
         return;
     };
     log.info("appMain: waiting for SIGINT/SIGTERM to shutdown", .{});
@@ -706,10 +762,16 @@ fn appMain(
     // stopped accepting and no statement starts (Ctx.attach refuses),
     // while the loops keep running so the statements in flight commit.
     _ = node.shutdown.waitForStart(.drain, null);
-    log.info(
-        "received shutdown signal: draining {d} statements in flight",
-        .{node.shutdown.activeCtxs()},
-    );
+    // A signal starts the drain; anything else, the stop outright:
+    // the node failed, was removed from the cluster, or has a
+    // snapshot to load.
+    if (node.isShuttingDown())
+        log.info("the node stopped itself", .{})
+    else
+        log.info(
+            "received shutdown signal: draining {d} statements in flight",
+            .{node.shutdown.activeCtxs()},
+        );
     if (!node.shutdown.waitForActiveCtxs(args.shutdown.grace_ms)) {
         if (node.isShuttingDown())
             log.info("second signal: stopping now", .{})
@@ -727,25 +789,46 @@ fn appMain(
     // runs its error path and exits while the databases it holds
     // pointers into exist. The deinits in main run after this returns.
     log.info("shutting down...", .{});
-    fiber.spawnDetached(.{}, shutdownWatchdog, .{eng.allocator}) catch {};
+    const stops = stops_done.load(.acquire);
+    fiber.spawnDetached(
+        .{},
+        shutdownWatchdog,
+        .{ eng.allocator, stops },
+    ) catch {};
     eng.stop();
-    stop_done.store(true, .release);
+    _ = stops_done.fetchAdd(1, .release);
     if (!node.shutdown.waitForActiveCtxs(args.shutdown.grace_ms))
         log.warn("{d} statements still in flight at exit", .{
             node.shutdown.activeCtxs(),
         });
+
+    // main frees the servers next, under no session: each one is
+    // ended here. One that outlasts the grace is stuck where the stop
+    // does not reach it, on a store that never answers, and the
+    // process ends with it rather than wait on it or free under it.
+    const sql_ended = sql_srv.endSessions(args.shutdown.grace_ms);
+    const admin_ended = admin_srv.endSessions(args.shutdown.grace_ms);
+    if (sql_ended and admin_ended) return;
+
+    log.warn("{d} sessions still open at exit: no teardown", .{
+        sql_srv.openSessions() + admin_srv.openSessions(),
+    });
+    // Flushed, not stopped: the fibers left running still log.
+    utils.log.flush();
+    std.process.exit(if (node.shutdown.hasFailed()) 1 else 0);
 }
 
-/// Set once every engine fiber has exited; `shutdownWatchdog` reads it.
-var stop_done = std.atomic.Value(bool).init(false);
+/// The stops whose engine fibers have all exited: one for each run of
+/// the node. `shutdownWatchdog` reads it.
+var stops_done = std.atomic.Value(u64).init(0);
 
 /// The loops and listeners exit within a second of the stop. When they
 /// have not after ten, the parked fibers go to the log with their
 /// traces: the admin listener, the usual way to that dump, is gone by
 /// then, and a stop that hangs is otherwise opaque.
-fn shutdownWatchdog(allocator: std.mem.Allocator) void {
+fn shutdownWatchdog(allocator: std.mem.Allocator, stops: u64) void {
     fiber.sleepMs(10_000);
-    if (stop_done.load(.acquire)) return;
+    if (stops_done.load(.acquire) > stops) return;
 
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
@@ -758,16 +841,4 @@ fn shutdownWatchdog(allocator: std.mem.Allocator) void {
     log.err("shutdown stalled for 10 s; parked fibers:\n{s}", .{
         aw.writer.buffered(),
     });
-}
-
-fn runJoin(args: *const Args, allocator: std.mem.Allocator) void {
-    raft.joinCluster(
-        allocator,
-        args.seeds,
-        args.raft.cluster_id,
-        args.raft.id,
-        args.raft_addr,
-    ) catch |err| {
-        log.err("cluster join failed: {s}", .{@errorName(err)});
-    };
 }

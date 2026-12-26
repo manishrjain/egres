@@ -217,14 +217,17 @@ pub const Shutdown = struct {
     }
 
     /// Install SIGINT/SIGTERM handlers: the first signal starts the drain,
-    /// a second one `startShutdown()`s. Call once, from the binary that owns
-    /// process lifetime, inside the fiber runtime. This instance then also
-    /// counts every statement's context and answers its `maybeYield`.
+    /// a second one `startShutdown()`s. From the binary that owns process
+    /// lifetime, inside the fiber runtime, for the instance that runs
+    /// now: it then also counts every statement's context and answers
+    /// its `maybeYield`. A signal counted since an earlier instance
+    /// stopped is this one's: the binary opens its node again within
+    /// one run, and a signal in between still has to stop the process.
     /// POSIX-only; Windows console-ctrl handling is a TODO.
     pub fn install(self: *Shutdown) !void {
         if (builtin.os.tag == .windows) return;
         process_shutdown.store(self, .seq_cst);
-        try self.installSignals();
+        try self.watchSignals();
     }
 
     /// `install` without making this the process's Shutdown: the
@@ -234,9 +237,13 @@ pub const Shutdown = struct {
     /// as long as it was stopping.
     pub fn installSignals(self: *Shutdown) !void {
         if (builtin.os.tag == .windows) return;
-        // A signal an earlier instance took (tests) must not fire on this
-        // one.
+        // A signal an earlier test's instance took must not fire on
+        // this one.
         g_signal.store(0, .release);
+        try self.watchSignals();
+    }
+
+    fn watchSignals(self: *Shutdown) !void {
         self.watcher = try _rt.spawn(.{}, watchSignal, .{self});
 
         var sa = std.posix.Sigaction{

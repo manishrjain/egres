@@ -104,6 +104,14 @@ pub const StorageImpl = struct {
     /// `oldest_memtable_index` field (0 if no snapshot, equivalent to "no
     /// skipping"). Read-only after `recovery_done` flips, so no atomic.
     oldest_memtable_index: u64 = 0,
+    /// The store no longer holds a file the snapshot on disk names,
+    /// or one an entry above it names: the leader deleted it while
+    /// this node was down or cut off (`Engine.runSnapshotLoop`).
+    /// Nothing applies from then on, and raft asks the leader for
+    /// its snapshot, which the node stops to load
+    /// (`Node.handleInstallSnapshot`). Never cleared: the next start
+    /// begins without it.
+    snapshot_lost: std.atomic.Value(bool) = .init(false),
     /// Manifest changes skipped at apply for a tree that was gone.
     /// Each is one that reached the log outside `Engine.mqueue`.
     stale_changes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -116,7 +124,21 @@ pub const StorageImpl = struct {
             .isReadyFn = &isReady,
             .snapshotInstallFn = &snapshotInstall,
             .minReadTsFn = &minReadTs,
+            .needsSnapshotFn = &needsSnapshot,
         };
+    }
+
+    fn needsSnapshot(ctx: *anyopaque) bool {
+        const self: *StorageImpl = @ptrCast(@alignCast(ctx));
+        return self.snapshot_lost.load(.acquire);
+    }
+
+    /// `what` found a file gone from the store.
+    fn loseSnapshot(self: *StorageImpl, what: String, index: u64) void {
+        if (self.snapshot_lost.swap(true, .acq_rel)) return;
+
+        log.warn("{s} at index={d}: a file it names is gone from the " ++
+            "store; waiting for the leader's snapshot", .{ what, index });
     }
 
     /// Reported to the leader in each append reply: the oldest read
@@ -161,8 +183,17 @@ pub const StorageImpl = struct {
         // apply loop retries (with shutdown polling) instead of us busy-
         // looping here.
         if (!self.recovery_done.load(.acquire)) return error.RecoveryInProgress;
+        // Raft retries, at no cost, until the node stops for the
+        // leader's snapshot.
+        if (self.snapshot_lost.load(.acquire)) return error.RecoveryInProgress;
 
-        return self.applyEntryInner(entry, data);
+        self.applyEntryInner(entry, data) catch |err| {
+            // A file is put in the store before the entry that names
+            // it is proposed, so one missing at apply was deleted.
+            if (err == error.FileNotFound)
+                self.loseSnapshot("apply", entry.index);
+            return err;
+        };
     }
 
     fn applyEntryInner(self: *StorageImpl, entry: raft.Entry, data: String) !void {
@@ -425,7 +456,14 @@ pub const StorageImpl = struct {
         while (true) : (attempt += 1) {
             if (self.node.isShuttingDown()) return error.ShuttingDown;
             self.forest.prefetch(needed) catch |err| {
-                log.warn(
+                // The store no longer has one: a compaction went by
+                // and the leader deleted it. No retry brings it back,
+                // and the announcer hears that this node lacks it.
+                if (err == error.FileNotFound) return err;
+
+                utils.logEvery(
+                    .warn,
+                    5,
                     "prefetch: {d} files attempt={d} failed: {s}; retrying",
                     .{ files.len, attempt, @errorName(err) },
                 );
@@ -468,6 +506,10 @@ pub const Engine = struct {
     /// `storage_impl.recovery_done` (and, for data mutations, on the forest
     /// also having a real memtable) so the SM is valid before any proposal.
     storage_impl: StorageImpl,
+    /// `Snapshot.readable_index` of the snapshot this boot loaded, 0
+    /// with none: what the listeners wait for (`waitForBootCatchUp`).
+    /// Written by `start`, before any of them runs.
+    readable_index: u64 = 0,
     /// The StateMachine view of `storage_impl`, installed as `node.state_machine`
     /// — must stay at a stable address, hence the heap-allocated Engine.
     sm: raft.Node.StateMachine,
@@ -590,16 +632,57 @@ pub const Engine = struct {
         self.allocator.destroy(self);
     }
 
+    /// Before `start`, on a node opened as a learner: brings up the
+    /// transport and asks the cluster the `seeds` are in to add this
+    /// node. Asked only while no leader's entry is in the log. Once one
+    /// is, this node is a member and its leader reaches it, and a
+    /// restart must not wait here on a cluster that is down around it.
+    pub fn join(self: *Engine, seeds: []const String) !void {
+        const node = self.node;
+        if (node.transport == null) try node.initTransport();
+        if (node.log.lastTerm() != 0) return;
+
+        try raft.joinCluster(
+            self.allocator,
+            seeds,
+            node.config.cluster_id,
+            node.id,
+            node.config.listen_addr,
+        );
+    }
+
+    /// Whether this node holds no state to serve: the store lost what
+    /// its snapshot names (`StorageImpl.snapshot_lost`). Its raft loops
+    /// run, to take the leader's snapshot, and the node then stops to
+    /// be started again; nothing may read from it meanwhile.
+    pub fn awaitsSnapshot(self: *const Engine) bool {
+        return self.storage_impl.snapshot_lost.load(.acquire);
+    }
+
+    /// After the stop: whether the node stopped to load a snapshot
+    /// the leader sent it, which the next `open` and `start` on its
+    /// log do. Whoever runs the node opens it again at once.
+    pub fn stoppedToLoad(self: *const Engine) bool {
+        return self.node.adopted_snapshot;
+    }
+
     /// Recover from the snapshot, replay committed entries, then spawn the
     /// engine's background loops (raft runtime + compaction + snapshot) into
     /// `bg`. Non-blocking: the binary registers front-end listeners via
     /// `spawnListener` and blocks on `wait()`. `node.initTransport()` and any
-    /// cluster join must run before this.
+    /// cluster join must run before this. The caller asks `awaitsSnapshot`
+    /// before it serves anything.
     pub fn start(self: *Engine) !void {
         // Sequenced startup before any loop runs: install the snapshot manifest
         // and synchronously apply every committed WAL entry, so the compaction
         // loop can't propose SST ids that replay is about to install.
-        try self.recoverFromSnapshot();
+        self.recoverFromSnapshot() catch |err| switch (err) {
+            error.FileNotFound => self.storage_impl.loseSnapshot(
+                "recovery from the snapshot",
+                self.node.log.snapshotIndex(),
+            ),
+            else => return err,
+        };
         self.node.applyCommits();
 
         try self.bg.spawn(.{ .name = "raft" }, runRaft, .{&self.raft_rt});
@@ -1091,6 +1174,7 @@ pub const Engine = struct {
 
         try self.forest.ground.manifest.restoreFrom(raw);
         oldest_idx = raft_snap.oldest_memtable_index;
+        self.readable_index = raft_snap.readable_index;
         _ = self.forest.setSnapshotTs(raft_snap.timestamp);
 
         try self.forest.openTablesFromManifest();
@@ -1131,15 +1215,21 @@ pub const Engine = struct {
         // as leader take one.
         var last_snap_ms: i64 = 0;
 
-        // Sweep only when a snapshot has been installed since the last
-        // look: a retire becomes deletable only by the snapshot index
-        // passing it, so nothing changes in between.
+        // Sweep only when the snapshot every member heard from has
+        // installed moved since the last look
+        // (`Node.heldSnapshotIndex`): a retire becomes deletable only
+        // by that index passing it, so nothing changes in between.
+        // The store is one for all of them, and a member restarts
+        // from the snapshot it installed, not from the leader's. One
+        // that was away for longer finds files gone, and takes the
+        // leader's snapshot (`StorageImpl.snapshot_lost`).
         var swept_upto: u64 = 0;
 
-        // The manifest object of the snapshot installed at `swept_upto`,
-        // 0 for none seen. Once the next one is installed no restart
-        // reads it, as with the files `deleteFiles` takes; one this
-        // loop never saw, from before it led, is the orphan scan's.
+        // The manifest object of the last snapshot seen installed on
+        // every member heard from, 0 for none. Once they all have the
+        // next one no restart of theirs reads it, as with the files
+        // `deleteFiles` takes; one this loop never saw, from before
+        // it led, is the orphan scan's.
         var swept_object: u64 = 0;
 
         while (!self.node.isShuttingDown()) {
@@ -1158,18 +1248,28 @@ pub const Engine = struct {
                 });
                 continue;
             };
-            if (snap_index > swept_upto) {
-                self.forest.deleteFiles(snap_index) catch |err| {
+            const held_index = self.node.heldSnapshotIndex();
+            if (held_index > swept_upto) {
+                self.forest.deleteFiles(held_index) catch |err| {
                     log.warn("deleteFiles: {s}", .{@errorName(err)});
                 };
-                if (swept_object != 0 and swept_object != snap_object)
+                swept_upto = held_index;
+            }
+            // A member still on an older snapshot reads that one's
+            // manifest object, and files only that manifest lists,
+            // which this node may no longer know of: nothing unknown
+            // is removed until it has caught up.
+            const all_installed = held_index >= snap_index;
+            if (all_installed and swept_object != snap_object) {
+                if (swept_object != 0)
                     self.deleteSnapshotObject(swept_object);
-                swept_upto = snap_index;
                 swept_object = snap_object;
             }
 
             const now_ms = utils.coarseMs();
-            if (now_ms - last_scan_ms >= cfg.orphan_scan_interval_seconds * 1000) {
+            const scan_due = now_ms - last_scan_ms >=
+                cfg.orphan_scan_interval_seconds * 1000;
+            if (all_installed and scan_due) {
                 last_scan_ms = now_ms;
                 const min_age_secs = cfg.orphan_min_age_seconds;
                 self.forest.removeOrphans(
@@ -1269,11 +1369,12 @@ pub const Engine = struct {
     ///     "lost" mutations 131, 132 AND 136..139. Queries against those
     ///     keys hit SST_b. No data loss.
     ///
-    /// Brief inconsistency window: between replay of 140 (placeholder
-    /// dropped) and 160 (SST_b installed), keys mutated at 136..139 are
-    /// momentarily unreachable on the follower. After 160, all good.
-    /// This is normal Raft follower-catchup eventual consistency, not
-    /// data loss.
+    /// Between replay of 140 (placeholder dropped) and 160 (SST_b
+    /// installed), keys mutated at 136..139 are unreachable on the
+    /// follower while later ones are there: a state the leader never
+    /// had. The snapshot carries the end of the proposer's log
+    /// (`readable_index`, at or above 160), and a node that starts
+    /// from it takes no reader below that (`waitForBootCatchUp`).
     fn maybeProposeSnapshot(self: *Engine, since_last_ms: i64) !bool {
         const oldest = self.forest.memtables.oldestInMemoryLogIndex();
         if (oldest == 0) return false; // no real memtable yet — nothing pinned
@@ -1287,6 +1388,9 @@ pub const Engine = struct {
         //      their effects from the state machine.
         const memtable_cap = oldest - 1;
         const apply_cap = self.node.apply_index.load(.acquire);
+        // Read after `oldest`: the flush of every memtable older than
+        // that one has applied here, so its entry is in this log.
+        const readable_index = self.node.log.lastIndex();
 
         const wal = self.node.log;
         const cfg = self.snapshot_cfg.cur();
@@ -1294,6 +1398,8 @@ pub const Engine = struct {
             cfg.min_bytes,
             cfg.min_age_seconds,
         ) orelse return false;
+        // A member whose log ends below the target is not waited for:
+        // the leader sends it the snapshot (`Node.sendInstallSnapshot`).
         const target = @min(@min(found, memtable_cap), apply_cap);
 
         // Copied: the build below yields, and the snapshot `wal.snapshot()`
@@ -1453,6 +1559,7 @@ pub const Engine = struct {
             // already pinned by the cap.)
             .oldest_memtable_index = oldest,
             .timestamp = target_ts,
+            .readable_index = readable_index,
         });
         log.info("snapshot proposed: index={d} term={d} object={s} " ++
             "bytes={d} raw={d}", .{
@@ -1978,6 +2085,11 @@ pub const Engine = struct {
     /// re-read, it would chase a write stream. The target is clamped to
     /// the log's end on every pass, so a truncated tail, which never
     /// applies here, stops being waited for.
+    ///
+    /// The snapshot this boot loaded sets a second bar
+    /// (`Snapshot.readable_index`), which a log that starts at a
+    /// leader's snapshot is wholly below: that one is waited for
+    /// unclamped, since every entry under it is committed and arrives.
     pub fn waitForBootCatchUp(self: *Engine) void {
         const boot_tail = self.node.log.lastTimestamp();
         while (!self.node.isShuttingDown()) {
@@ -1992,7 +2104,19 @@ pub const Engine = struct {
                 );
                 continue;
             };
-            return;
+            break;
+        }
+        while (!self.node.isShuttingDown()) {
+            const applied = self.node.apply_index.load(.acquire);
+            if (applied >= self.readable_index) return;
+
+            utils.logEvery(
+                .info,
+                5,
+                "startup: applied index {d} behind the snapshot's {d}",
+                .{ applied, self.readable_index },
+            );
+            _ = self.node.shutdown.waitForStart(.shutdown, 20);
         }
     }
 
