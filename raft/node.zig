@@ -51,6 +51,14 @@ pub const Config = struct {
     /// this cutoff get their own AE to avoid shipping huge duplicate prefixes.
     lockstep_cutoff: u32 = 32,
     enable_prevote: bool = true,
+    /// A leader that a quorum has stopped answering stops leading
+    /// (`hearsQuorum`).
+    check_quorum: bool = true,
+    /// The node starts as a learner: one that joins a cluster through
+    /// seeds, until its log names it a voter. It knows no other voter
+    /// before its leader reaches it, and as a follower would elect
+    /// itself in that time.
+    learner: bool = false,
 
     pub fn validate(self: Config) !void {
         if (self.election_timeout_min_ticks == 0) return error.InvalidConfig;
@@ -93,11 +101,21 @@ pub const Peer = struct {
     last_index: u64,
     role: PeerRole,
     addr: String = "",
-    /// What this peer last reported in an AppendEntries reply as the
-    /// oldest timestamp it still reads at (`StateMachine.minReadTs`),
-    /// and the tick the reply arrived on. 0: nothing reported yet.
+    /// The tick this peer's last AppendEntries reply arrived on, or
+    /// the one this node took the lead on: what the reply reported,
+    /// below, counts for an election timeout from then.
+    heard_tick: u64 = 0,
+    /// The oldest timestamp it still reads at
+    /// (`StateMachine.minReadTs`). 0: nothing reported yet.
     min_read_ts: u64 = 0,
-    min_read_tick: u64 = 0,
+    /// The index of the snapshot it has installed: 0 with none
+    /// installed, or nothing reported yet.
+    snapshot_index: u64 = 0,
+    /// Its state machine cannot go on from the snapshot it has.
+    needs_snapshot: bool = false,
+    /// The tick the snapshot was last sent to it on
+    /// (`Node.sendInstallSnapshot`), once a heartbeat at most.
+    snapshot_sent_tick: u64 = 0,
 };
 
 pub const msg_type_raft = _serial.msg_type_raft;
@@ -124,6 +142,8 @@ pub const CommitStatus = enum {
     last_voter,
     unknown_node,
     existing_node,
+    /// The id was a node's that was removed: it is never used again.
+    removed_node,
     invalid_addr,
     invalid_req,
     /// This node's log did not take the entry.
@@ -295,6 +315,12 @@ pub const Node = struct {
         /// pick a snapshot's read floor with. 0, or null here: nothing to
         /// report. Called on the raft fiber: must not block.
         minReadTsFn: ?*const fn (*anyopaque) u64 = null,
+        /// The state machine cannot go on from the snapshot the log
+        /// names: the store no longer holds what it, or an entry
+        /// above it, names. The node then asks the leader for its
+        /// snapshot in every reply, and does not stand for election.
+        /// Null here: never. Called on the raft fiber: must not block.
+        needsSnapshotFn: ?*const fn (*anyopaque) bool = null,
 
         pub fn apply(self: *StateMachine, entry: Entry, data: String) anyerror!void {
             try self.applyFn(self.ctx, entry, data);
@@ -316,6 +342,10 @@ pub const Node = struct {
         pub fn minReadTs(self: *StateMachine) u64 {
             if (self.minReadTsFn) |f| return f(self.ctx);
             return 0;
+        }
+        pub fn needsSnapshot(self: *StateMachine) bool {
+            if (self.needsSnapshotFn) |f| return f(self.ctx);
+            return false;
         }
     };
 
@@ -394,11 +424,28 @@ pub const Node = struct {
 
     state_machine: ?*StateMachine = null,
 
+    /// The log was started over from, or pointed at, a snapshot the
+    /// state machine has not loaded (`stopToLoad`): the node is
+    /// stopping, and until it has, takes no message and applies
+    /// nothing.
+    adopted_snapshot: bool = false,
+    /// The tick at which a leader whose own removal committed stops
+    /// (`leaveSoon`). 0: none.
+    leave_tick: u64 = 0,
+    /// The ids that were removed, by an entry that is committed or by
+    /// the snapshot's word. An id is never used again: no change that
+    /// adds one is taken (`confProblem`), and a node that dials in
+    /// under one is refused, and stops (`knowsRemoved`). A
+    /// connection's fiber reads it too.
+    removed: fiber.SafeHashMap(NodeId, void),
+
     // Announce tracks a fileset that's been announced by the leader, and which
     // nodes have acknowledged it and which have failed — so we know if we have
     // reached quorum or not. Each peer starts at .sent; its batch response
     // flips it to .ok ("I have every announced file") or .fail.
     pending_announce: fiber.SafeHashMap(u64, *Announce),
+    /// Announces from the leader, for `announceLoop` to answer.
+    announce_ch: fiber.Channel(*zen.AnnounceFilesStruct) = undefined,
     /// Monotonic within a boot, seeded randomly at init (see the seed
     /// derivation there) so ids never repeat across restarts.
     next_announce_id: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
@@ -417,6 +464,10 @@ pub const Node = struct {
     /// is the wildcard filter and never appears as a real proposal.
     pub const ProposalType = zen.EntryTypeEnum;
     const proposal_queue_capacity: usize = 4096;
+    /// A leader announces once per flush or compaction, so few are
+    /// out at a time; a full queue parks the connection's reader.
+    const announce_queue_capacity: usize = 64;
+    const announce_loops: usize = 4;
     const ProposalRequest = struct {
         /// The payload as the entry will store it, and the codec it
         /// is in (`compression.maybePack` in `propose`).
@@ -455,7 +506,7 @@ pub const Node = struct {
             .current_term = 0,
             .voted_for = null,
             .log = log,
-            .state = .follower,
+            .state = if (config.learner) .learner else .follower,
             .apply_index = std.atomic.Value(u64).init(0),
             .conf_applied_index = 0,
             .leader_id = null,
@@ -472,6 +523,7 @@ pub const Node = struct {
             .pending_announce = fiber.SafeHashMap(u64, *Announce)
                 .init(allocator),
             .next_announce_id = std.atomic.Value(u64).init(announce_base),
+            .removed = fiber.SafeHashMap(NodeId, void).init(allocator),
             .commit_index = Watermark.init(allocator),
             .applied_ts = Watermark.init(allocator),
         };
@@ -479,6 +531,8 @@ pub const Node = struct {
         node.log.on_written = .{ .ctx = node, .call = onWritten };
         node.log.onFailed(.{ .ctx = node, .call = onLogFailed });
         node.inbound_ch = try fiber.Channel(InboundMsg).initAlloc(allocator, 1024);
+        node.announce_ch = try fiber.Channel(*zen.AnnounceFilesStruct)
+            .initAlloc(allocator, announce_queue_capacity);
         node.shutdown = fiber.Shutdown.init(allocator);
         errdefer allocator.destroy(node);
         for (peers) |peer| {
@@ -490,23 +544,6 @@ pub const Node = struct {
         // Seed the HLC clock with the current wall-clock second so peek()
         // returns a sensible value even before the first `next()` call.
         node.hlc.seed(.{ .seconds = coarseSeconds(), .logical = 0 });
-
-        // Restore persisted state from WAL if present.
-        if (node.log.lastIndex() > 0) {
-            raft_log.info("node {d}: restoring state from WAL", .{node.id});
-            node.restoreState();
-            node.restoreConfState();
-            raft_log.info("node {d}: state restored, term={d} peers={d} quorum={d}", .{
-                node.id, node.current_term, node.peers.count(), node.quorum_size,
-            });
-            // Raise the HLC clock past the most recent log entry's timestamp,
-            // so a newly-elected leader's future `next()` values are strictly
-            // past every previously-committed one.
-            const seed_ts = node.log.lastTimestamp();
-            if (seed_ts != 0) {
-                node.hlc.seed(utils.hlc.HLC.fromU64(seed_ts));
-            }
-        }
 
         // If a snapshot is on disk, resume apply from snapshot.index+1.
         // The storage layer's `recoverFromSnapshot` (in the engine) handles
@@ -544,6 +581,24 @@ pub const Node = struct {
             }
         }
 
+        // Restore persisted state from WAL if present. After the commit
+        // index: the conf entries up to it are the ones replayed.
+        if (node.log.lastIndex() > 0) {
+            raft_log.info("node {d}: restoring state from WAL", .{node.id});
+            node.restoreState();
+            node.restoreConfState();
+            raft_log.info("node {d}: state restored, term={d} peers={d} quorum={d}", .{
+                node.id, node.current_term, node.peers.count(), node.quorum_size,
+            });
+            // Raise the HLC clock past the most recent log entry's timestamp,
+            // so a newly-elected leader's future `next()` values are strictly
+            // past every previously-committed one.
+            const seed_ts = node.log.lastTimestamp();
+            if (seed_ts != 0) {
+                node.hlc.seed(utils.hlc.HLC.fromU64(seed_ts));
+            }
+        }
+
         dbg(
             "init node={d} state={s} term={d} election_timeout={d} quorum={d} seed=0x{x}",
             .{
@@ -578,6 +633,7 @@ pub const Node = struct {
         self.proposal_ch.deinit();
         self.commit_waiters.deinit(self.allocator);
         self.apply_waiters.deinit(self.allocator);
+        self.removed.deinit();
         // Fires startShutdown() (idempotent) then joins the signal-watcher
         // fiber (if install() was used) before freeing — nothing stays
         // parked.
@@ -588,6 +644,11 @@ pub const Node = struct {
             self.allocator.free(msg.payload);
         } else |_| {}
         self.inbound_ch.deinit();
+        self.announce_ch.close(.graceful);
+        while (self.announce_ch.tryReceive()) |ann| {
+            ann.destroy(self.allocator);
+        } else |_| {}
+        self.announce_ch.deinit();
         self.votes_received.deinit();
         self.prevotes_received.deinit();
         for (self.peers.values()) |p| {
@@ -614,6 +675,8 @@ pub const Node = struct {
             .ctx = @ptrCast(self),
             .on_message_p0 = &handleP0Message,
             .on_message_p1 = &handleP1Message,
+            .is_removed = &knowsRemoved,
+            .on_removed = &toldRemoved,
         });
         self.transport = tr;
 
@@ -636,10 +699,42 @@ pub const Node = struct {
 
     pub fn deinitTransport(self: *Node) void {
         if (self.transport) |tr| {
+            // The loop that drained it is gone. A connection's reader
+            // parked on it while full never sees its connection close.
+            self.inbound_ch.close(.graceful);
             tr.deinit();
             self.allocator.destroy(tr);
             self.transport = null;
         }
+    }
+
+    /// For the transport, which refuses a node that was removed.
+    fn knowsRemoved(ctx: *anyopaque, id: u64) bool {
+        const self: *Node = @ptrCast(@alignCast(ctx));
+        return self.removed.contains(id);
+    }
+
+    /// For the transport: a member refused this node as removed.
+    fn toldRemoved(ctx: *anyopaque) void {
+        const self: *Node = @ptrCast(@alignCast(ctx));
+        self.leave();
+    }
+
+    fn noteRemoved(self: *Node, id: NodeId) void {
+        self.removed.put(id, {}) catch |err| raft_log.err(
+            "node {d}: removed id {d} not kept: {s}",
+            .{ self.id, id, @errorName(err) },
+        );
+    }
+
+    /// The ids a snapshot is to name as removed, the caller's to free.
+    fn removedIds(self: *Node) ![]u64 {
+        var gone: std.ArrayList(u64) = .empty;
+        errdefer gone.deinit(self.allocator);
+        var it = self.removed.iterator();
+        defer it.deinit();
+        while (it.next()) |kv| try gone.append(self.allocator, kv.key_ptr.*);
+        return gone.toOwnedSlice(self.allocator);
     }
 
     // handleP0Message would be called concurrently via multiple Serial listener coroutines.
@@ -747,10 +842,10 @@ pub const Node = struct {
                     raft_log.err("announce: invalid message", .{});
                     return;
                 };
-                // Ensure-have runs in a detached fiber: store downloads can
-                // take seconds and must not block this conn's reader loop
-                // (it carries every other message from this peer). The
-                // fiber outlives `payload`, so hand it an owned Struct copy.
+                // Opening the files can take seconds of downloads, and
+                // this reader carries every other message from the
+                // peer: `announceLoop` answers. It outlives `payload`,
+                // so it is handed an owned copy.
                 const ann = switch (parsed) {
                     .AnnounceFiles => |r| r.toStruct(self.allocator) catch |err| {
                         raft_log.err("announce: toStruct failed: {s}", .{@errorName(err)});
@@ -758,14 +853,8 @@ pub const Node = struct {
                     },
                     else => return,
                 };
-                fiber.spawnDetached(
-                    .{ .lane = .raft, .name = "file-announce" },
-                    handleFileAnnounce,
-                    .{ self, ann },
-                ) catch |err| {
-                    ann.destroy(self.allocator);
-                    raft_log.err("announce: spawn failed: {s}", .{@errorName(err)});
-                };
+                // Closed by the stop: nobody is left to answer.
+                self.announce_ch.send(ann) catch ann.destroy(self.allocator);
             },
             _serial.msg_type_announce_resp => {
                 const parsed = zen.parseMessageWithTail(payload) catch {
@@ -835,6 +924,9 @@ pub const Node = struct {
         // files. Enough fails that ok can never reach quorum → error out
         // rather than spin forever (written addition-only: usize).
         while (true) {
+            // A leader cut off from the others stays one, so a stop
+            // has to end this wait itself.
+            if (self.isShuttingDown()) return error.ShuttingDown;
             if (!self.isLeader()) return error.NotLeader;
             if (ann.nodes.countValue(.ok) + 1 >= self.quorum_size) return;
             if (ann.nodes.countValue(.fail) + self.quorum_size > ann.nodes.count() + 1) {
@@ -859,14 +951,23 @@ pub const Node = struct {
         ann.nodes.put(resp.nodeId(), status) catch return;
     }
 
-    /// Detached fiber: open every announced file (the state machine
-    /// opens them from the store into its table cache), then send the
-    /// announcer one batch response. Must not run inline in
-    /// the conn reader loop — see the msg_type_announce arm. Owns +
-    /// destroys `ann`.
-    fn handleFileAnnounce(self: *Node, ann: *zen.AnnounceFilesStruct) void {
-        defer ann.destroy(self.allocator);
+    /// Answers the announces the connections' readers queue, until
+    /// the stop closes the queue. Several run, so that one announce
+    /// with a long download does not hold up the next.
+    pub fn announceLoop(self: *Node) void {
+        while (true) {
+            const ann = self.announce_ch.receive() catch return;
+            defer ann.destroy(self.allocator);
+            if (self.isShuttingDown()) continue;
 
+            self.handleFileAnnounce(ann);
+        }
+    }
+
+    /// Open every announced file (the state machine opens them from
+    /// the store into its table cache), then send the announcer one
+    /// batch response.
+    fn handleFileAnnounce(self: *Node, ann: *zen.AnnounceFilesStruct) void {
         var status: zen.AnnounceStatusEnum = .ok;
         var fail_error: String = "";
         if (self.state_machine) |sm| {
@@ -915,9 +1016,16 @@ pub const Node = struct {
         });
     }
 
-    /// Restore cluster membership from snapshot conf_state + replay conf change entries.
-    /// Updates the node's peers map in place. After this, the caller can iterate
+    /// Restore cluster membership from the snapshot's conf_state and
+    /// the conf entries up to the commit index. Updates the node's
+    /// peers map in place. After this, the caller can iterate
     /// node.peers to hand addresses to the transport.
+    ///
+    /// An entry above the commit index may yet be replaced by a
+    /// leader, and none was applied before the stop: the commit index
+    /// is written before a conf entry takes effect
+    /// (`applyConfChanges`), so this is the membership the node
+    /// stopped with.
     pub fn restoreConfState(self: *Node) void {
         const snap = self.log.snapshot();
         if (snap.conf_state) |cs| {
@@ -930,21 +1038,20 @@ pub const Node = struct {
                     self.addPeer(p.id, role, p.addr);
                 }
             }
+            for (cs.removed) |id| self.noteRemoved(id);
         }
 
-        // Replay all conf changes from snapshot to lastIndex. All entries in
-        // our log were received from the leader and represent correct state.
-        const last = self.log.lastIndex();
+        const ci = self.commit_index.load();
         const start = if (snap.index > 0) snap.index + 1 else self.log.firstIndex();
-        if (start > last) {
-            self.conf_applied_index = last;
+        if (start > ci) {
+            self.conf_applied_index = ci;
             self.recomputeQuorum();
             return;
         }
         var lo = start;
-        while (lo <= last) {
+        while (lo <= ci) {
             var result = while (true) {
-                break self.log.entriesRange(.{ .lo = lo, .hi = last + 1, .ty = .conf }) catch |err| {
+                break self.log.entriesRange(.{ .lo = lo, .hi = ci + 1, .ty = .conf }) catch |err| {
                     utils.logEvery(.err, 5, "restoreConfState: " ++
                         "entriesRange failed: {}, retrying", .{err});
                     fiber.sleepMs(1000);
@@ -953,16 +1060,23 @@ pub const Node = struct {
             };
             defer result.deinit();
             for (result.entries) |entry| {
-                const reader = zen.LogEntryReader.parseRoot(entry.bytes) catch continue;
-                if (reader.confChange()) |cc_reader| {
-                    const cc = self.decodeConfChange(cc_reader) catch continue;
-                    self.applyConfChange(cc);
-                }
                 lo = entry.index + 1;
+                const reader = zen.LogEntryReader.parseRoot(entry.bytes) catch continue;
+                const cc_reader = reader.confChange() orelse continue;
+                const cc = self.decodeConfChange(cc_reader) catch continue;
+                // Its own removal stops the node. Left to the loop
+                // (`applyConfChanges`): what starts the node expects
+                // one that is not stopping yet.
+                if (cc.node_id == self.id and cc.change_type == .remove_node) {
+                    self.conf_applied_index = entry.index - 1;
+                    self.recomputeQuorum();
+                    return;
+                }
+                self.applyConfChange(cc);
             }
             if (result.eof) break;
         }
-        self.conf_applied_index = last;
+        self.conf_applied_index = ci;
         self.recomputeQuorum();
         dbg("restoreConfState node={d} peers={d} quorum={d}", .{
             self.id, self.peers.count(), self.quorum_size,
@@ -1011,14 +1125,18 @@ pub const Node = struct {
     }
 
     pub fn confState(self: *Node) !_diskwal.ConfState {
+        const gone = try self.removedIds();
+        errdefer self.allocator.free(gone);
         const total = self.peers.count() + 1; // +1 for self
         var cs_peers = try self.allocator.alloc(_diskwal.ConfStatePeer, total);
         errdefer self.allocator.free(cs_peers);
         @memset(cs_peers, .{});
 
-        // Add self.
+        // Add self, with the address the others dial: a node that
+        // restores this state has no other record of it.
         cs_peers[0] = .{
             .id = self.id,
+            .addr = try self.allocator.dupe(u8, self.config.listen_addr),
             .role = if (self.state != .learner) .voter else .learner,
         };
 
@@ -1031,7 +1149,7 @@ pub const Node = struct {
             };
             i += 1;
         }
-        return .{ .peers = cs_peers };
+        return .{ .peers = cs_peers, .removed = gone };
     }
 
     /// Parks until the shutdown signal fires — `shutdown.startShutdown()`
@@ -1045,6 +1163,7 @@ pub const Node = struct {
     pub fn shutdownWatchLoop(self: *Node) void {
         _ = self.shutdown.waitForStart(.shutdown, null);
         self.proposal_ch.close(.graceful);
+        self.announce_ch.close(.graceful);
         // Wake mainLoop's blocked wait() so it observes shutdown and returns
         // (Notify has no close — a notify is the shutdown poke).
         self.event_notify.notify();
@@ -1085,25 +1204,110 @@ pub const Node = struct {
         var oldest: u64 = std.math.maxInt(u64);
         if (self.state != .leader) return oldest;
 
-        const stale = self.config.election_timeout_max_ticks;
         for (self.peers.values()) |peer| {
             if (peer.role != .voter or peer.min_read_ts == 0) continue;
-            if (self.tick_count - peer.min_read_tick > stale) continue;
+            if (!self.heardLately(&peer)) continue;
             oldest = @min(oldest, peer.min_read_ts);
         }
         return oldest;
+    }
+
+    /// The index of the oldest snapshot a member this leader hears
+    /// from would restart from, this node's included: what the shared
+    /// store must still hold. 0 while such a member has none, or has
+    /// yet to say.
+    ///
+    /// A member not heard from for an election timeout is left out,
+    /// as `peersMinReadTs` leaves it out: it would hold every file
+    /// retired since it went. Should the store no longer hold what
+    /// its snapshot names when it is back, it asks for the leader's
+    /// (`StateMachine.needsSnapshot`).
+    pub fn heldSnapshotIndex(self: *Node) u64 {
+        var held = self.log.snapshotIndex();
+        for (self.peers.values()) |peer| {
+            if (!self.heardLately(&peer)) continue;
+            held = @min(held, peer.snapshot_index);
+        }
+        return held;
+    }
+
+    fn heardLately(self: *const Node, peer: *const Peer) bool {
+        const stale = self.config.election_timeout_max_ticks;
+        return self.tick_count - peer.heard_tick <= stale;
+    }
+
+    /// Whether a quorum of the voters, this node among them, answered
+    /// lately. Twice the election timeout: a new leader's first
+    /// message has a round trip to make on a slow link before any
+    /// peer can have answered, and the election that made it leader
+    /// took as long.
+    fn hearsQuorum(self: *const Node) bool {
+        const stale = 2 * self.config.election_timeout_max_ticks;
+        var heard: usize = 1;
+        for (self.peers.values()) |peer| {
+            if (peer.role != .voter) continue;
+            if (self.tick_count - peer.heard_tick <= stale) heard += 1;
+        }
+        return heard >= self.quorum_size;
+    }
+
+    /// A leader stops leading in its own term, which no message asked
+    /// of it: the term and its vote stay, so it cannot vote twice in
+    /// a term it led.
+    fn abdicate(self: *Node) void {
+        self.state = .follower;
+        self.leader_id = null;
+        self.elapsed_ticks = 0;
+        self.resetElectionTimeout(.step_down);
+        self.failAllPendingCallbacks(.step_down);
     }
 
     /// Returns true if a heartbeat is due (leader only).
     pub fn tick(self: *Node) RaftError!bool {
         self.tick_count += 1;
         self.elapsed_ticks += 1;
+        if (self.leave_tick != 0 and self.tick_count >= self.leave_tick) {
+            self.leave_tick = 0;
+            self.leave();
+            return false;
+        }
+
         switch (self.state) {
-            .leader => if (self.elapsed_ticks >= self.config.heartbeat_ticks) {
-                self.elapsed_ticks = 0;
-                return true;
+            .leader => {
+                // Its state machine lost the snapshot's files with a
+                // backlog still to apply: it can answer no statement,
+                // so another node leads and sends it the snapshot.
+                // The term and its vote stay as they are.
+                if (self.needsSnapshot()) {
+                    raft_log.warn("node {d}: stops leading term {d} to" ++
+                        " take a snapshot", .{ self.id, self.current_term });
+                    self.abdicate();
+                    return false;
+                }
+                // Cut off from a quorum it commits nothing, and the
+                // rest elect another: its sessions are told now, not
+                // when the partition heals, and what only a leader
+                // does stops here.
+                if (self.config.check_quorum and !self.hearsQuorum()) {
+                    raft_log.warn("node {d}: stops leading term {d}: no" ++
+                        " quorum answers", .{ self.id, self.current_term });
+                    self.abdicate();
+                    return false;
+                }
+                if (self.elapsed_ticks >= self.config.heartbeat_ticks) {
+                    self.elapsed_ticks = 0;
+                    return true;
+                }
             },
             .follower, .candidate => if (self.elapsed_ticks >= self.election_timeout) {
+                // Its log may be the longest, and a leader that cannot
+                // apply holds every statement: it votes, and waits
+                // for another to lead and send the snapshot.
+                if (self.needsSnapshot()) {
+                    self.elapsed_ticks = 0;
+                    self.resetElectionTimeout(.start_prevote);
+                    return false;
+                }
                 dbg(
                     "election-timeout tick={d} node={d} state={s} term={d} elapsed={d} timeout={d}",
                     .{
@@ -1128,11 +1332,15 @@ pub const Node = struct {
 
     // handleInbound would be called serially by mainLoop.
     pub fn handleInbound(self: *Node, buf: Inbound) RaftError!void {
+        // The log starts over from a snapshot nothing here has loaded.
+        if (self.adopted_snapshot) return;
+
         switch (zen.parseMessageWithTail(buf) catch return RaftError.InvalidMessage) {
             .RequestVote => |rv| try self.handleRequestVote(rv),
             .RequestVoteReply => |rvr| try self.handleRequestVoteReply(rvr),
             .AppendEntries => |ae| try self.handleAppendEntries(ae),
             .AppendEntriesReply => |aer| try self.handleAppendEntriesReply(aer),
+            .InstallSnapshot => |is| try self.handleInstallSnapshot(is),
             else => return RaftError.InvalidMessage,
         }
     }
@@ -1194,6 +1402,10 @@ pub const Node = struct {
         self.state = .leader;
         self.leader_id = self.id;
         self.elapsed_ticks = 0;
+        // Of the term it last led: that change has applied since, or
+        // was cut from the log, and `confProblem` waits out one that
+        // is still in it.
+        self.pending_conf_change = false;
         // Info, not debug: one line per election, and the e2e scripts
         // and benchmarks/run wait for it as the ready signal.
         raft_log.info(
@@ -1201,10 +1413,20 @@ pub const Node = struct {
             .{ self.tick_count, self.id, self.current_term },
         );
 
+        // Nothing is known of what a peer holds, so the first message
+        // to each asks about this log's last entry, and a refusal
+        // names where to go back to.
+        const next_index = self.log.lastIndex() + 1;
         var it = self.peers.iterator();
         while (it.next()) |kv| {
-            kv.value_ptr.next_index = 1;
+            kv.value_ptr.next_index = next_index;
             kv.value_ptr.last_index = 0;
+            // What it told another leader is forgotten, and it has
+            // an election timeout to tell this one.
+            kv.value_ptr.heard_tick = self.tick_count;
+            kv.value_ptr.min_read_ts = 0;
+            kv.value_ptr.snapshot_index = 0;
+            kv.value_ptr.needs_snapshot = false;
         }
 
         // The entries appended while this node followed were stamped by
@@ -1216,7 +1438,9 @@ pub const Node = struct {
         // our address from the log; after that an empty entry, as the
         // paper's no-op: a leader commits prior-term entries only
         // behind one of its own, and nothing else is sure to propose.
-        if (self.log.lastIndex() == 0) {
+        // Bootstrap is a log no leader has appended to: empty, or the
+        // genesis entries, which are of term 0.
+        if (self.log.lastTerm() == 0) {
             raft_log.info("node {d}: bootstrap self-add as voter with addr={s}", .{ self.id, self.config.listen_addr });
             self.proposeConfChange(.{
                 .change_type = .add_voter,
@@ -1243,15 +1467,29 @@ pub const Node = struct {
         const tr = self.transport orelse return;
         const cutoff = self.config.lockstep_cutoff;
 
+        // A peer entries cannot bring up is sent the snapshot, and one
+        // past this log nothing else.
+        const first_index = self.log.firstIndex();
+        for (self.peers.values()) |*peer| {
+            if (!peer.needs_snapshot and !pastLog(first_index, peer)) continue;
+            self.sendInstallSnapshot(peer) catch |err| utils.logEvery(
+                .warn,
+                5,
+                "snapshot for node {d}: {s}",
+                .{ peer.id, @errorName(err) },
+            );
+        }
+
         // Pass 1: highest next_index across peers — the "leading" position.
         var top: u64 = 0;
         {
             var it = self.peers.iterator();
             while (it.next()) |kv| {
+                if (pastLog(first_index, kv.value_ptr)) continue;
                 if (kv.value_ptr.*.next_index > top) top = kv.value_ptr.*.next_index;
             }
         }
-        if (top == 0) return; // no peers at all
+        if (top == 0) return; // no peer to send entries to
         const window_lo = if (top > cutoff) top - cutoff else 0;
 
         // Pass 2: min next_index of peers in [window_lo, top]. That cluster
@@ -1263,6 +1501,7 @@ pub const Node = struct {
             var it = self.peers.iterator();
             while (it.next()) |kv| {
                 const p = kv.value_ptr.*;
+                if (pastLog(first_index, &p)) continue;
                 if (p.next_index >= window_lo and p.next_index < cluster_min) {
                     cluster_min = p.next_index;
                 }
@@ -1280,6 +1519,7 @@ pub const Node = struct {
         var it = self.peers.iterator();
         while (it.next()) |kv| {
             const p = kv.value_ptr.*;
+            if (pastLog(first_index, &p)) continue;
             if (p.next_index >= window_lo) {
                 tr.sendMsg(kv.key_ptr.*, .p0, _serial.msg_type_raft, cluster_value) catch {};
             } else {
@@ -1294,13 +1534,23 @@ pub const Node = struct {
     /// latter shares the same RefValue across multiple peers.
     fn buildAppendEntries(self: *Node, from_index: u64) RaftError!*utils.RefValue {
         const prev_index = if (from_index == 0) 0 else from_index - 1;
-        const prev_term: u64 = if (prev_index == 0) 0 else (try self.log.term(prev_index)) orelse 0;
+        // A peer whose entries start below this log is sent the
+        // snapshot (`pastLog`), never entries after a term made up.
+        const prev_term: u64 = if (prev_index == 0)
+            0
+        else
+            (try self.log.term(prev_index)) orelse
+                return RaftLogError.Compacted;
         var result = try self.log.entriesRange(.{
             .lo = from_index,
             .hi = from_index + self.config.max_entries_per_msg,
             .max_bytes = 32 * 1024 * 1024, // 32 MiB
         });
         defer result.deinit();
+        // The range read begins at the log's first entry when asked
+        // for one below it.
+        if (result.entries.len > 0 and result.entries[0].index != from_index)
+            return RaftLogError.Compacted;
 
         var buf = std.ArrayList(u8).empty;
         errdefer buf.deinit(self.allocator);
@@ -1334,6 +1584,62 @@ pub const Node = struct {
         };
     }
 
+    /// Whether `peer`'s next entry follows one this log, which begins
+    /// at `first_index`, no longer holds: entries cannot bring it up.
+    fn pastLog(first_index: u64, peer: *const Peer) bool {
+        return first_index > 1 and peer.next_index <= first_index;
+    }
+
+    /// Send `peer` this node's snapshot (`InstallSnapshot`), once a
+    /// heartbeat at most: it is sent until the peer's reply shows it
+    /// has it.
+    fn sendInstallSnapshot(self: *Node, peer: *Peer) RaftError!void {
+        const since = self.tick_count - peer.snapshot_sent_tick;
+        if (peer.snapshot_sent_tick != 0 and
+            since < self.config.heartbeat_ticks) return;
+
+        // Under the log's lock: the apply fiber installs the next one
+        // when it likes, and frees this one.
+        const payload = try self.log.marshalSnapshot(self.allocator);
+        defer self.allocator.free(payload);
+        const snap = try zen.SnapshotReader.parseRoot(payload);
+        const index = snap.index();
+        if (index == 0) return;
+
+        // The entry at the index a snapshot covers stays in the log
+        // (`DiskWAL.compactUntil`), a base included.
+        const slot = (try self.log.slotAt(index)) orelse
+            return RaftLogError.Compacted;
+        const entry_index = self.log.hardState().snapshot_entry_index;
+        const entry_term = (try self.log.term(entry_index)) orelse
+            return RaftLogError.Compacted;
+
+        const bytes = try zen.marshalRoot(
+            self.allocator,
+            zen.InstallSnapshotStruct{
+                .term = self.current_term,
+                .leader_id = self.id,
+                .base_entry = .{
+                    .index = index,
+                    .term = snap.term(),
+                    .timestamp = slot.timestamp,
+                    .data = payload,
+                    .entry_type = zen.EntryTypeEnum.snapshot,
+                },
+                .entry_index = entry_index,
+                .entry_term = entry_term,
+            },
+        );
+        utils.logEvery(
+            .info,
+            5,
+            "node {d}: snapshot index={d} to node {d} (next={d})",
+            .{ self.id, index, peer.id, peer.next_index },
+        );
+        peer.snapshot_sent_tick = self.tick_count;
+        self.sendEncoded(peer.id, bytes);
+    }
+
     pub fn sendAppendEntries(self: *Node, peer: NodeId) RaftError!void {
         if (self.state != .leader) return;
         const state = self.peers.getPtr(peer) orelse return;
@@ -1353,6 +1659,22 @@ pub const Node = struct {
         const candidate_id = rv.candidateId();
         const last_log_index = rv.lastLogIndex();
         const last_log_term = rv.lastLogTerm();
+        // No member here, by this log: it gets no vote and moves no
+        // term. A node that was removed while it was cut off stands
+        // at every election timeout, until a member it dials refuses
+        // it (`knowsRemoved`): its term must not unseat the leader.
+        if (!self.peers.contains(candidate_id)) {
+            dbg(
+                "vote-reject tick={d} node={d} candidate={d}" ++
+                    " reason=unknown_peer",
+                .{ self.tick_count, self.id, candidate_id },
+            );
+            try self.sendRequestVoteReply(candidate_id, .{
+                .is_prevote = is_prevote,
+            });
+            return;
+        }
+
         if (!is_prevote and rv_term > self.current_term) {
             try self.stepDown(rv_term);
         }
@@ -1362,7 +1684,9 @@ pub const Node = struct {
                 "vote-reject tick={d} node={d} candidate={d} reason=stale_term rv_term={d} cur_term={d}",
                 .{ self.tick_count, self.id, candidate_id, rv_term, self.current_term },
             );
-            try self.sendRequestVoteReply(candidate_id, false, is_prevote);
+            try self.sendRequestVoteReply(candidate_id, .{
+                .is_prevote = is_prevote,
+            });
             return;
         }
 
@@ -1371,26 +1695,22 @@ pub const Node = struct {
                 "vote-reject tick={d} node={d} candidate={d} reason=self_is_learner",
                 .{ self.tick_count, self.id, candidate_id },
             );
-            try self.sendRequestVoteReply(candidate_id, false, is_prevote);
+            try self.sendRequestVoteReply(candidate_id, .{
+                .is_prevote = is_prevote,
+            });
             return;
         }
 
-        // Only vote for known voter peers.
-        if (self.peers.get(candidate_id)) |peer| {
-            if (peer.role == .learner) {
-                dbg(
-                    "vote-reject tick={d} node={d} candidate={d} reason=candidate_is_learner",
-                    .{ self.tick_count, self.id, candidate_id },
-                );
-                try self.sendRequestVoteReply(candidate_id, false, is_prevote);
-                return;
-            }
-        } else {
+        // A learner has no vote to ask for.
+        if (self.peers.get(candidate_id).?.role == .learner) {
             dbg(
-                "vote-reject tick={d} node={d} candidate={d} reason=unknown_peer",
+                "vote-reject tick={d} node={d} candidate={d}" ++
+                    " reason=candidate_is_learner",
                 .{ self.tick_count, self.id, candidate_id },
             );
-            try self.sendRequestVoteReply(candidate_id, false, is_prevote);
+            try self.sendRequestVoteReply(candidate_id, .{
+                .is_prevote = is_prevote,
+            });
             return;
         }
 
@@ -1443,7 +1763,53 @@ pub const Node = struct {
             );
         }
 
-        try self.sendRequestVoteReply(candidate_id, granted, is_prevote);
+        try self.sendRequestVoteReply(candidate_id, .{
+            .vote_granted = granted,
+            .is_prevote = is_prevote,
+        });
+    }
+
+    /// Whether this node leads, has committed an entry of its term
+    /// and has applied every conf entry up to it: its peers are then
+    /// the members by all that is committed. Before that, a member
+    /// added by an entry of an earlier term, still to be committed
+    /// behind this term's first or still to be read from the log, is
+    /// not among them yet.
+    fn leadsCommitted(self: *Node) bool {
+        if (self.state != .leader) return false;
+        if (self.conf_applied_index < self.commit_index.load()) return false;
+
+        const term = self.log.term(self.commit_index.load()) catch
+            return false;
+        return term == self.current_term;
+    }
+
+    /// A leader's own removal is committed. It leads on for the
+    /// shortest election timeout and takes no proposal, then stops
+    /// (`tick`): only its heartbeats tell the others that the entry
+    /// is committed, and one that never hears so keeps this node in
+    /// its quorum, which with two voters it never reaches again.
+    fn leaveSoon(self: *Node) void {
+        if (self.leave_tick != 0) return;
+
+        const ticks = self.config.election_timeout_min_ticks;
+        raft_log.info("node {d}: removed from the cluster; stopping" ++
+            " in {d} ticks", .{ self.id, ticks });
+        self.leave_tick = self.tick_count + ticks;
+    }
+
+    /// This node is no longer in the cluster: the entry that removes
+    /// it is committed, as its own log has it or as a member that
+    /// refused its connection does (`knowsRemoved`). It stops, and the
+    /// process exits: nothing sends it the log from here on, and its
+    /// id is never added again. Called from a connection's fiber too.
+    fn leave(self: *Node) void {
+        if (self.isShuttingDown()) return;
+
+        raft_log.info("node {d}: removed from the cluster; stopping", .{
+            self.id,
+        });
+        self.shutdown.startShutdown();
     }
 
     fn handleRequestVoteReply(self: *Node, rvr: zen.RequestVoteReplyReader) RaftError!void {
@@ -1458,7 +1824,9 @@ pub const Node = struct {
 
         const from = rvr.from();
         if (is_prevote) {
-            if (self.state == .learner) return;
+            // Neither stands: it became one since it asked.
+            if (self.state == .learner or self.needsSnapshot()) return;
+
             _ = try self.prevotes_received.put(from, {});
             dbg(
                 "prevote-reply tick={d} node={d} from={d} term={d} count={d} quorum={d}",
@@ -1495,20 +1863,19 @@ pub const Node = struct {
         }
     }
 
-    pub fn handleAppendEntries(self: *Node, ae: zen.AppendEntriesReader) RaftError!void {
-        const ae_term = ae.term();
-        const leader_id = ae.leaderId();
-        if (ae_term > self.current_term) {
-            try self.stepDown(ae_term);
-        }
-        if (ae_term < self.current_term) {
+    /// A message from `leader_id`, the leader of `term`. False: the
+    /// term is behind this node's, and the sender is told so. Else
+    /// this node follows it, and its election timeout starts over.
+    fn followLeader(self: *Node, term: u64, leader_id: NodeId) RaftError!bool {
+        if (term > self.current_term) try self.stepDown(term);
+        if (term < self.current_term) {
             try self.sendAppendEntriesReply(leader_id, .{
                 .success = false,
                 .last_index = 0,
                 .conflict_term = 0,
                 .conflict_index = self.log.lastIndex() + 1,
             });
-            return;
+            return false;
         }
 
         if (self.state != .follower and self.state != .learner) {
@@ -1517,6 +1884,27 @@ pub const Node = struct {
         self.leader_id = leader_id;
         self.elapsed_ticks = 0;
         self.resetElectionTimeout(.append_entries);
+        return true;
+    }
+
+    /// `entry` out of the message it came in, as a root of its own:
+    /// what the log keeps.
+    fn ownedEntry(
+        self: *Node,
+        entry: zen.LogEntryReader,
+    ) RaftError!zen.LogEntryBuffer {
+        var bytes: std.ArrayList(u8) = .empty;
+        errdefer bytes.deinit(self.allocator);
+        const offset = try entry.cloneInto(self.allocator, &bytes);
+        try zen.addTail(self.allocator, &bytes, zen.LogEntryReader, offset);
+        const owned = try bytes.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned);
+        return zen.LogEntryBuffer.initWithTail(self.allocator, owned, .owned);
+    }
+
+    pub fn handleAppendEntries(self: *Node, ae: zen.AppendEntriesReader) RaftError!void {
+        const leader_id = ae.leaderId();
+        if (!try self.followLeader(ae.term(), leader_id)) return;
 
         if (ae.prevLogIndex() > 0) {
             const prev_term_opt = try self.log.term(ae.prevLogIndex());
@@ -1525,7 +1913,10 @@ pub const Node = struct {
                     .success = false,
                     .last_index = 0,
                     .conflict_term = prev_term_opt orelse 0,
-                    .conflict_index = if (prev_term_opt) |t| self.log.firstIndexOfTerm(t) else self.log.lastIndex() + 1,
+                    .conflict_index = if (prev_term_opt) |t|
+                        self.log.firstIndexOfTerm(t)
+                    else
+                        self.afterWhatIsHeld(ae.prevLogIndex()),
                 });
                 return;
             }
@@ -1554,16 +1945,9 @@ pub const Node = struct {
 
             const start_idx: usize = if (append_from) |v| v else ae_entries_len;
             for (start_idx..ae_entries_len) |append_idx| {
-                const entry_reader = try ae.entriesAt(@intCast(append_idx));
-                var entry_bytes: std.ArrayList(u8) = .empty;
-                errdefer entry_bytes.deinit(self.allocator);
-
-                const entry_off =
-                    try entry_reader.cloneInto(self.allocator, &entry_bytes);
-                try zen.addTail(self.allocator, &entry_bytes, zen.LogEntryReader, entry_off);
-                const owned = try entry_bytes.toOwnedSlice(self.allocator);
-
-                const entry = try zen.LogEntryBuffer.initWithTail(self.allocator, owned, .owned);
+                const reader = try ae.entriesAt(@intCast(append_idx));
+                var entry = try self.ownedEntry(reader);
+                errdefer entry.deinit();
                 try entries_to_append.append(self.allocator, entry);
             }
             if (entries_to_append.items.len > 0) {
@@ -1576,23 +1960,164 @@ pub const Node = struct {
             }
         }
 
-        // utils.logEvery(.debug, 10, "node {d}: handleAE entries={d} " ++
-        //     "leaderCommit={d} ci={d} lastIndex={d}", .{
-        //     self.id, ae_entries_len, ae.leaderCommit(), self.commit_index.load(), self.log.lastIndex(),
-        // });
-
-        if (ae.leaderCommit() > self.commit_index.load()) {
-            const last_index = self.log.lastIndex();
-            const new_ci = if (ae.leaderCommit() < last_index) ae.leaderCommit() else last_index;
-            dbg("node {d}: advancing commit_index {d} -> {d}", .{ self.id, self.commit_index.load(), new_ci });
+        // What this message showed the log to share with the leader's:
+        // up to the last of its entries, or with none the entry before
+        // them. The log may go on past that with entries of a deposed
+        // leader, this node as likely as another, which the next
+        // message replaces: they are not committed by the leader's
+        // index, and not reported as held. The index is read off the
+        // entry: a leader whose log is cut below its snapshot sends
+        // its first entries after an earlier `prev_log_index`.
+        const matched = if (ae_entries_len == 0)
+            ae.prevLogIndex()
+        else
+            (try ae.entriesAt(ae_entries_len - 1)).index();
+        const new_ci = @min(ae.leaderCommit(), matched);
+        if (new_ci > self.commit_index.load()) {
+            dbg("node {d}: advancing commit_index {d} -> {d}", .{
+                self.id, self.commit_index.load(), new_ci,
+            });
             self.commit_index.advance(new_ci);
         }
         try self.sendAppendEntriesReply(leader_id, .{
             .success = true,
-            .last_index = self.log.lastIndex(),
+            .last_index = matched,
             .conflict_term = 0,
             .conflict_index = 0,
         });
+    }
+
+    fn needsSnapshot(self: *Node) bool {
+        return if (self.state_machine) |sm| sm.needsSnapshot() else false;
+    }
+
+    /// The leader's snapshot, sent because entries cannot bring this
+    /// node up. A log that holds the entry the snapshot covers, or a
+    /// snapshot of its own at or past it, needs nothing but more
+    /// entries, and says so, unless the state machine asked: then the
+    /// snapshot is installed by naming the leader's entry for it, once
+    /// the log has that, and the log is kept, since entries in it may
+    /// be committed on the strength of this node holding them.
+    ///
+    /// Any other log is behind the snapshot or parted from the
+    /// leader's below it. Nothing in it from the snapshot's index on
+    /// is committed and everything below is in the snapshot, so it
+    /// starts over from the snapshot.
+    ///
+    /// Installed either way, the snapshot is not what the state
+    /// machine holds: the node stops (`stopToLoad`).
+    fn handleInstallSnapshot(
+        self: *Node,
+        is: zen.InstallSnapshotReader,
+    ) RaftError!void {
+        const leader_id = is.leaderId();
+        if (!try self.followLeader(is.term(), leader_id)) return;
+
+        const base = is.baseEntry() orelse return RaftError.InvalidMessage;
+        const index = base.index();
+        const named = self.log.hardState().snapshot_entry_index;
+        const held = self.log.snapshotIndex() >= index or
+            try self.holds(index, base.term());
+        if (!held) {
+            // An entry named as the snapshot is committed, and the
+            // leader's snapshot covers every such entry it has.
+            if (named >= index) return RaftError.InvalidMessage;
+
+            try self.startOverFrom(base);
+            return self.stopToLoad(index);
+        }
+
+        const entry_index = is.entryIndex();
+        if (self.needsSnapshot() and entry_index > named and
+            try self.holds(entry_index, is.entryTerm()))
+        {
+            try self.installSnapshot(base.data(), entry_index);
+            return self.stopToLoad(index);
+        }
+
+        try self.sendAppendEntriesReply(leader_id, .{
+            .success = true,
+            .last_index = index,
+            .conflict_term = 0,
+            .conflict_index = 0,
+        });
+    }
+
+    /// Where a leader that asked about `prev_index`, which this log
+    /// does not hold, sends from next. Past the end is past the log's
+    /// last entry. Below its start is under the snapshot, where every
+    /// entry is committed and so the leader's: the entry at the
+    /// snapshot's index is kept, and the leader's next message is
+    /// checked against that one. Naming the end there would send the
+    /// leader back and forth between a tail it does not share and a
+    /// start it cannot check.
+    fn afterWhatIsHeld(self: *Node, prev_index: u64) u64 {
+        const snap_index = self.log.snapshotIndex();
+        if (prev_index < snap_index) return snap_index + 1;
+
+        return self.log.lastIndex() + 1;
+    }
+
+    /// Whether the log holds the leader's entry at `index`, which has
+    /// `term`.
+    fn holds(self: *Node, index: u64, term: u64) RaftError!bool {
+        const own_term = (try self.log.term(index)) orelse return false;
+        return own_term == term;
+    }
+
+    /// Replace the log with `base`, a leader's snapshot as a log
+    /// entry at the index it covers. Each step is durable before the
+    /// next, and an open after any of them finds a log it can start
+    /// from: a shorter one, or one that begins at the base
+    /// (`DiskWAL.addBase`). Once the base is in, the log is no longer
+    /// this run's to go on with, named or not: the caller stops the
+    /// node whatever the rest does, and the open names the base and
+    /// cuts the log below it.
+    fn startOverFrom(self: *Node, base: zen.LogEntryReader) RaftError!void {
+        var entry = try self.ownedEntry(base);
+        defer entry.deinit();
+
+        try self.log.addBase(entry);
+        self.installSnapshot(base.data(), base.index()) catch |err| {
+            raft_log.err("node {d}: snapshot index={d} is in the log and" ++
+                " not named: {s}", .{ self.id, base.index(), @errorName(err) });
+        };
+    }
+
+    /// Name the `.snapshot` entry at `entry_index`, which carries
+    /// `payload`, as the snapshot, and cut the log below the index it
+    /// covers.
+    fn installSnapshot(
+        self: *Node,
+        payload: String,
+        entry_index: u64,
+    ) RaftError!void {
+        const reader = try zen.SnapshotReader.parseRoot(payload);
+        const snap = try reader.toStruct(self.allocator);
+        defer {
+            snap.deinit(self.allocator);
+            self.allocator.destroy(snap);
+        }
+        try self.log.setSnapshot(snap.*, entry_index);
+        self.log.compactUntil(snap.index) catch |err| {
+            raft_log.warn("compactUntil({d}): {s}", .{
+                snap.index, @errorName(err),
+            });
+        };
+    }
+
+    /// The log names a snapshot the state machine has not loaded, and
+    /// nothing held in memory, here or above, is as of it: the node
+    /// stops the way one whose log failed does, and loads the
+    /// snapshot when it is started again.
+    fn stopToLoad(self: *Node, index: u64) void {
+        raft_log.info(
+            "node {d}: snapshot index={d} installed from node {?d}; " ++
+                "stopping to load it",
+            .{ self.id, index, self.leader_id },
+        );
+        self.adopted_snapshot = true;
+        self.shutdown.fail();
     }
 
     pub fn handleAppendEntriesReply(self: *Node, aer: zen.AppendEntriesReplyReader) RaftError!void {
@@ -1608,14 +2133,21 @@ pub const Node = struct {
         const from = aer.from();
         // The peer's oldest read rides on every reply, accepted or not.
         if (self.peers.getPtr(from)) |state| {
+            state.heard_tick = self.tick_count;
             state.min_read_ts = aer.minReadTs();
-            state.min_read_tick = self.tick_count;
+            state.snapshot_index = aer.snapshotIndex();
+            state.needs_snapshot = aer.needsSnapshot();
         }
         if (!aer.success()) {
             if (self.peers.getPtr(from)) |state| {
                 const conflict_index = aer.conflictIndex();
                 if (conflict_index > 0) {
-                    state.next_index = conflict_index;
+                    // Never past this log's end, where a peer with a
+                    // longer one may point.
+                    state.next_index = @min(
+                        conflict_index,
+                        self.log.lastIndex() + 1,
+                    );
                 } else if (state.next_index > 1) {
                     state.next_index -= 1;
                 }
@@ -1623,10 +2155,12 @@ pub const Node = struct {
             return;
         }
 
+        // A reply names what its message covered, and one to an older
+        // message may come after one to a newer: what the peer holds
+        // never goes back within a term.
         if (self.peers.getPtr(from)) |state| {
-            const last_idx = aer.lastIndex();
-            state.last_index = last_idx;
-            state.next_index = last_idx + 1;
+            state.last_index = @max(state.last_index, aer.lastIndex());
+            state.next_index = state.last_index + 1;
         }
     }
 
@@ -1789,6 +2323,8 @@ pub const Node = struct {
         requests: []ProposalRequest,
     ) RaftError!void {
         if (self.state != .leader) return RaftError.NotLeader;
+        // Removed, and about to stop (`leaveSoon`).
+        if (self.leave_tick != 0) return RaftError.NotLeader;
         if (requests.len == 0) return;
 
         // Sub-phase: propose_build — walk requests, validate + serialize each
@@ -1911,6 +2447,14 @@ pub const Node = struct {
         in_batch: bool,
     ) ?CommitStatus {
         if (self.pending_conf_change or in_batch) return .pending_conf_change;
+        // This log may hold a conf entry of an earlier term that is
+        // not committed. A second change beside it has two in the
+        // air, and the majorities before and after two changes need
+        // not share a node. Behind a committed entry of this term,
+        // with the conf entries below it applied, none is left.
+        // Bootstrap's own add is the log's first entry.
+        if (self.log.lastTerm() != 0 and !self.leadsCommitted())
+            return .pending_conf_change;
 
         // A conf change is a few dozen bytes, far under what `propose`
         // compresses; one that arrives compressed is not one, and
@@ -1926,6 +2470,7 @@ pub const Node = struct {
             // The node may add itself (bootstrap). A peer that exists
             // gets a new address through update_addr.
             .add_voter, .add_learner => {
+                if (self.removed.contains(cc.nodeId())) return .removed_node;
                 if (!addrParses(cc.addr())) return .invalid_addr;
                 const is_peer = self.peers.contains(cc.nodeId());
                 if (cc.nodeId() != self.id and is_peer) return .existing_node;
@@ -2002,7 +2547,7 @@ pub const Node = struct {
         // the main loop; it is light enough not to matter.
         var g = fiber.Group(void).init(self.allocator);
         defer g.deinit();
-        try g.ensureTotalCapacity(6);
+        try g.ensureTotalCapacity(6 + announce_loops);
 
         try g.spawn(
             .{ .lane = .raft, .priority = .high, .worker_id = 0, .name = "raft-main" },
@@ -2025,6 +2570,11 @@ pub const Node = struct {
             commitPersistLoop,
             .{self},
         );
+        for (0..announce_loops) |_| try g.spawn(
+            .{ .lane = .raft, .name = "file-announce" },
+            announceLoop,
+            .{self},
+        );
         // Reacts to the shutdown signal (from wherever it fires) by closing
         // everything the loops above can park on, then exits with them.
         try g.spawn(.{ .lane = .raft }, shutdownWatchLoop, .{self});
@@ -2038,6 +2588,12 @@ pub const Node = struct {
         // automatically apply all the pending entries anyway. We just need to trigger it.
         while (!self.isShuttingDown()) {
             self.applyCommits();
+            // Nothing applies until the node has stopped for the
+            // leader's snapshot and started again.
+            if (self.needsSnapshot()) {
+                _ = self.shutdown.waitForStart(.shutdown, null);
+                break;
+            }
             const target = self.apply_index.load(.acquire) + 1;
             self.commit_index.waitForUntimed(target) catch |err| {
                 if (err != error.Closed) {
@@ -2069,6 +2625,9 @@ pub const Node = struct {
         );
 
         while (ai < ci) {
+            // The log no longer holds what comes next here.
+            if (self.adopted_snapshot) return;
+
             utils.logEvery(.debug, 1, "applyCommits progress: ai={d} " ++
                 "ci={d} remaining={d}", .{ ai, ci, ci - ai });
             const now = nowUs();
@@ -2078,6 +2637,10 @@ pub const Node = struct {
             if (result.entries.len == 0) return;
 
             for (result.entries) |entry| {
+                // A range read begins at the log's first entry when
+                // asked for one below it; only the next one applies.
+                if (entry.index != ai + 1) return;
+
                 const reader = zen.LogEntryReader.parseRoot(entry.bytes) catch continue;
 
                 const ety = reader.entryType();
@@ -2139,6 +2702,10 @@ pub const Node = struct {
                                     });
                                 }
                                 if (self.isShuttingDown()) return;
+                                // No retry gets past a file that is
+                                // gone: the leader's snapshot does.
+                                if (self.needsSnapshot()) return;
+
                                 fiber.sleepMs(1);
                                 continue;
                             };
@@ -2461,15 +3028,18 @@ pub const Node = struct {
         self.sendEncoded(to, bytes);
     }
 
-    fn sendRequestVoteReply(self: *Node, to: NodeId, vote_granted: bool, is_prevote: bool) !void {
+    fn sendRequestVoteReply(self: *Node, to: NodeId, reply: struct {
+        vote_granted: bool = false,
+        is_prevote: bool,
+    }) !void {
         var writer = try zen.RequestVoteReplyWriter.init(self.allocator);
         defer writer.deinit();
 
         try writer.set(.{
             .term = self.current_term,
-            .vote_granted = vote_granted,
+            .vote_granted = reply.vote_granted,
             .from = self.id,
-            .is_prevote = is_prevote,
+            .is_prevote = reply.is_prevote,
         });
         const buf = try writer.finishWithTail();
         const bytes = buf.bytes orelse return zen.Error.Invalid;
@@ -2493,6 +3063,8 @@ pub const Node = struct {
             .conflict_term = opts.conflict_term,
             .conflict_index = opts.conflict_index,
             .min_read_ts = if (self.state_machine) |sm| sm.minReadTs() else 0,
+            .snapshot_index = self.log.snapshotIndex(),
+            .needs_snapshot = self.needsSnapshot(),
         });
         const buf = try writer.finishWithTail();
         const bytes = buf.bytes orelse return zen.Error.Invalid;
@@ -2575,7 +3147,23 @@ pub const Node = struct {
             }) catch return;
             defer result.deinit();
 
-            for (result.entries) |entry| {
+            // A start replays the conf entries up to the commit index
+            // it finds written (`restoreConfState`): written first,
+            // that is no fewer than were applied. Only when there is
+            // a conf entry: the write is a sync, and most commits
+            // carry none.
+            const written = self.log.hardState().commit_index;
+            const entries = result.entries;
+            if (entries.len > 0 and written < entries[entries.len - 1].index)
+                self.log.setHardState(.{ .commit_index = ci }) catch |err| {
+                    utils.logEvery(.err, 5, "node {d}: conf entries wait" ++
+                        " for the commit index to be written: {s}", .{
+                        self.id, @errorName(err),
+                    });
+                    return;
+                };
+
+            for (entries) |entry| {
                 self.conf_applied_index = entry.index;
                 const reader = zen.LogEntryReader.parseRoot(entry.bytes) catch continue;
                 if (reader.confChange()) |cc_reader| {
@@ -2593,10 +3181,21 @@ pub const Node = struct {
         }
     }
 
+    /// `cc` is committed.
     fn applyConfChange(self: *Node, cc: ConfChange) void {
         raft_log.info("node {d}: applyConfChange type={s} target={d} addr={s}", .{
             self.id, @tagName(cc.change_type), cc.node_id, cc.addr,
         });
+        const adds = switch (cc.change_type) {
+            .add_voter, .add_learner, .to_voter, .to_learner => true,
+            else => false,
+        };
+        // A snapshot's conf state is of a later index than the
+        // snapshot: the entries above it may add a node that it
+        // already names as removed. Any other entry that adds one is
+        // none a leader proposes (`confProblem`).
+        if (adds and self.removed.contains(cc.node_id)) return;
+
         if (cc.node_id == self.id) {
             // Update our own role.
             switch (cc.change_type) {
@@ -2604,21 +3203,25 @@ pub const Node = struct {
                     if (self.state == .learner) self.state = .follower;
                 },
                 .add_learner, .to_learner => self.state = .learner,
-                .remove_node => {
-                    // We've been removed from the cluster. Shut down.
-                    dbg("node {d} removed from cluster, shutting down", .{self.id});
-                    self.shutdown.startShutdown();
-                },
+                .remove_node => if (self.state == .leader)
+                    self.leaveSoon()
+                else
+                    self.leave(),
                 .update_addr => {}, // Our own address — nothing to do locally.
                 .unknown, _ => {},
             }
+            // This node counts among the voters or not from here on.
+            self.recomputeQuorum();
         } else {
             switch (cc.change_type) {
                 .add_voter => self.addPeer(cc.node_id, .voter, cc.addr),
                 .add_learner => self.addPeer(cc.node_id, .learner, cc.addr),
                 .to_voter => self.setPeerRole(cc.node_id, .voter),
                 .to_learner => self.setPeerRole(cc.node_id, .learner),
-                .remove_node => self.removePeer(cc.node_id),
+                .remove_node => {
+                    self.removePeer(cc.node_id);
+                    self.noteRemoved(cc.node_id);
+                },
                 .update_addr => self.updatePeerAddr(cc.node_id, cc.addr),
                 .unknown, _ => {},
             }
@@ -2659,6 +3262,7 @@ pub const Node = struct {
             .last_index = 0,
             .role = role,
             .addr = owned_addr,
+            .heard_tick = self.tick_count,
         }) catch {
             self.allocator.free(owned_addr);
             @panic("raft: addPeer out of memory");

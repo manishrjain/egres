@@ -34,6 +34,8 @@ pub const ConfStatePeer = schema.Table(&.{
 
 pub const ConfState = schema.Table(&.{
     .{ .id = 1, .name = "peers", .ty = schema.Array(ConfStatePeer) },
+    // The ids of the nodes that were removed: none is used again.
+    .{ .id = 2, .name = "removed", .ty = schema.Array(schema.U64) },
 });
 
 // Persisted Raft "small frequently-updated" state. All fields fit easily into
@@ -90,6 +92,14 @@ pub const Snapshot = schema.Table(&.{
     // written after this moment may belong to an entry the snapshot does
     // not cover, and an older moment only spares more files.
     .{ .id = 6, .name = "timestamp", .ty = schema.U64 },
+    // The end of the proposer's log when it proposed this. The state
+    // as of `index` is not all in what `data` names: rows of a
+    // memtable that was flushed above `index` are in a table the
+    // flush's entry installs, and every such entry is at or below
+    // this one. A node that starts from the snapshot shows rows
+    // without the ones before them until it has applied through
+    // here, and takes no reader until then. 0 when unknown.
+    .{ .id = 7, .name = "readable_index", .ty = schema.U64 },
 });
 
 // tag 0 = .any: serves both as the safe default for an uninitialized byte and
@@ -178,6 +188,14 @@ pub const AppendEntriesReply = schema.Table(&.{
     .{ .id = 1, .name = "term", .ty = schema.U64 },
     .{ .id = 2, .name = "status", .ty = schema.U16 },
     .{ .name = "success", .ty = schema.Bool(.{ .field_id = 2, .bit = 0 }) },
+    // The sender's state machine cannot go on from the snapshot it
+    // has: the store no longer holds what that names, or what an
+    // entry it must apply names. The leader answers with its own
+    // (`InstallSnapshot`).
+    .{
+        .name = "needs_snapshot",
+        .ty = schema.Bool(.{ .field_id = 2, .bit = 1 }),
+    },
     .{ .id = 3, .name = "from", .ty = schema.U64 },
     .{ .id = 4, .name = "last_index", .ty = schema.U64 },
     .{ .id = 5, .name = "conflict_term", .ty = schema.U64 },
@@ -187,6 +205,31 @@ pub const AppendEntriesReply = schema.Table(&.{
     // snapshot's timestamp, the read floor, at or below what every
     // voter reports. 0: nothing to report.
     .{ .id = 7, .name = "min_read_ts", .ty = schema.U64 },
+    // The index of the snapshot the sender has installed, which is
+    // where its next restart begins: the leader deletes from the
+    // shared store only what no member it hears from reads at a
+    // restart. 0: none yet.
+    .{ .id = 8, .name = "snapshot_index", .ty = schema.U64 },
+});
+
+// The leader's snapshot, for a member that entries cannot bring up:
+// one whose next entry the leader's log no longer holds, or one that
+// asked (`AppendEntriesReply.needs_snapshot`). The state itself is in
+// the store every member reads, so this names it and no more.
+pub const InstallSnapshot = schema.Table(&.{
+    .{ .id = 1, .name = "term", .ty = schema.U64 },
+    .{ .id = 2, .name = "leader_id", .ty = schema.U64 },
+    // An entry of type `.snapshot`, carrying the Snapshot, at the
+    // index that snapshot covers and with the term and timestamp of
+    // the leader's entry there: what a receiver whose log does not
+    // reach that index, or parted from the leader's below it, starts
+    // its log over from (`DiskWAL.addBase`).
+    .{ .id = 3, .name = "base_entry", .ty = LogEntry },
+    // The leader's own `.snapshot` entry for it, above the index it
+    // covers. A receiver whose log holds that entry installs the
+    // snapshot by naming it, and keeps its log.
+    .{ .id = 4, .name = "entry_index", .ty = schema.U64 },
+    .{ .id = 5, .name = "entry_term", .ty = schema.U64 },
 });
 
 pub const TransportHandshake = schema.Table(&.{
@@ -273,4 +316,5 @@ pub const records: []const schema.Named = &.{
     .{ .name = "AnnounceFiles", .ty = AnnounceFiles, .id = tableId(16) },
     .{ .name = "AnnounceFilesResp", .ty = AnnounceFilesResp, .id = tableId(17) },
     .{ .name = "FileRef", .ty = FileRef, .id = tableId(18) },
+    .{ .name = "InstallSnapshot", .ty = InstallSnapshot, .id = tableId(19) },
 };

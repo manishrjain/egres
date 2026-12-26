@@ -1166,13 +1166,16 @@ pub const DiskWAL = struct {
         if (update.current_term) |v| next.current_term = v;
         if (update.voted_for) |v| next.voted_for = v;
         if (update.raft_id) |v| next.raft_id = v;
-        if (update.commit_index) |v| next.commit_index = v;
+        // Never back: one caller writes it before a conf entry takes
+        // effect, and another's older reading must not undo that.
+        if (update.commit_index) |v|
+            next.commit_index = @max(next.commit_index, v);
         self.meta.setHardState(next) catch |err| return mapToRaftLogError(err);
     }
 
     /// The installed snapshot. Valid until the next `setSnapshot`,
     /// which another fiber may run: a caller that is not the one
-    /// installing snapshots takes `snapshotIndex` or `cloneSnapshot`.
+    /// installing snapshots takes `snapshotIndex` or `marshalSnapshot`.
     pub fn snapshot(self: *DiskWAL) *const Snapshot {
         self.mu.lockShared(@src());
         defer self.mu.unlockShared();
@@ -1186,11 +1189,11 @@ pub const DiskWAL = struct {
         return self.snap.index;
     }
 
-    /// A copy of the installed snapshot, the caller's to destroy.
-    pub fn cloneSnapshot(self: *DiskWAL) RaftLogError!*Snapshot {
+    /// The installed snapshot as bytes, the caller's to free.
+    pub fn marshalSnapshot(self: *DiskWAL, alloc: std.mem.Allocator) ![]u8 {
         self.mu.lockShared(@src());
         defer self.mu.unlockShared();
-        return self.snap.clone(self.allocator);
+        return zen.marshalRoot(alloc, self.snap.*);
     }
 
     /// Install `snap`, which the `.snapshot` entry at `entry_index`

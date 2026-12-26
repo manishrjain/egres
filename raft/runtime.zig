@@ -63,6 +63,8 @@ pub fn requestJoin(
     try Transport.sendHandshake(conn, cluster_id, node_id, .p0, .join);
     const hs = try Transport.recvHandshake(conn);
     if (hs.cluster_id != cluster_id) return error.ClusterMismatch;
+    // The id is one the cluster removed, and never takes back.
+    if (hs.purpose == .removed) return error.NodeRemoved;
 
     // Temporary Serial connection for the join exchange.
     const s = try Serial.init(allocator, conn);
@@ -109,6 +111,8 @@ pub fn joinCluster(
             log.info("joinCluster: trying seed {s}", .{target});
             var resp = requestJoin(allocator, target, cluster_id, node_id, self_addr) catch |err| {
                 log.err("joinCluster: requestJoin to {s} failed: {s}", .{ target, @errorName(err) });
+                if (err == error.NodeRemoved) return err;
+
                 continue;
             };
             defer resp.deinit();
@@ -130,6 +134,8 @@ pub fn joinCluster(
                     log.info("joinCluster: redirecting to leader at {s}", .{leader_addr});
                     var resp2 = requestJoin(allocator, leader_addr, cluster_id, node_id, self_addr) catch |err| {
                         log.err("joinCluster: redirect requestJoin failed: {s}", .{@errorName(err)});
+                        if (err == error.NodeRemoved) return err;
+
                         continue;
                     };
                     defer resp2.deinit();

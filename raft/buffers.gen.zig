@@ -80,6 +80,7 @@ pub fn parseMessageWithTail(buf: []const u8) Error!MessageReader {
         AnnounceFilesReader.TABLE_ID => .{ .AnnounceFiles = try AnnounceFilesReader.init(payload_buf, 0) },
         AnnounceFilesRespReader.TABLE_ID => .{ .AnnounceFilesResp = try AnnounceFilesRespReader.init(payload_buf, 0) },
         FileRefReader.TABLE_ID => .{ .FileRef = try FileRefReader.init(payload_buf, 0) },
+        InstallSnapshotReader.TABLE_ID => .{ .InstallSnapshot = try InstallSnapshotReader.init(payload_buf, 0) },
         else => zbuf.Error.Invalid,
     };
 }
@@ -103,6 +104,7 @@ pub const MessageReader = union(enum) {
     AnnounceFiles: AnnounceFilesReader,
     AnnounceFilesResp: AnnounceFilesRespReader,
     FileRef: FileRefReader,
+    InstallSnapshot: InstallSnapshotReader,
 };
 
 pub const ConfChangeStruct = struct {
@@ -1134,6 +1136,7 @@ pub const AppendEntriesWriter = struct {
 pub const AppendEntriesReplyStruct = struct {
     pub const TABLE_ID: u16 = 42246;
     success: bool = false,
+    needs_snapshot: bool = false,
     term: u64 = 0,
     status: u16 = 0,
     from: u64 = 0,
@@ -1141,6 +1144,7 @@ pub const AppendEntriesReplyStruct = struct {
     conflict_term: u64 = 0,
     conflict_index: u64 = 0,
     min_read_ts: u64 = 0,
+    snapshot_index: u64 = 0,
     pub fn deinit(self: *AppendEntriesReplyStruct, alloc: std.mem.Allocator) void {
         _ = self;
         _ = alloc;
@@ -1154,6 +1158,7 @@ pub const AppendEntriesReplyStruct = struct {
     pub fn cloneValue(self: AppendEntriesReplyStruct, alloc: std.mem.Allocator) Error!AppendEntriesReplyStruct {
         var s = AppendEntriesReplyStruct{
             .success = self.success,
+            .needs_snapshot = self.needs_snapshot,
             .term = self.term,
             .status = self.status,
             .from = self.from,
@@ -1161,6 +1166,7 @@ pub const AppendEntriesReplyStruct = struct {
             .conflict_term = self.conflict_term,
             .conflict_index = self.conflict_index,
             .min_read_ts = self.min_read_ts,
+            .snapshot_index = self.snapshot_index,
         };
         errdefer s.deinit(alloc);
         return s;
@@ -1182,7 +1188,9 @@ pub const AppendEntriesReplyStruct = struct {
         try writer.setConflictTerm(self.conflict_term);
         try writer.setConflictIndex(self.conflict_index);
         try writer.setMinReadTs(self.min_read_ts);
+        try writer.setSnapshotIndex(self.snapshot_index);
         try writer.setSuccess(self.success);
+        try writer.setNeedsSnapshot(self.needs_snapshot);
         const result = try writer.finish();
         return result.offset;
     }
@@ -1193,7 +1201,7 @@ pub const AppendEntriesReplyReader = struct {
     t: zbuf.Table,
 
     pub const TABLE_ID: u16 = 42246;
-    pub const SIZE_BYTES: u16 = 52;
+    pub const SIZE_BYTES: u16 = 60;
 
     pub fn parseRoot(buf: []const u8) Error!Self {
         return .{ .t = try zbuf.Table.parseRoot(buf, TABLE_ID) };
@@ -1205,6 +1213,10 @@ pub const AppendEntriesReplyReader = struct {
 
     pub fn success(self: Self) bool {
         return self.t.hasBit(u16, 10, 0);
+    }
+
+    pub fn needsSnapshot(self: Self) bool {
+        return self.t.hasBit(u16, 10, 1);
     }
 
     pub fn term(self: Self) u64 {
@@ -1239,9 +1251,14 @@ pub const AppendEntriesReplyReader = struct {
         return self.t.scalar(u64, 44);
     }
 
+    pub fn snapshotIndex(self: Self) u64 {
+        return self.t.scalar(u64, 52);
+    }
+
     pub fn cloneInto(self: Self, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) Error!u32 {
         var writer = try AppendEntriesReplyWriter.initWithBuf(alloc, out);
         try writer.setSuccess(self.success());
+        try writer.setNeedsSnapshot(self.needsSnapshot());
         try writer.setTerm(self.term());
         try writer.setStatus(self.status());
         try writer.setFrom(self.from());
@@ -1249,6 +1266,7 @@ pub const AppendEntriesReplyReader = struct {
         try writer.setConflictTerm(self.conflictTerm());
         try writer.setConflictIndex(self.conflictIndex());
         try writer.setMinReadTs(self.minReadTs());
+        try writer.setSnapshotIndex(self.snapshotIndex());
         const result = try writer.finish();
         return result.offset;
     }
@@ -1259,6 +1277,7 @@ pub const AppendEntriesReplyReader = struct {
     pub fn toStructValue(self: Self, alloc: std.mem.Allocator) Error!AppendEntriesReplyStruct {
         var s = AppendEntriesReplyStruct{
             .success = self.success(),
+            .needs_snapshot = self.needsSnapshot(),
             .term = self.term(),
             .status = self.status(),
             .from = self.from(),
@@ -1266,6 +1285,7 @@ pub const AppendEntriesReplyReader = struct {
             .conflict_term = self.conflictTerm(),
             .conflict_index = self.conflictIndex(),
             .min_read_ts = self.minReadTs(),
+            .snapshot_index = self.snapshotIndex(),
         };
         errdefer s.deinit(alloc);
         return s;
@@ -1285,7 +1305,7 @@ pub const AppendEntriesReplyWriter = struct {
     w: zbuf.TableWriter,
 
     pub const TABLE_ID: u16 = 42246;
-    pub const SIZE_BYTES: u16 = 52;
+    pub const SIZE_BYTES: u16 = 60;
     /// Slots of nested tables, null until set.
     const child_slots = [_]u16{};
 
@@ -1299,6 +1319,10 @@ pub const AppendEntriesReplyWriter = struct {
 
     pub fn setSuccess(self: *Self, v: bool) Error!void {
         return self.w.setBit(u16, 10, 0, v);
+    }
+
+    pub fn setNeedsSnapshot(self: *Self, v: bool) Error!void {
+        return self.w.setBit(u16, 10, 1, v);
     }
 
     pub fn setTerm(self: *Self, v: u64) Error!void {
@@ -1341,12 +1365,17 @@ pub const AppendEntriesReplyWriter = struct {
         return self.w.setScalar(u64, 44, v);
     }
 
+    pub fn setSnapshotIndex(self: *Self, v: u64) Error!void {
+        return self.w.setScalar(u64, 52, v);
+    }
+
     pub fn set(self: *Self, values: anytype) Error!void {
         const Values = @TypeOf(values);
         if (@typeInfo(Values) != .@"struct") {
             @compileError("set() expects a struct literal like .{ .field = value }");
         }
         if (@hasField(Values, "success")) try self.setSuccess(@field(values, "success"));
+        if (@hasField(Values, "needs_snapshot")) try self.setNeedsSnapshot(@field(values, "needs_snapshot"));
         if (@hasField(Values, "term")) try self.setTerm(@field(values, "term"));
         if (@hasField(Values, "status")) try self.setStatus(@field(values, "status"));
         if (@hasField(Values, "from")) try self.setFrom(@field(values, "from"));
@@ -1354,6 +1383,7 @@ pub const AppendEntriesReplyWriter = struct {
         if (@hasField(Values, "conflict_term")) try self.setConflictTerm(@field(values, "conflict_term"));
         if (@hasField(Values, "conflict_index")) try self.setConflictIndex(@field(values, "conflict_index"));
         if (@hasField(Values, "min_read_ts")) try self.setMinReadTs(@field(values, "min_read_ts"));
+        if (@hasField(Values, "snapshot_index")) try self.setSnapshotIndex(@field(values, "snapshot_index"));
     }
 
     pub fn finish(self: *Self) Error!AppendEntriesReplyBuffer {
@@ -2023,10 +2053,13 @@ pub const ConfStatePeerWriter = struct {
 pub const ConfStateStruct = struct {
     pub const TABLE_ID: u16 = 42251;
     peers: []ConfStatePeerStruct = &.{},
+    removed: []u64 = &.{},
     pub fn deinit(self: *ConfStateStruct, alloc: std.mem.Allocator) void {
         for (self.peers) |*_b| _b.deinit(alloc);
         alloc.free(self.peers);
         self.peers = &.{};
+        alloc.free(self.removed);
+        self.removed = &.{};
     }
 
     pub fn destroy(self: *ConfStateStruct, alloc: std.mem.Allocator) void {
@@ -2037,6 +2070,7 @@ pub const ConfStateStruct = struct {
     pub fn cloneValue(self: ConfStateStruct, alloc: std.mem.Allocator) Error!ConfStateStruct {
         var s = ConfStateStruct{};
         errdefer s.deinit(alloc);
+        s.removed = try alloc.dupe(u64, self.removed);
         {
             s.peers = try alloc.alloc(ConfStatePeerStruct, self.peers.len);
             @memset(s.peers, .{});
@@ -2064,6 +2098,7 @@ pub const ConfStateStruct = struct {
             }
             try writer.setPeers(offsets);
         }
+        if (self.removed.len > 0) try writer.setRemoved(self.removed);
         const result = try writer.finish();
         return result.offset;
     }
@@ -2074,7 +2109,7 @@ pub const ConfStateReader = struct {
     t: zbuf.Table,
 
     pub const TABLE_ID: u16 = 42251;
-    pub const SIZE_BYTES: u16 = 10;
+    pub const SIZE_BYTES: u16 = 18;
 
     pub fn parseRoot(buf: []const u8) Error!Self {
         return .{ .t = try zbuf.Table.parseRoot(buf, TABLE_ID) };
@@ -2092,6 +2127,18 @@ pub const ConfStateReader = struct {
         return ConfStatePeerReader.init(self.t.buf, try self.t.arrayChild(2, i));
     }
 
+    pub fn removedLen(self: Self) u32 {
+        return self.t.arrayLen(10, 8);
+    }
+
+    pub fn removedAt(self: Self, i: u32) Error!u64 {
+        return self.t.arrayScalar(u64, 10, i);
+    }
+
+    pub fn removedToSliceAlloc(self: Self, alloc: std.mem.Allocator) Error![]u64 {
+        return self.t.arrayToSliceAlloc(u64, 10, alloc);
+    }
+
     pub fn cloneInto(self: Self, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) Error!u32 {
         var writer = try ConfStateWriter.initWithBuf(alloc, out);
         const count_peers: u32 = self.peersLen();
@@ -2105,6 +2152,9 @@ pub const ConfStateReader = struct {
             }
             try writer.setPeers(child_offsets_peers);
         }
+        const values_removed = try self.removedToSliceAlloc(alloc);
+        defer alloc.free(values_removed);
+        if (values_removed.len > 0) try writer.setRemoved(values_removed);
         const result = try writer.finish();
         return result.offset;
     }
@@ -2115,10 +2165,12 @@ pub const ConfStateReader = struct {
         for (0..self.peersLen()) |i| {
             try (try self.peersAt(@intCast(i))).verify();
         }
+        try self.t.verifyArray(10, 8);
     }
     pub fn toStructValue(self: Self, alloc: std.mem.Allocator) Error!ConfStateStruct {
         var s = ConfStateStruct{};
         errdefer s.deinit(alloc);
+        s.removed = try self.removedToSliceAlloc(alloc);
         {
             const _cnt = self.peersLen();
             s.peers = try alloc.alloc(ConfStatePeerStruct, @intCast(_cnt));
@@ -2145,7 +2197,7 @@ pub const ConfStateWriter = struct {
     w: zbuf.TableWriter,
 
     pub const TABLE_ID: u16 = 42251;
-    pub const SIZE_BYTES: u16 = 10;
+    pub const SIZE_BYTES: u16 = 18;
     /// Slots of nested tables, null until set.
     const child_slots = [_]u16{};
 
@@ -2161,12 +2213,17 @@ pub const ConfStateWriter = struct {
         return self.w.setArray(u32, 2, values);
     }
 
+    pub fn setRemoved(self: *Self, values: []const u64) Error!void {
+        return self.w.setArray(u64, 10, values);
+    }
+
     pub fn set(self: *Self, values: anytype) Error!void {
         const Values = @TypeOf(values);
         if (@typeInfo(Values) != .@"struct") {
             @compileError("set() expects a struct literal like .{ .field = value }");
         }
         if (@hasField(Values, "peers")) try self.setPeers(@field(values, "peers"));
+        if (@hasField(Values, "removed")) try self.setRemoved(@field(values, "removed"));
     }
 
     pub fn finish(self: *Self) Error!ConfStateBuffer {
@@ -2388,6 +2445,7 @@ pub const SnapshotStruct = struct {
     conf_state: ?ConfStateStruct = null,
     oldest_memtable_index: u64 = 0,
     timestamp: u64 = 0,
+    readable_index: u64 = 0,
     pub fn deinit(self: *SnapshotStruct, alloc: std.mem.Allocator) void {
         alloc.free(self.data);
         self.data = &.{};
@@ -2406,6 +2464,7 @@ pub const SnapshotStruct = struct {
             .term = self.term,
             .oldest_memtable_index = self.oldest_memtable_index,
             .timestamp = self.timestamp,
+            .readable_index = self.readable_index,
         };
         errdefer s.deinit(alloc);
         s.data = try alloc.dupe(u8, self.data);
@@ -2433,6 +2492,7 @@ pub const SnapshotStruct = struct {
         }
         try writer.setOldestMemtableIndex(self.oldest_memtable_index);
         try writer.setTimestamp(self.timestamp);
+        try writer.setReadableIndex(self.readable_index);
         const result = try writer.finish();
         return result.offset;
     }
@@ -2443,7 +2503,7 @@ pub const SnapshotReader = struct {
     t: zbuf.Table,
 
     pub const TABLE_ID: u16 = 42253;
-    pub const SIZE_BYTES: u16 = 46;
+    pub const SIZE_BYTES: u16 = 54;
 
     pub fn parseRoot(buf: []const u8) Error!Self {
         return .{ .t = try zbuf.Table.parseRoot(buf, TABLE_ID) };
@@ -2478,6 +2538,10 @@ pub const SnapshotReader = struct {
         return self.t.scalar(u64, 38);
     }
 
+    pub fn readableIndex(self: Self) u64 {
+        return self.t.scalar(u64, 46);
+    }
+
     pub fn cloneInto(self: Self, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) Error!u32 {
         var writer = try SnapshotWriter.initWithBuf(alloc, out);
         try writer.setIndex(self.index());
@@ -2489,6 +2553,7 @@ pub const SnapshotReader = struct {
         }
         try writer.setOldestMemtableIndex(self.oldestMemtableIndex());
         try writer.setTimestamp(self.timestamp());
+        try writer.setReadableIndex(self.readableIndex());
         const result = try writer.finish();
         return result.offset;
     }
@@ -2504,6 +2569,7 @@ pub const SnapshotReader = struct {
             .term = self.term(),
             .oldest_memtable_index = self.oldestMemtableIndex(),
             .timestamp = self.timestamp(),
+            .readable_index = self.readableIndex(),
         };
         errdefer s.deinit(alloc);
         s.data = try alloc.dupe(u8, self.data());
@@ -2527,7 +2593,7 @@ pub const SnapshotWriter = struct {
     w: zbuf.TableWriter,
 
     pub const TABLE_ID: u16 = 42253;
-    pub const SIZE_BYTES: u16 = 46;
+    pub const SIZE_BYTES: u16 = 54;
     /// Slots of nested tables, null until set.
     const child_slots = [_]u16{26};
 
@@ -2563,6 +2629,10 @@ pub const SnapshotWriter = struct {
         return self.w.setScalar(u64, 38, v);
     }
 
+    pub fn setReadableIndex(self: *Self, v: u64) Error!void {
+        return self.w.setScalar(u64, 46, v);
+    }
+
     pub fn set(self: *Self, values: anytype) Error!void {
         const Values = @TypeOf(values);
         if (@typeInfo(Values) != .@"struct") {
@@ -2574,6 +2644,7 @@ pub const SnapshotWriter = struct {
         if (@hasField(Values, "conf_state")) try self.setConfState(@field(values, "conf_state"));
         if (@hasField(Values, "oldest_memtable_index")) try self.setOldestMemtableIndex(@field(values, "oldest_memtable_index"));
         if (@hasField(Values, "timestamp")) try self.setTimestamp(@field(values, "timestamp"));
+        if (@hasField(Values, "readable_index")) try self.setReadableIndex(@field(values, "readable_index"));
     }
 
     pub fn finish(self: *Self) Error!SnapshotBuffer {
@@ -3489,6 +3560,200 @@ pub const FileRefWriter = struct {
     /// first on an empty buffer.
     pub fn finishWithTail(self: *Self) Error!FileRefBuffer {
         return self.w.finishWithTail(FileRefBuffer, TABLE_ID);
+    }
+
+    pub fn deinit(self: *Self) void {
+        self.w.deinit();
+    }
+};
+
+pub const InstallSnapshotStruct = struct {
+    pub const TABLE_ID: u16 = 42259;
+    term: u64 = 0,
+    leader_id: u64 = 0,
+    base_entry: ?LogEntryStruct = null,
+    entry_index: u64 = 0,
+    entry_term: u64 = 0,
+    pub fn deinit(self: *InstallSnapshotStruct, alloc: std.mem.Allocator) void {
+        if (self.base_entry) |*_bf| _bf.deinit(alloc);
+        self.base_entry = null;
+    }
+
+    pub fn destroy(self: *InstallSnapshotStruct, alloc: std.mem.Allocator) void {
+        self.deinit(alloc);
+        alloc.destroy(self);
+    }
+
+    pub fn cloneValue(self: InstallSnapshotStruct, alloc: std.mem.Allocator) Error!InstallSnapshotStruct {
+        var s = InstallSnapshotStruct{
+            .term = self.term,
+            .leader_id = self.leader_id,
+            .entry_index = self.entry_index,
+            .entry_term = self.entry_term,
+        };
+        errdefer s.deinit(alloc);
+        if (self.base_entry) |_child| {
+            s.base_entry = try _child.cloneValue(alloc);
+        }
+        return s;
+    }
+
+    pub fn clone(self: InstallSnapshotStruct, alloc: std.mem.Allocator) Error!*InstallSnapshotStruct {
+        const ptr = try alloc.create(InstallSnapshotStruct);
+        errdefer alloc.destroy(ptr);
+        ptr.* = try self.cloneValue(alloc);
+        return ptr;
+    }
+
+    pub fn marshalTo(self: InstallSnapshotStruct, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) Error!u32 {
+        var writer = try InstallSnapshotWriter.initWithBuf(alloc, out);
+        try writer.setTerm(self.term);
+        try writer.setLeaderId(self.leader_id);
+        if (self.base_entry) |child| {
+            const child_off = try child.marshalTo(alloc, out);
+            try writer.setBaseEntry(child_off);
+        }
+        try writer.setEntryIndex(self.entry_index);
+        try writer.setEntryTerm(self.entry_term);
+        const result = try writer.finish();
+        return result.offset;
+    }
+};
+
+pub const InstallSnapshotReader = struct {
+    const Self = @This();
+    t: zbuf.Table,
+
+    pub const TABLE_ID: u16 = 42259;
+    pub const SIZE_BYTES: u16 = 38;
+
+    pub fn parseRoot(buf: []const u8) Error!Self {
+        return .{ .t = try zbuf.Table.parseRoot(buf, TABLE_ID) };
+    }
+
+    pub fn init(buf: []const u8, base: u32) Error!Self {
+        return .{ .t = try zbuf.Table.init(buf, base) };
+    }
+
+    pub fn term(self: Self) u64 {
+        return self.t.scalar(u64, 2);
+    }
+
+    pub fn leaderId(self: Self) u64 {
+        return self.t.scalar(u64, 10);
+    }
+
+    pub fn baseEntry(self: Self) ?LogEntryReader {
+        const off = self.t.child(18) orelse return null;
+        return LogEntryReader.init(self.t.buf, off) catch null;
+    }
+
+    pub fn entryIndex(self: Self) u64 {
+        return self.t.scalar(u64, 22);
+    }
+
+    pub fn entryTerm(self: Self) u64 {
+        return self.t.scalar(u64, 30);
+    }
+
+    pub fn cloneInto(self: Self, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) Error!u32 {
+        var writer = try InstallSnapshotWriter.initWithBuf(alloc, out);
+        try writer.setTerm(self.term());
+        try writer.setLeaderId(self.leaderId());
+        if (self.baseEntry()) |child| {
+            const child_off = try child.cloneInto(alloc, out);
+            try writer.setBaseEntry(child_off);
+        }
+        try writer.setEntryIndex(self.entryIndex());
+        try writer.setEntryTerm(self.entryTerm());
+        const result = try writer.finish();
+        return result.offset;
+    }
+
+    pub fn verify(self: Self) Error!void {
+        try self.t.verifyHeader();
+        if (self.baseEntry()) |child_view| try child_view.verify();
+    }
+    pub fn toStructValue(self: Self, alloc: std.mem.Allocator) Error!InstallSnapshotStruct {
+        var s = InstallSnapshotStruct{
+            .term = self.term(),
+            .leader_id = self.leaderId(),
+            .entry_index = self.entryIndex(),
+            .entry_term = self.entryTerm(),
+        };
+        errdefer s.deinit(alloc);
+        if (self.baseEntry()) |_child| {
+            s.base_entry = try _child.toStructValue(alloc);
+        }
+        return s;
+    }
+    pub fn toStruct(self: Self, alloc: std.mem.Allocator) Error!*InstallSnapshotStruct {
+        const ptr = try alloc.create(InstallSnapshotStruct);
+        errdefer alloc.destroy(ptr);
+        ptr.* = try self.toStructValue(alloc);
+        return ptr;
+    }
+};
+
+pub const InstallSnapshotBuffer = zbuf.Buffer(InstallSnapshotReader);
+
+pub const InstallSnapshotWriter = struct {
+    const Self = @This();
+    w: zbuf.TableWriter,
+
+    pub const TABLE_ID: u16 = 42259;
+    pub const SIZE_BYTES: u16 = 38;
+    /// Slots of nested tables, null until set.
+    const child_slots = [_]u16{18};
+
+    pub fn initWithBuf(alloc: std.mem.Allocator, buf: *std.ArrayList(u8)) Error!Self {
+        return .{ .w = try zbuf.TableWriter.initWithBuf(alloc, buf, SIZE_BYTES, &child_slots) };
+    }
+
+    pub fn init(alloc: std.mem.Allocator) Error!Self {
+        return .{ .w = try zbuf.TableWriter.init(alloc, SIZE_BYTES, &child_slots) };
+    }
+
+    pub fn setTerm(self: *Self, v: u64) Error!void {
+        return self.w.setScalar(u64, 2, v);
+    }
+
+    pub fn setLeaderId(self: *Self, v: u64) Error!void {
+        return self.w.setScalar(u64, 10, v);
+    }
+
+    pub fn setBaseEntry(self: *Self, child_off: u32) Error!void {
+        return self.w.setChild(18, child_off);
+    }
+
+    pub fn setEntryIndex(self: *Self, v: u64) Error!void {
+        return self.w.setScalar(u64, 22, v);
+    }
+
+    pub fn setEntryTerm(self: *Self, v: u64) Error!void {
+        return self.w.setScalar(u64, 30, v);
+    }
+
+    pub fn set(self: *Self, values: anytype) Error!void {
+        const Values = @TypeOf(values);
+        if (@typeInfo(Values) != .@"struct") {
+            @compileError("set() expects a struct literal like .{ .field = value }");
+        }
+        if (@hasField(Values, "term")) try self.setTerm(@field(values, "term"));
+        if (@hasField(Values, "leader_id")) try self.setLeaderId(@field(values, "leader_id"));
+        if (@hasField(Values, "base_entry")) try self.setBaseEntry(@field(values, "base_entry"));
+        if (@hasField(Values, "entry_index")) try self.setEntryIndex(@field(values, "entry_index"));
+        if (@hasField(Values, "entry_term")) try self.setEntryTerm(@field(values, "entry_term"));
+    }
+
+    pub fn finish(self: *Self) Error!InstallSnapshotBuffer {
+        return self.w.finish(InstallSnapshotBuffer);
+    }
+
+    /// Root must be at payload offset 0: initialize the root writer
+    /// first on an empty buffer.
+    pub fn finishWithTail(self: *Self) Error!InstallSnapshotBuffer {
+        return self.w.finishWithTail(InstallSnapshotBuffer, TABLE_ID);
     }
 
     pub fn deinit(self: *Self) void {
