@@ -12,10 +12,10 @@ fn waiter(index: u64) ProposalWaiter {
 }
 
 // The old queue was a channel of 1,024 whose full send parked the
-// main loop; a push well past that must return at once, and the pops
-// must come back in the order pushed, through the prefix drops in
-// between.
-test "ApplyWaiters: pushes never park and pop in order" {
+// main loop; a push well past that must return at once, and the
+// waiters must be finished in the order pushed, through the prefix
+// drops in between.
+test "ApplyWaiters: pushes never park and finish in order" {
     const alloc = std.testing.allocator;
     var q: ApplyWaiters = .{};
     defer q.deinit(alloc);
@@ -25,27 +25,29 @@ test "ApplyWaiters: pushes never park and pop in order" {
     defer alloc.free(ws);
     for (ws, 1..) |*w, i| w.* = waiter(i);
 
-    // Pushes and pops interleaved, so the popped prefix is dropped
-    // while waiters are still queued.
+    // Pushes and applies interleaved, so the finished prefix is
+    // dropped while waiters are still queued.
     var pushed: usize = 0;
-    var popped: usize = 0;
+    var applied: usize = 0;
     while (pushed < n) {
         const batch = @min(n - pushed, 700);
         for (ws[pushed .. pushed + batch]) |*w| try q.push(alloc, w);
         pushed += batch;
-        try std.testing.expectEqual(pushed - popped, q.len());
-        while (popped + 1 < pushed) : (popped += 1) {
-            const w = q.pop() orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqual(popped + 1, w.entry.index);
-        }
+        try std.testing.expectEqual(pushed - applied, q.len());
+
+        applied = pushed - 1;
+        q.finishThrough(applied);
+        try std.testing.expectEqual(@as(usize, 1), q.len());
+        for (ws[0..applied]) |w|
+            try std.testing.expectEqual(.committed, w.status);
+        try std.testing.expectEqual(.shutdown, ws[applied].status);
     }
-    const last = q.pop() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u64, n), last.entry.index);
-    try std.testing.expectEqual(@as(?*ProposalWaiter, null), q.pop());
+    q.finishThrough(n);
+    try std.testing.expectEqual(.committed, ws[n - 1].status);
     try std.testing.expectEqual(@as(usize, 0), q.len());
 }
 
-test "ApplyWaiters: closed refuses a push and still pops what is queued" {
+test "ApplyWaiters: closed refuses a push and still fails what is queued" {
     const alloc = std.testing.allocator;
     var q: ApplyWaiters = .{};
     defer q.deinit(alloc);
@@ -55,6 +57,24 @@ test "ApplyWaiters: closed refuses a push and still pops what is queued" {
     try q.push(alloc, &a);
     q.close();
     try std.testing.expectError(error.Closed, q.push(alloc, &b));
-    try std.testing.expectEqual(@as(?*ProposalWaiter, &a), q.pop());
-    try std.testing.expectEqual(@as(?*ProposalWaiter, null), q.pop());
+    q.failAll(.step_down);
+    try std.testing.expectEqual(.step_down, a.status);
+    try std.testing.expectEqual(@as(usize, 0), q.len());
+}
+
+// A step-down fails what the apply has not reached, and only that:
+// a waiter is finished once, by whichever comes first.
+test "ApplyWaiters: a failed waiter is not finished again by an apply" {
+    const alloc = std.testing.allocator;
+    var q: ApplyWaiters = .{};
+    defer q.deinit(alloc);
+
+    var ws = [_]ProposalWaiter{ waiter(1), waiter(2), waiter(3) };
+    for (&ws) |*w| try q.push(alloc, w);
+    q.finishThrough(1);
+    q.failAll(.step_down);
+    q.finishThrough(3);
+    try std.testing.expectEqual(.committed, ws[0].status);
+    try std.testing.expectEqual(.step_down, ws[1].status);
+    try std.testing.expectEqual(.step_down, ws[2].status);
 }

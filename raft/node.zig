@@ -165,16 +165,19 @@ pub const ProposalWaiter = struct {
 };
 
 /// Proposals waiting for apply, in index order: the main loop pushes
-/// each one as its entry is logged, the apply fiber pops them as the
-/// entries apply. Unbounded on purpose. The apply fiber drains it only
+/// each one as its entry is logged, the apply fiber finishes them as
+/// the entries apply, and the main loop fails what is left when it
+/// stops leading. Each waiter is finished under the lock, by one of
+/// the two: it is on its proposer's stack, gone once finished.
+/// Unbounded on purpose. The apply fiber drains it only
 /// past the commit index, and the main loop advances that after it
 /// has pushed, so a bound it waited on wedged the node: 1,024 writes
 /// logged behind a slow apply, and nothing committed again.
 pub const ApplyWaiters = struct {
     mu: fiber.Mutex(.untracked) = .{},
     list: std.ArrayList(*ProposalWaiter) = .empty,
-    /// Popped up to here. The popped prefix is dropped once it is most
-    /// of the list, so a pop moves nothing as a rule.
+    /// Finished up to here. The finished prefix is dropped once it is
+    /// most of the list, so finishing one moves nothing as a rule.
     head: usize = 0,
     closed: bool = false,
 
@@ -194,28 +197,40 @@ pub const ApplyWaiters = struct {
         try self.list.append(alloc, w);
     }
 
-    /// The oldest waiter queued, or null.
-    pub fn pop(self: *ApplyWaiters) ?*ProposalWaiter {
+    /// Finish as committed every waiter whose entry is at or below
+    /// `applied`, oldest first.
+    pub fn finishThrough(self: *ApplyWaiters, applied: u64) void {
         self.mu.lock(@src());
         defer self.mu.unlock();
-        if (self.head == self.list.items.len) return null;
-        const w = self.list.items[self.head];
-        self.head += 1;
-        if (self.head * 2 >= self.list.items.len) {
-            const rest = self.list.items[self.head..];
-            std.mem.copyForwards(
-                *ProposalWaiter,
-                self.list.items[0..rest.len],
-                rest,
-            );
-            self.list.items.len = rest.len;
-            self.head = 0;
+        while (self.head < self.list.items.len) {
+            const w = self.list.items[self.head];
+            if (w.entry.index > applied) break;
+            self.head += 1;
+            w.finish(.committed);
         }
-        return w;
+        if (self.head * 2 < self.list.items.len) return;
+
+        const rest = self.list.items[self.head..];
+        std.mem.copyForwards(
+            *ProposalWaiter,
+            self.list.items[0..rest.len],
+            rest,
+        );
+        self.list.items.len = rest.len;
+        self.head = 0;
     }
 
-    /// No push lands from now on; what is queued is still popped, by
-    /// the drain that fails it at shutdown.
+    /// Finish every waiter queued with `status`.
+    pub fn failAll(self: *ApplyWaiters, status: CommitStatus) void {
+        self.mu.lock(@src());
+        defer self.mu.unlock();
+        for (self.list.items[self.head..]) |w| w.finish(status);
+        self.list.clearRetainingCapacity();
+        self.head = 0;
+    }
+
+    /// No push lands from now on; what is queued is still failed, by
+    /// the drain at shutdown.
     pub fn close(self: *ApplyWaiters) void {
         self.mu.lock(@src());
         defer self.mu.unlock();
@@ -358,11 +373,8 @@ pub const Node = struct {
     /// finishes them on the main loop, which is also the only appender,
     /// so no lock.
     commit_waiters: std.ArrayList(*ProposalWaiter) = .empty,
-    /// Proposals waiting for apply; `processApplyWaiters` drains them
-    /// on the apply fiber. `applied_held` is the one popped but not
-    /// yet due.
+    /// Proposals waiting for apply.
     apply_waiters: ApplyWaiters = .{},
-    applied_held: ?*ProposalWaiter = null,
 
     event_notify: fiber.Notify = .{},
     inbound_ch: fiber.Channel(InboundMsg) = undefined,
@@ -2035,12 +2047,12 @@ pub const Node = struct {
             };
         }
         // Nothing applies any more, so every waiter still queued for
-        // an apply would park until deinit; fail them here, on the
-        // fiber that owns `applied_held`. `shutdownWatchLoop` closed
-        // the queue before waking this loop, so no waiter arrives
-        // after this drain. deinit's failAllPendingCallbacks stays as
-        // the backstop for a node whose loops never ran.
-        self.failApplyWaiters(.shutdown);
+        // an apply would park until deinit; fail them here.
+        // `shutdownWatchLoop` closed the queue before waking this
+        // loop, so no waiter arrives after this drain. deinit's
+        // failAllPendingCallbacks stays as the backstop for a node
+        // whose loops never ran.
+        self.apply_waiters.failAll(.shutdown);
     }
 
     const max_apply_bytes: u64 = 16 * 1024 * 1024; // 16 MiB per batch
@@ -2155,28 +2167,13 @@ pub const Node = struct {
                 // Apply waiters wake here, after the entry is applied and
                 // `applied_ts` has passed it; commit waiters woke in
                 // `advanceCommitIndex`, without waiting for apply.
-                self.processApplyWaiters(ai);
+                self.apply_waiters.finishThrough(ai);
             }
         }
         dbg(
             "applyCommits.2 ticks: {d} node {d}: applyCommits ai={d} ci={d}",
             .{ self.tick_count, self.id, ai, ci },
         );
-    }
-
-    /// Fire the apply-time callbacks of every entry at or below `ai`,
-    /// in index order (they were enqueued in it). Apply fiber only.
-    fn processApplyWaiters(self: *Node, ai: u64) void {
-        while (true) {
-            const w = self.applied_held orelse
-                self.apply_waiters.pop() orelse return;
-            if (w.entry.index > ai) {
-                self.applied_held = w;
-                return;
-            }
-            self.applied_held = null;
-            w.finish(.committed);
-        }
     }
 
     /// Tick loop: periodically notifies the event notifier to trigger raft processing.
@@ -2779,7 +2776,7 @@ pub const Node = struct {
 
     fn failAllPendingCallbacks(self: *Node, status: CommitStatus) void {
         self.failCommitWaiters(status);
-        self.failApplyWaiters(status);
+        self.apply_waiters.failAll(status);
     }
 
     /// Fail every waiter parked on a commit. Main loop only while it
@@ -2797,18 +2794,6 @@ pub const Node = struct {
             self.allocator.free(req.data);
             self.reject(&req, status);
         } else |_| {}
-    }
-
-    /// Fail the waiter held back for a later apply and every one still
-    /// queued. Apply fiber only while the loops run (`applied_held` is
-    /// its); the main loop's step-down and deinit call it once the
-    /// apply loop is gone or never ran.
-    fn failApplyWaiters(self: *Node, status: CommitStatus) void {
-        if (self.applied_held) |w| {
-            self.applied_held = null;
-            w.finish(status);
-        }
-        while (self.apply_waiters.pop()) |w| w.finish(status);
     }
 
     /// A proposal that never reached the log: no index, this term.
