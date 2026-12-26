@@ -10,7 +10,18 @@
 #   filter      a test name filter that matches one of the tests: two
 #               in one process would share the simulated network. One
 #               that starts with "BIG:" runs a slow test, such as the
-#               one with disk errors
+#               one with disk errors. The multi-node ones
+#               (sql/cluster_sim_test.zig) are "sim: cluster keeps"
+#               (crashes and partitions), "sim: cluster rides out a
+#               bad network", "sim: cluster rides out bad disks",
+#               "sim: cluster takes" (a node that joins late),
+#               "sim: cluster goes on" (nodes that are removed),
+#               "sim: cluster never takes" (the id of one removed),
+#               "sim: cluster node starts" (without a removal that
+#               never committed), "sim: cluster node stays" (its own),
+#               "sim: cluster leader that" and "sim: cluster index",
+#               and "BIG: sim: cluster of five keeps" and "BIG: sim:
+#               cluster of five rides" on five nodes
 set -uo pipefail
 cd "$(dirname "$0")/.."
 first=${1:-1}
@@ -18,14 +29,20 @@ count=${2:-20}
 sched=${3:-random}
 filter=${4:-sim: sql keeps}
 logs=$(mktemp -d "${TMPDIR:-/tmp}/sim-sql.XXXXXX")
-# Unquoted where it is used: empty, or the one flag.
+# Unquoted where it is used: empty, or the flags. A slow test runs
+# past the runner's limit on wall time without a test finishing.
 big=
-case "$filter" in BIG:*) big=--bigtest ;; esac
+limit=600
+case "$filter" in BIG:*)
+    big="--bigtest --wd-kill-s 0"
+    limit=3600
+    ;;
+esac
 
 failed=0
 for ((seed = first; seed < first + count; seed++)); do
     out="$logs/seed-$seed.log"
-    timeout 600 zig build test -- --sim-seed "$seed" \
+    timeout $limit zig build test -- --sim-seed "$seed" \
         --sim-sched "$sched" $big --filter "$filter" >"$out" 2>&1
     code=$?
     # The runner runs a failed test once more and exits 0 when that
@@ -42,7 +59,8 @@ for ((seed = first; seed < first + count; seed++)); do
         echo "FAIL seed=$seed exit=$code ${summary#sim: seed=* }"
         echo "     zig build test -- --sim-seed $seed" \
             "--sim-sched $sched $big --filter \"$filter\""
-        grep -aE 'FAIL:|error\(sim_test\)|panic' "$out" | head -5 |
+        grep -aE 'FAIL:|error\((sim_test|cluster_sim)\)|panic' "$out" |
+            head -5 |
             cut -c1-200 | sed 's/^/     /'
     fi
 done
