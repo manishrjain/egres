@@ -83,10 +83,11 @@ pub const Transport = struct {
     slots_made: u64 = 0,
     /// The connections that are in no slot, under `mu`, by the order
     /// they were made in: one whose handshake is still to be read,
-    /// and one a node joins through. `deinit` ends them from here,
-    /// and `livenessLoop` a handshake the other side leaves
-    /// unanswered. A read has no limit of its own, and a peer that
-    /// is cut off in the middle never answers.
+    /// one a node joins through, and one this node asks to join on
+    /// (`ask`). `deinit` ends them from here, and `livenessLoop` the
+    /// ones the other side leaves unanswered. A read has no limit of
+    /// its own, and a peer that is cut off in the middle never
+    /// answers.
     pending: std.AutoArrayHashMapUnmanaged(u64, Pending) = .empty,
     pending_made: u64 = 0,
     listener: ?fiber.net.Server,
@@ -314,6 +315,42 @@ pub const Transport = struct {
         const s = slot.conn[@backingInt(priority)] orelse
             return error.PeerNotConnected;
         s.queueMsg(message_type, value);
+    }
+
+    /// One question to the node at `addr`, on a connection made for
+    /// it (`Purpose.join`): sends `request` and returns the answer,
+    /// the caller's to free. The node has `dead_threshold_ms` for its
+    /// handshake and its answer together (`livenessLoop`), and
+    /// `deinit` ends the wait: a read has no limit of its own.
+    pub fn ask(
+        self: *Transport,
+        addr: fiber.net.IpAddress,
+        message_type: u16,
+        request: String,
+    ) ![]u8 {
+        const conn = try addr.connect(.{});
+        defer conn.close();
+        configureSocket(conn);
+
+        var serial: ?*Serial = null;
+        defer if (serial) |s| s.deinit();
+
+        const nth = try self.hold(conn, utils.coarseMs());
+        defer self.release(nth);
+
+        const cfg = self.cfg;
+        try sendHandshake(conn, cfg.cluster_id, cfg.self_id, .p0, .join);
+
+        const hs = try recvHandshake(conn);
+        if (hs.cluster_id != cfg.cluster_id) return error.ClusterMismatch;
+        // The id is one the cluster removed, and never takes back.
+        if (hs.purpose == .removed) return error.NodeRemoved;
+
+        const s = try Serial.init(self.allocator, conn);
+        serial = s;
+        try s.send(message_type, request);
+        const reply = try s.recvOne();
+        return reply.payload;
     }
 
     /// Set by `deinit`: the loops leave at their next look.
@@ -612,7 +649,7 @@ pub const Transport = struct {
                     const since_ms = held.since_ms orelse continue;
                     if (now - since_ms <= dead_threshold_ms) continue;
 
-                    utils.logEvery(.warn, 10, "node {d}: no handshake" ++
+                    utils.logEvery(.warn, 10, "node {d}: no answer" ++
                         " in {d}ms; closing", .{
                         self.cfg.self_id, now - since_ms,
                     });

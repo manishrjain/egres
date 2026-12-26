@@ -17,6 +17,7 @@
 #               "sim: cluster takes" (a node that joins late),
 #               "sim: cluster goes on" (nodes that are removed),
 #               "sim: cluster never takes" (the id of one removed),
+#               "sim: cluster node joins" (past a seed that hangs),
 #               "sim: cluster node starts" (without a removal that
 #               never committed), "sim: cluster node stays" (its own),
 #               "sim: cluster follower that" (cut from the leader only),

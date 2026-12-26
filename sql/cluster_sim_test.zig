@@ -308,6 +308,9 @@ const Cluster = struct {
     tick_ms: u32 = 100,
     /// The ids given out so far (`add`).
     made: u64 = 0,
+    /// The first seed of every node started while it is set: an
+    /// address that takes a connection and answers nothing.
+    silent_seed: ?String = null,
     /// Nodes that stopped to load a snapshot the leader sent, and were
     /// started again.
     reloads: u64 = 0,
@@ -383,10 +386,13 @@ const Cluster = struct {
         std.debug.assert(member.boot == null);
         var seeds: std.ArrayList(String) = .empty;
         defer seeds.deinit(self.alloc);
-        if (member.id != 1) for (self.members.items) |other| {
-            if (other.id != member.id)
-                try seeds.append(self.alloc, other.raft_addr);
-        };
+        if (member.id != 1) {
+            if (self.silent_seed) |addr| try seeds.append(self.alloc, addr);
+            for (self.members.items) |other| {
+                if (other.id != member.id)
+                    try seeds.append(self.alloc, other.raft_addr);
+            }
+        }
         member.boots += 1;
         member.boot = try Instance.open(
             self.alloc,
@@ -2283,6 +2289,10 @@ test "sim: cluster never takes back the id of a node it removed" {
     try onCluster(.{ .nodes = 4, .rounds = 2 }, keepsIdRemoved);
 }
 
+test "sim: cluster node joins past a seed that never answers" {
+    try onCluster(.{ .nodes = 4, .late = 1, .rounds = 1 }, joinsPastSilence);
+}
+
 test "sim: cluster node stays when its removal never committed" {
     try onCluster(.{ .nodes = 5, .rounds = 2 }, staysAfterLostRemoval);
 }
@@ -2760,6 +2770,52 @@ fn keepsIdRemoved(
         &clients,
         shape,
         .crash,
+        try cluster.waitForLeader(),
+    );
+}
+
+/// A node's first seed is a machine that takes its connection and
+/// never answers, as one that hangs does. The node gives the seed up
+/// when the answer is overdue, and the next seed lets it in: it
+/// waited for good before, and never started.
+fn joinsPastSilence(
+    alloc: std.mem.Allocator,
+    cluster: *Cluster,
+    shape: Shape,
+) !void {
+    try createTables(alloc, try cluster.waitForLeader());
+    try cluster.converge();
+
+    // A listener nobody accepts on: the connect succeeds.
+    const silent = std.fmt.comptimePrint("10.0.0.200:{d}", .{raft_port});
+    const addr = try fiber.net.IpAddress.parseIpAndPort(silent);
+    const was = fiber.setHost(fiber.simnet.hostOf(addr.inner));
+    const listener = addr.listen(.{});
+    _ = fiber.setHost(was);
+    const server = try listener;
+    defer server.close();
+
+    const joiner = try cluster.add(cluster.dir);
+    cluster.silent_seed = silent;
+    const since_ms = utils.coarseMs();
+    try cluster.start(joiner);
+    cluster.silent_seed = null;
+    const took_ms = utils.coarseMs() - since_ms;
+    log.info("node {d}: let in after {d} ms", .{ joiner.id, took_ms });
+    try testing.expect(took_ms >= 10_000);
+    try testing.expect(took_ms < 30_000);
+
+    try cluster.promote(joiner);
+    try cluster.converge();
+    var clients: Clients = undefined;
+    clients.init(alloc, cluster);
+    defer clients.deinit();
+    try checkedRound(
+        alloc,
+        cluster,
+        &clients,
+        shape,
+        .none,
         try cluster.waitForLeader(),
     );
 }

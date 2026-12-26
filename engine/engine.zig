@@ -642,13 +642,7 @@ pub const Engine = struct {
         if (node.transport == null) try node.initTransport();
         if (node.log.lastTerm() != 0) return;
 
-        try raft.joinCluster(
-            self.allocator,
-            seeds,
-            node.config.cluster_id,
-            node.id,
-            node.config.listen_addr,
-        );
+        try raft.joinCluster(node, seeds);
     }
 
     /// Whether this node holds no state to serve: the store lost what
