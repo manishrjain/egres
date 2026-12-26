@@ -47,6 +47,7 @@ const log = std.log.scoped(.sql);
 const replyError = _server.replyError;
 const replyErrorCode = _server.replyErrorCode;
 const replyStorageErr = _server.replyStorageErr;
+const replySchemaErr = _server.replySchemaErr;
 const replyLockErr = _server.replyLockErr;
 
 pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !void {
@@ -63,10 +64,8 @@ pub fn insert(self: *Handler, state: *pgwire.ConnState, ins: _parse.Insert) !voi
     // Open AFTER the table lock: a statement that parked behind
     // DDL holding the table lock exclusively (CREATE/DROP INDEX)
     // must see the reloaded schema, not a stale cached Table.
-    const tbl = self.openTable(table_key) catch |err| {
-        log.err("insert into '{s}': load schema: {s}", .{ ins.table, @errorName(err) });
-        return replyError(state, "failed to load table schema");
-    };
+    const tbl = self.openTable(table_key) catch |err|
+        return replySchemaErr(state, "insert into", ins.table, err);
     if (!try bumpToIndexes(state, arloc, tx, tbl)) return;
     const sources = oneSource(ins.alias orelse ins.table, tbl);
     const scope = Scope{ .sources = &sources };
@@ -420,10 +419,8 @@ pub fn delete(self: *Handler, state: *pgwire.ConnState, del: _parse.Delete) !voi
     const table_key = dml.table_key;
 
     // Open AFTER the table lock — see insert's comment.
-    const tbl = self.openTable(table_key) catch |err| {
-        logDeleteErr(del.table, "load schema", err);
-        return replyError(state, "failed to load table schema");
-    };
+    const tbl = self.openTable(table_key) catch |err|
+        return replySchemaErr(state, "delete from", del.table, err);
     if (!try bumpToIndexes(state, arloc, tx, tbl)) return;
     const sources = oneSource(del.alias orelse del.table, tbl);
     const scope = Scope{ .sources = &sources };
@@ -512,10 +509,8 @@ pub fn update(self: *Handler, state: *pgwire.ConnState, up: _parse.Update) !void
     const table_key = dml.table_key;
 
     // Open AFTER the table lock — see insert's comment.
-    const tbl = self.openTable(table_key) catch |err| {
-        log.err("update '{s}': load schema: {s}", .{ up.table, @errorName(err) });
-        return replyError(state, "failed to load table schema");
-    };
+    const tbl = self.openTable(table_key) catch |err|
+        return replySchemaErr(state, "update", up.table, err);
     if (!try bumpToIndexes(state, arloc, tx, tbl)) return;
     const sources = oneSource(up.alias orelse up.table, tbl);
     const scope = Scope{ .sources = &sources };
@@ -1776,11 +1771,7 @@ fn fromOrReply(
         tx = dml.tx;
         // Open AFTER the table lock — see insert's comment.
         const tbl = self.openTable(dml.table_key) catch |err| {
-            log.err("select from '{s}': load schema: {s}", .{
-                src.table,
-                @errorName(err),
-            });
-            try replyError(state, "failed to load table schema");
+            try replySchemaErr(state, "select from", src.table, err);
             return null;
         };
         out.* = .{ .alias = alias, .table = tbl, .slot = @intCast(slot) };
@@ -2305,13 +2296,6 @@ fn replyNullViolation(
     );
 }
 
-fn logDeleteErr(table_name: String, what: String, err: anyerror) void {
-    log.err(
-        "delete from '{s}': {s}: {s}",
-        .{ table_name, what, @errorName(err) },
-    );
-}
-
 /// Map an executor failure (root.next / gatherAndLockRows) onto the wire:
 /// row-lock errors (a locking plan locks the matches) ride
 /// replyLockErr — Restart propagates to the statement driver — and
@@ -2333,6 +2317,7 @@ fn replyRunErr(
         error.Shutdown => err,
         error.MemLimit => _server.replyMemLimit(state),
         error.ReadBelowMinRead => _server.replySnapshotTooOld(state),
+        error.TableDropped => _server.replyDropped(state),
         // The WHERE computed something it could not: PG's reply.
         error.IntOutOfRange,
         error.NumericOutOfRange,

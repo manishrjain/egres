@@ -478,6 +478,13 @@ test "forest: create_tree + drop_tree round-trip" {
         try std.testing.expectEqualStrings("v", got.?.newest().value);
     }
 
+    // A scan that is open across the drop, as a follower's is: the
+    // node that runs the drop holds the table's lock, one that
+    // applies it does not.
+    const dropped_key: TableKey = .{ .namespace = 2, .table_id = 100 };
+    var cur = try f.openCursor(alloc, dropped_key, .all, .{});
+    defer cur.deinit();
+
     // Drop the table: one tree in the table → one delete change.
     const dc = try f.buildTableDrop(alloc, 2, &.{100});
     defer alloc.free(dc.tree_changes);
@@ -485,11 +492,14 @@ test "forest: create_tree + drop_tree round-trip" {
     try std.testing.expectEqual(@as(usize, 1), dc.tree_changes.len);
     try f.applyTrees(1, dc);
 
-    // Data is gone, the tree is gone, the table has no trees (its TableTrees
-    // stays in the map, empty — ids are never reused).
-    try std.testing.expect((try f.get(alloc, .{
+    // The tree is gone and the table has no trees (its TableTrees
+    // stays in the map, empty — ids are never reused). A read is
+    // refused, the open scan's too: it would take the missing tree
+    // for a table with no rows.
+    try std.testing.expectError(error.TableDropped, cur.next());
+    try std.testing.expectError(error.TableDropped, f.get(alloc, .{
         .key = .{ .namespace = 2, .table_id = 100, .primary = "row" },
-    })) == null);
+    }));
     try std.testing.expect(!f.hasTree(2, tree_id));
     try std.testing.expect(!f.hasTable(.{ .namespace = 2, .table_id = 100 }));
 }

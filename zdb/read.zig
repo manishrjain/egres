@@ -93,7 +93,7 @@ fn fillMultiGet(self: *Forest, mg: *MultiGet) !void {
     var i: usize = 0;
     while (i < pend.len) {
         const first = mg.keyAt(pend[i]);
-        const tree = trees.getTreeByKey(first) orelse {
+        const tree = (try trees.getTreeByKey(first)) orelse {
             i += 1;
             continue;
         };
@@ -102,7 +102,7 @@ fn fillMultiGet(self: *Forest, mg: *MultiGet) !void {
         var j = i + 1;
         while (j < pend.len) : (j += 1) {
             const key = mg.keyAt(pend[j]);
-            const owner = trees.getTreeByKey(key) orelse break;
+            const owner = (try trees.getTreeByKey(key)) orelse break;
             defer owner.release();
 
             if (owner.tree_id != tree.tree_id) break;
@@ -1005,10 +1005,10 @@ pub const Cursor = struct {
                 self.done = true;
                 return;
             };
-            const tree = switch (self.opts.direction) {
-                .forward => trees.getTreeByKey(self.key_range.left),
-                .reverse => trees.getTreeBelow(self.key_range.right),
-            } orelse {
+            const tree = (switch (self.opts.direction) {
+                .forward => try trees.getTreeByKey(self.key_range.left),
+                .reverse => try trees.getTreeBelow(self.key_range.right),
+            }) orelse {
                 self.done = true;
                 return;
             };
@@ -1038,6 +1038,11 @@ pub const Cursor = struct {
                 srcs,
                 self.opts.direction,
             );
+            // The memtables were asked after the tree: a drop between
+            // the two, and then a flush, which keeps no row of a table
+            // without trees, leaves its rows in neither.
+            if (trees.isDropped()) return error.TableDropped;
+
             break :blk visit_range;
         };
 

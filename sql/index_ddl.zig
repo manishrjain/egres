@@ -105,10 +105,8 @@ pub fn createIndex(
         .namespace = ns,
         .table_id = base_tid,
     };
-    const t = self.srv.openTable(base_key) catch |err| {
-        logCreateIndexErr(ci.table, "load schema", err);
-        return replyError(state, "failed to load table schema");
-    };
+    const t = self.srv.openTable(base_key) catch |err|
+        return _server.replySchemaErr(state, "create index on", ci.table, err);
     const col = t.column(ci.column) orelse
         return replyErrorCode(
             state,

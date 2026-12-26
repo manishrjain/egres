@@ -1476,6 +1476,35 @@ pub fn replyErrorCode(state: *pgwire.ConnState, code: [5]u8, msg: String) !void 
     try state.sendError(.{ .code = code, .message = msg });
 }
 
+/// A table or an index was dropped under a statement reading it. On
+/// the node that runs the drop the table's lock keeps the two apart;
+/// a follower applies the drop with no such lock. The statement has
+/// no answer as of its snapshot any more, and asked again it finds
+/// the table gone.
+pub fn replyDropped(state: *pgwire.ConnState) !void {
+    return replyErrorCode(
+        state,
+        pgwire.sqlstate.serialization_failure,
+        "a table was dropped while the statement read it, retry",
+    );
+}
+
+/// Answer a table whose schema could not be loaded for `what`, the
+/// statement. Its catalog dropped under the read, as a follower
+/// applies a DROP DATABASE, is the statement's to ask again and no
+/// failure of the server.
+pub fn replySchemaErr(
+    state: *pgwire.ConnState,
+    what: String,
+    table: String,
+    err: anyerror,
+) !void {
+    if (err == error.TableDropped) return replyDropped(state);
+
+    log.err("{s} '{s}': load schema: {s}", .{ what, table, @errorName(err) });
+    return replyError(state, "failed to load table schema");
+}
+
 /// Answer a read of storage that failed, with the code Postgres has
 /// for it. Bytes that were read and are wrong are data_corrupted.
 /// Any other error is the store not giving the bytes, io_error: the
@@ -1486,6 +1515,8 @@ pub fn replyStorageErr(
     err: anyerror,
     msg: String,
 ) !void {
+    if (err == error.TableDropped) return replyDropped(state);
+
     const code = switch (err) {
         error.CorruptTable,
         error.ChecksumMismatch,

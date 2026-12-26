@@ -71,6 +71,10 @@ pub const TableTrees = struct {
     /// id and range live on the Tree itself (tree.tree_id / tree.key_range), so
     /// TableTrees owns the *Tree directly — no separate entry record.
     entries: std.ArrayList(*Tree),
+    /// The table is dropped (`markDropped`): set as the first of its
+    /// trees is removed, since they go one at a time. Never cleared,
+    /// as a table id is never used again. Under `mu`.
+    dropped: bool = false,
     /// The trees' statistics merged (`buffers.MergedStats`): what a plan
     /// reads of the table. Empty until `Forest.refreshTableStats` has
     /// run once for it, then what the trees' caches were at the last
@@ -177,19 +181,41 @@ pub const TableTrees = struct {
 
     /// The tree owning `key`, with a ref taken for the caller — release it
     /// with `tree.release()` once done reading through the tree. Null if
-    /// no tree owns the key.
-    pub fn getTreeByKey(self: *TableTrees, key: Key) ?*Tree {
+    /// no tree owns the key. Refused once a drop has begun: a read
+    /// takes a missing tree for the end of the rows, and the trees
+    /// still listed no longer cover the keys they did.
+    pub fn getTreeByKey(self: *TableTrees, key: Key) !?*Tree {
         const held = self.mu.hold(.shared, @src());
         defer held.release();
+        if (self.dropped) return error.TableDropped;
+
         return retain(self.lookup(held, key));
     }
 
     /// `getTreeByKey` for the keys just below `key`: where a reverse
     /// scan whose window ends at `key` goes on.
-    pub fn getTreeBelow(self: *TableTrees, key: Key) ?*Tree {
+    pub fn getTreeBelow(self: *TableTrees, key: Key) !?*Tree {
         const held = self.mu.hold(.shared, @src());
         defer held.release();
+        if (self.dropped) return error.TableDropped;
+
         return retain(self.lookupBelow(held, key));
+    }
+
+    /// Whether the table is dropped.
+    pub fn isDropped(self: *TableTrees) bool {
+        const held = self.mu.hold(.shared, @src());
+        defer held.release();
+        return self.dropped;
+    }
+
+    /// The table is dropped, all of its trees, from the first one
+    /// that leaves: called under `held`, the hold that removes a
+    /// tree. A node with no lock on the table, which a follower's
+    /// apply is, drops it under the statements reading it.
+    pub fn markDropped(self: *TableTrees, held: Lock.Exclusive) void {
+        self.mu.assertHeld(held);
+        self.dropped = true;
     }
 
     /// `getTree` by tree id.
@@ -1030,10 +1056,11 @@ pub const Forest = struct {
         return pack.finish();
     }
 
-    /// The tree owning `key`, with a ref, or null when no tree does.
+    /// The tree owning `key`, with a ref, or null when no tree does,
+    /// a dropped table's included.
     fn treeOf(self: *Forest, key: Key) ?*Tree {
         const trees = self.getTable(key.tableKey()) orelse return null;
-        return trees.getTreeByKey(key);
+        return trees.getTreeByKey(key) catch null;
     }
 
     /// Build BOTTOM-level SSTs for (`ns`, `table_id`) from
@@ -1334,7 +1361,8 @@ pub const Forest = struct {
                 last = null;
             }
             const trees = self.getTable(table_key) orelse continue;
-            const tree = trees.getTreeByKey(key) orelse continue;
+            const tree = (trees.getTreeByKey(key) catch null) orelse
+                continue;
             last = tree;
             last_table = table_key;
             const n: u32 = @intCast(tree.numTablesAt(0));

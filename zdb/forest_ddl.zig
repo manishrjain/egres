@@ -201,6 +201,7 @@ fn dropTree(self: *Forest, tc: _manifest.TreeChange) void {
     const gone = blk: {
         const held = trees.mu.hold(.exclusive, @src());
         defer held.release();
+        trees.markDropped(held);
         break :blk trees.removeTree(held, tc.tree_id);
     };
 
