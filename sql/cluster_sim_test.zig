@@ -686,9 +686,9 @@ const Cluster = struct {
         var term: u64 = 0;
         for (self.members.items) |*member| {
             const node = member.node() orelse continue;
-            if (!node.isLeader() or node.current_term < term) continue;
+            if (!node.isLeader() or node.standing.term < term) continue;
             found = member;
-            term = node.current_term;
+            term = node.standing.term;
         }
         return found;
     }
@@ -714,7 +714,7 @@ const Cluster = struct {
             // Down between the two boots of a node that loads the
             // leader's snapshot.
             const node = member.node() orelse continue;
-            if (node.state != .learner) return;
+            if (node.standing.state != .learner) return;
             if (node.log.lastIndex() < lead_node.commit_index.load())
                 continue;
 
@@ -870,8 +870,8 @@ const Cluster = struct {
         for (self.members.items) |*member| {
             const node = member.node() orelse return false;
             if (node.isShuttingDown()) return false;
-            if (node.state == .learner or node.state == .candidate)
-                return false;
+            const state = node.standing.state;
+            if (state == .learner or state == .candidate) return false;
             if (node.log.lastIndex() != last) return false;
             if (node.apply_index.load(.acquire) != last) return false;
         }
@@ -937,7 +937,7 @@ const Cluster = struct {
             if (!node.isLeader()) continue;
             const entry = try self.leaders.getOrPut(
                 self.alloc,
-                node.current_term,
+                node.standing.term,
             );
             if (!entry.found_existing) {
                 entry.value_ptr.* = member.id;
@@ -946,7 +946,7 @@ const Cluster = struct {
             }
             if (entry.value_ptr.* == member.id) continue;
             log.err("term {d}: nodes {d} and {d} both led it", .{
-                node.current_term, entry.value_ptr.*, member.id,
+                node.standing.term, entry.value_ptr.*, member.id,
             });
             return error.TwoLeadersInOneTerm;
         }
@@ -972,8 +972,8 @@ const Cluster = struct {
             log.err("node {d}: {t} term {d}, log {d}..{d}, commit {d}," ++
                 " applied {d}, snapshot {d}, {d} peers, quorum {d}{s}", .{
                 member.id,
-                node.state,
-                node.current_term,
+                node.standing.state,
+                node.standing.term,
                 node.log.firstIndex(),
                 node.log.lastIndex(),
                 node.commit_index.load(),
@@ -1003,7 +1003,7 @@ const Session = struct {
     /// Connects to `member`, which may be down or not listening yet.
     fn open(alloc: std.mem.Allocator, member: *Member) !Session {
         const node = member.node() orelse return error.NodeDown;
-        const term = node.current_term;
+        const term = node.standing.term;
         const addr = try fiber.net.IpAddress.parseIpAndPort(member.sql_addr);
         const client = try pgwire.Client.connect(
             alloc,
@@ -1028,7 +1028,7 @@ const Session = struct {
         const node = self.member.node() orelse return true;
         if (self.member.boots != self.boots) return true;
         if (node.isShuttingDown()) return true;
-        return !node.isLeader() or node.current_term != self.term;
+        return !node.isLeader() or node.standing.term != self.term;
     }
 
     /// One statement and its reply. A refusal is the leader having
@@ -1845,7 +1845,7 @@ const Observer = struct {
             " connection had shown its step {d} of {d}, and these are" ++
             " the rows after step {?d}", .{
             at.member.id,
-            if (at.member.node()) |node| node.state else .follower,
+            if (at.member.node()) |node| node.standing.state else .follower,
             nth,
             found,
             low.*,
@@ -2259,8 +2259,24 @@ test "sim: cluster goes on without the nodes that were removed" {
     try onCluster(.{ .nodes = 6, .late = 1, .rounds = 6 }, removesNodes);
 }
 
+test "sim: cluster follower that loses only the leader unseats nobody" {
+    try onCluster(.{ .rounds = 2, .tick_ms = 20 }, lonelyFollowerWaits);
+}
+
 test "sim: cluster node starts without a removal that never committed" {
     try onCluster(.{ .nodes = 4, .rounds = 2 }, startsWithoutRemoval);
+}
+
+test "sim: cluster elects with a node that missed an election" {
+    try onCluster(.{ .rounds = 2 }, staleTermVotes);
+}
+
+test "sim: cluster counts a vote only where it is due" {
+    try onCluster(.{ .rounds = 1 }, countsDueVotes);
+}
+
+test "sim: cluster member votes for a candidate it has yet to hear of" {
+    try onCluster(.{ .rounds = 1 }, votesUnheardOf);
 }
 
 test "sim: cluster never takes back the id of a node it removed" {
@@ -2364,6 +2380,59 @@ fn joinsLate(
     }
 }
 
+/// One follower and the leader are cut from each other; the third
+/// node hears both. The follower asks for votes at every election
+/// timeout: the third, which hears the leader, gives none, and the
+/// leader leads the same term when the link is back. With ticks this
+/// short the follower asks first while its log is still as long as
+/// any: an idle leader writes an entry a second (`clockTickLoop`),
+/// and a log that misses one gets no vote whoever is heard.
+fn lonelyFollowerWaits(
+    alloc: std.mem.Allocator,
+    cluster: *Cluster,
+    shape: Shape,
+) !void {
+    try createTables(alloc, try cluster.waitForLeader());
+    try cluster.converge();
+
+    var clients: Clients = undefined;
+    clients.init(alloc, cluster);
+    defer clients.deinit();
+
+    const lead = try cluster.waitForLeader();
+    const node = lead.node().?;
+    const term = node.standing.term;
+    const members = cluster.members.items;
+    const lonely = if (lead == &members[0]) &members[1] else &members[0];
+    log.info("nodes {d} and {d} cut from each other", .{
+        lead.id, lonely.id,
+    });
+    try cluster.net.cut(lead.host, lonely.host);
+    try cluster.net.cut(lonely.host, lead.host);
+
+    const cfg = node.config;
+    const timeout_ms = cfg.election_timeout_max_ticks * cfg.tick_interval_ms;
+    fiber.sleepMs(6 * timeout_ms);
+    try testing.expect(node.isLeader());
+    try testing.expectEqual(term, node.standing.term);
+    try testing.expectEqual(term, lonely.node().?.standing.term);
+
+    cluster.mendNet();
+    try cluster.converge();
+    try testing.expectEqual(
+        term,
+        (try cluster.waitForLeader()).node().?.standing.term,
+    );
+    try checkedRound(
+        alloc,
+        cluster,
+        &clients,
+        shape,
+        .none,
+        try cluster.waitForLeader(),
+    );
+}
+
 /// A leader that is cut off writes the removal of another node to
 /// its log, where it never commits, and is stopped. A start applies
 /// the conf entries the log holds up to the commit index and none
@@ -2415,6 +2484,220 @@ fn startsWithoutRemoval(
     try testing.expect(node.peers.contains(spared.id));
     try testing.expectEqual(quorum, node.quorum_size);
     try testing.expect(!spared.node().?.isShuttingDown());
+
+    try checkedRound(
+        alloc,
+        cluster,
+        &clients,
+        shape,
+        .crash,
+        try cluster.waitForLeader(),
+    );
+}
+
+/// A pre-vote that `from` grants in `term`, as `node` reads one off
+/// the wire.
+fn grantPreVote(
+    alloc: std.mem.Allocator,
+    node: *raft.Node,
+    from: u64,
+    term: u64,
+) !void {
+    var writer = try raft.buffers.RequestVoteReplyWriter.init(alloc);
+    defer writer.deinit();
+    try writer.set(.{
+        .term = term,
+        .vote_granted = true,
+        .from = from,
+        .is_prevote = true,
+    });
+    var buf = try writer.finishWithTail();
+    defer buf.deinit();
+    try node.handleInbound(buf.bytes.?);
+}
+
+/// Two grants that count for nothing, handed to a node as the
+/// network would. A pre-vote that reaches a leader: it asked before
+/// it won, on a slow link. And one from a learner, which goes on
+/// voting until it has applied the entry that made it one: counted,
+/// it lets two candidates reach a quorum in one term.
+fn countsDueVotes(
+    alloc: std.mem.Allocator,
+    cluster: *Cluster,
+    shape: Shape,
+) !void {
+    try createTables(alloc, try cluster.waitForLeader());
+    try cluster.converge();
+
+    var clients: Clients = undefined;
+    clients.init(alloc, cluster);
+    defer clients.deinit();
+
+    const first = try cluster.waitForLeader();
+    const leads = first.node().?;
+    const term = leads.standing.term;
+    for (cluster.members.items) |*other| {
+        if (other != first) try grantPreVote(alloc, leads, other.id, term);
+    }
+    try testing.expect(leads.isLeader());
+    try testing.expectEqual(term, leads.standing.term);
+
+    // A fourth node, a learner until it is promoted. The members
+    // moved when it was added.
+    const joiner = try cluster.add(cluster.dir);
+    try cluster.start(joiner);
+    const members = cluster.members.items;
+    const lead = try cluster.waitForLeader();
+    const voter = if (lead == &members[0]) &members[1] else &members[0];
+    var waited_ms: u64 = 0;
+    while (true) : (waited_ms += poll_ms) {
+        const peer = voter.node().?.peers.get(joiner.id);
+        if (peer != null and peer.?.role == .learner) break;
+        if (waited_ms >= converge_ms) return error.NeverALearner;
+
+        fiber.sleepMs(poll_ms);
+    }
+
+    // Cut off, the voter asks for pre-votes and gets none: two of
+    // the three voters make its quorum, itself and one more.
+    try cluster.isolate(voter);
+    const asks = voter.node().?;
+    const cfg = asks.config;
+    fiber.sleepMs(3 * cfg.election_timeout_max_ticks * cfg.tick_interval_ms);
+    const asked_in = asks.standing.term;
+    try testing.expect(asks.standing.prevoting);
+    try grantPreVote(alloc, asks, joiner.id, asked_in);
+    try testing.expectEqual(asked_in, asks.standing.term);
+    try testing.expect(asks.standing.state == .follower);
+
+    cluster.mendNet();
+    try cluster.promote(joiner);
+    try cluster.converge();
+    try checkedRound(
+        alloc,
+        cluster,
+        &clients,
+        shape,
+        .crash,
+        try cluster.waitForLeader(),
+    );
+}
+
+/// A vote request from `from` in `term`, with a log as long as
+/// `node`'s own, as `node` reads one off the network.
+fn askVote(
+    alloc: std.mem.Allocator,
+    node: *raft.Node,
+    from: u64,
+    term: u64,
+) !void {
+    var writer = try raft.buffers.RequestVoteWriter.init(alloc);
+    defer writer.deinit();
+    try writer.set(.{
+        .term = term,
+        .candidate_id = from,
+        .last_log_index = node.log.lastIndex(),
+        .last_log_term = node.log.lastTerm(),
+        .is_prevote = false,
+    });
+    var buf = try writer.finishWithTail();
+    defer buf.deinit();
+    try node.handleInbound(buf.bytes.?);
+}
+
+/// A voter and a learner are each asked for a vote by a node that is
+/// in neither's configuration, as a voter is that was added by an
+/// entry they have yet to hear is committed. Each gives it: refused,
+/// a candidate whose quorum needs one of them is never elected.
+fn votesUnheardOf(
+    alloc: std.mem.Allocator,
+    cluster: *Cluster,
+    shape: Shape,
+) !void {
+    try createTables(alloc, try cluster.waitForLeader());
+    try cluster.converge();
+
+    var clients: Clients = undefined;
+    clients.init(alloc, cluster);
+    defer clients.deinit();
+
+    // The members moved when the learner was added.
+    _ = try cluster.add(cluster.dir);
+    const members = cluster.members.items;
+    const joiner = &members[members.len - 1];
+    try cluster.start(joiner);
+    var waited_ms: u64 = 0;
+    while (true) : (waited_ms += poll_ms) {
+        if (joiner.node()) |node| if (node.peers.count() > 0) break;
+        if (waited_ms >= converge_ms) return error.NeverAMember;
+
+        fiber.sleepMs(poll_ms);
+    }
+    const lead = try cluster.waitForLeader();
+    const voter = if (lead == &members[0]) &members[1] else &members[0];
+    try testing.expect(joiner.node().?.standing.state == .learner);
+
+    const unheard_of: u64 = 99;
+    for ([_]*Member{ voter, joiner }) |asked| {
+        try cluster.isolate(asked);
+        const node = asked.node().?;
+        const cfg = node.config;
+        // Past hearing the leader, while which nobody gets a vote.
+        fiber.sleepMs(
+            3 * cfg.election_timeout_max_ticks * cfg.tick_interval_ms,
+        );
+        const term = node.standing.term + 1;
+        try askVote(alloc, node, unheard_of, term);
+        try testing.expectEqual(term, node.standing.term);
+        try testing.expectEqual(@as(?u64, unheard_of), node.standing.voted_for);
+
+        cluster.mendNet();
+        _ = try cluster.waitForLeader();
+    }
+    // The cluster agrees once it has no learner.
+    try cluster.promote(joiner);
+    try cluster.converge();
+    try checkedRound(
+        alloc,
+        cluster,
+        &clients,
+        shape,
+        .crash,
+        try cluster.waitForLeader(),
+    );
+}
+
+/// One of three is down through an election of the other two, so
+/// its term is behind theirs. Their leader stops and it starts: the
+/// one that is left needs its vote, given from the older term.
+fn staleTermVotes(
+    alloc: std.mem.Allocator,
+    cluster: *Cluster,
+    shape: Shape,
+) !void {
+    try createTables(alloc, try cluster.waitForLeader());
+    try cluster.converge();
+
+    var clients: Clients = undefined;
+    clients.init(alloc, cluster);
+    defer clients.deinit();
+
+    const first = try cluster.waitForLeader();
+    const members = cluster.members.items;
+    const away = if (first == &members[0]) &members[1] else &members[0];
+    const term = first.node().?.standing.term;
+    cluster.halt(away);
+    // The two that are left elect one of them again.
+    cluster.halt(first);
+    try cluster.start(first);
+    const second = try cluster.waitForLeader();
+    try testing.expect(second.node().?.standing.term > term);
+
+    cluster.halt(second);
+    try cluster.start(away);
+    _ = try cluster.waitForLeader();
+    try cluster.start(second);
+    try cluster.converge();
 
     try checkedRound(
         alloc,
@@ -2614,7 +2897,7 @@ fn removeVoter(cluster: *Cluster, cut_off: bool) !void {
     const members = cluster.members.items;
     const leaving = &members[members.len - 1];
     const lead = try cluster.waitForLeader();
-    const term = lead.node().?.current_term;
+    const term = lead.node().?.standing.term;
     const led = lead == leaving;
 
     if (cut_off) try cluster.isolate(leaving);
@@ -2625,7 +2908,7 @@ fn removeVoter(cluster: *Cluster, cut_off: bool) !void {
 
     try testing.expectEqual(
         term,
-        (try cluster.waitForLeader()).node().?.current_term,
+        (try cluster.waitForLeader()).node().?.standing.term,
     );
 }
 

@@ -1679,11 +1679,11 @@ pub const AdminServer = struct {
             "node id={d} role={s:<9} last={d} next={d} addr={s}  term={d} leader={d} quorum={d} commit={d} apply={d} log=[{d},{d}]\n",
             .{
                 node.id,
-                @tagName(node.state),
+                @tagName(node.standing.state),
                 last_idx,
                 last_idx + 1,
                 node.config.listen_addr,
-                node.current_term,
+                node.standing.term,
                 leader_id,
                 node.quorum_size,
                 node.commit_index.load(),
@@ -1698,7 +1698,7 @@ pub const AdminServer = struct {
         // don't track each other's replication progress. So followers
         // show just role + addr — the operator should query the leader
         // (route via `leader=` in the self-row above) for real progress.
-        const is_leader = node.state == .leader;
+        const is_leader = node.standing.state == .leader;
         var it = node.peers.iterator();
         while (it.next()) |kv| {
             const peer = kv.value_ptr.*;

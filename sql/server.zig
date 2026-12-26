@@ -1079,7 +1079,7 @@ pub const Handler = struct {
             // Leadership moved since BEGIN: nothing this txn read or
             // buffered can be trusted — abort eagerly (the defer above
             // flips the failed state).
-            if (!t.failed and self.srv.engine.node.current_term != t.term)
+            if (!t.failed and self.srv.engine.node.standing.term != t.term)
                 return replyErrorCode(state, pgwire.sqlstate.serialization_failure, "leader changed, transaction aborted");
             // DDL mixes manifest state with the data plane; keep it out
             // of transaction blocks.
@@ -1253,7 +1253,7 @@ pub const Handler = struct {
         // election during BEGIN leaves the txn in the old term, where
         // the term check aborts it, rather than in the new one with a
         // snapshot that predates the recovered WAL tail.
-        const term = eng.node.current_term;
+        const term = eng.node.standing.term;
         // Best-effort catch-up: a leader waits out its committed tail
         // (once per term) so read_ts covers it; a non-leader keeps what
         // it has rather than erroring here. Not a guarantee: a BEGIN
@@ -1442,7 +1442,7 @@ pub const Handler = struct {
         if (kvs.len == 0) return;
         fiber.ctx().record("{d} kvs on the wire", .{kvs.len});
         const node = self.srv.engine.node;
-        if (!node.isLeader() or node.current_term != tx.term)
+        if (!node.isLeader() or node.standing.term != tx.term)
             return error.LeaderChanged;
         try self.srv.engine.proposeWrites(tx.ns, kvs, .apply);
     }

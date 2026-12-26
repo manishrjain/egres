@@ -2069,7 +2069,7 @@ pub const Engine = struct {
         if (!self.node.isLeader()) return error.NotLeader;
         // Read the term BEFORE the barrier: if leadership changes mid-wait,
         // we cache the old term and the next DDL re-barriers — safe side.
-        const term = self.node.current_term;
+        const term = self.node.standing.term;
         if (self.catchup_term.load(.acquire) == term) return;
         try self.node.waitForQuorum();
         self.catchup_term.store(term, .release);

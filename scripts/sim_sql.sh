@@ -19,6 +19,10 @@
 #               "sim: cluster never takes" (the id of one removed),
 #               "sim: cluster node starts" (without a removal that
 #               never committed), "sim: cluster node stays" (its own),
+#               "sim: cluster follower that" (cut from the leader only),
+#               "sim: cluster elects" (with a node whose term is behind),
+#               "sim: cluster counts" (votes that are not due),
+#               "sim: cluster member votes" (for a node it has not heard of),
 #               "sim: cluster leader that" and "sim: cluster index",
 #               and "BIG: sim: cluster of five keeps" and "BIG: sim:
 #               cluster of five rides" on five nodes

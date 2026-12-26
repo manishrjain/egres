@@ -267,6 +267,34 @@ pub const ApplyWaiters = struct {
 /// A worker's id is a u8.
 const max_workers = std.math.maxInt(u8) + 1;
 
+/// Where a node stands as of now: its role, the term, and what it has
+/// voted and heard in it. Each field is the latest value and nothing
+/// older, and a new term begins from the defaults (`Node.stepDown`,
+/// `Node.startElection`). Only `term` and `voted_for` outlive a
+/// restart (`Node.persistHardState`).
+pub const Standing = struct {
+    state: State,
+    term: u64 = 0,
+    /// The node this one voted for in `term`.
+    voted_for: ?NodeId = null,
+    /// The leader of `term`, once this node has heard it.
+    leader_id: ?NodeId = null,
+    /// The tick at which the leader in `leader_id` was last heard
+    /// (`Node.hearsLeader`).
+    leader_heard_tick: u64 = 0,
+    /// A pre-vote round is open: `Node.startPreVote` began it, and it
+    /// is over once this node stands, leads, steps down or hears a
+    /// leader. A grant that arrives after that counts for nothing:
+    /// counted, it had a leader stand again against itself, with
+    /// its proposers still waiting on entries the next leader cuts.
+    prevoting: bool = false,
+    /// Ticks since the election timer was started again.
+    elapsed_ticks: u32 = 0,
+    /// The ticks after which a follower that hears no leader stands:
+    /// drawn anew each time the timer starts (`Node.electionTimeout`).
+    election_timeout: u32,
+};
+
 pub const Node = struct {
     const TimeoutResetReason = enum {
         init,
@@ -352,11 +380,9 @@ pub const Node = struct {
     id: NodeId,
     peers: std.AutoArrayHashMapUnmanaged(NodeId, Peer) = .empty,
 
-    current_term: u64,
-    voted_for: ?NodeId,
+    standing: Standing,
     log: *DiskWAL,
 
-    state: State,
     /// Commit index. Lockless reads on hot replication paths via `commit_index.load()`;
     /// applyLoop blocks on `commit_index.waitForUntimed(target)`.
     /// Initialized in `init` (the fiber Watermark needs an allocator).
@@ -368,7 +394,6 @@ pub const Node = struct {
     /// Initialized in `init` (the fiber Watermark needs an allocator).
     applied_ts: Watermark,
     conf_applied_index: u64,
-    leader_id: ?NodeId,
     pending_conf_change: bool,
     quorum_size: usize,
     /// Stamps the entries this node appends as leader. Raised past the
@@ -380,8 +405,6 @@ pub const Node = struct {
     prevotes_received: std.AutoHashMap(NodeId, void),
     // peers map stores both membership role and replication state.
 
-    elapsed_ticks: u32,
-    election_timeout: u32,
     tick_count: u64,
     /// Where the apply loop decodes a compressed entry's data
     /// (`compression.maybeUnpack`): one buffer, reused entry after
@@ -503,19 +526,17 @@ pub const Node = struct {
         const node = try allocator.create(Node);
         node.* = .{
             .id = config.id,
-            .current_term = 0,
-            .voted_for = null,
+            .standing = .{
+                .state = if (config.learner) .learner else .follower,
+                .election_timeout = config.election_timeout_min_ticks,
+            },
             .log = log,
-            .state = if (config.learner) .learner else .follower,
             .apply_index = std.atomic.Value(u64).init(0),
             .conf_applied_index = 0,
-            .leader_id = null,
             .pending_conf_change = false,
             .quorum_size = 1,
             .votes_received = std.AutoHashMap(NodeId, void).init(allocator),
             .prevotes_received = std.AutoHashMap(NodeId, void).init(allocator),
-            .elapsed_ticks = 0,
-            .election_timeout = config.election_timeout_min_ticks,
             .tick_count = 0,
             .config = config,
             .allocator = allocator,
@@ -588,7 +609,7 @@ pub const Node = struct {
             node.restoreState();
             node.restoreConfState();
             raft_log.info("node {d}: state restored, term={d} peers={d} quorum={d}", .{
-                node.id, node.current_term, node.peers.count(), node.quorum_size,
+                node.id, node.standing.term, node.peers.count(), node.quorum_size,
             });
             // Raise the HLC clock past the most recent log entry's timestamp,
             // so a newly-elected leader's future `next()` values are strictly
@@ -603,9 +624,9 @@ pub const Node = struct {
             "init node={d} state={s} term={d} election_timeout={d} quorum={d} seed=0x{x}",
             .{
                 node.id,
-                @tagName(node.state),
-                node.current_term,
-                node.election_timeout,
+                @tagName(node.standing.state),
+                node.standing.term,
+                node.standing.election_timeout,
                 node.quorum_size,
                 seed,
             },
@@ -1009,10 +1030,10 @@ pub const Node = struct {
     /// commit_index is not persisted — the leader re-sends it via AppendEntries.
     pub fn restoreState(self: *Node) void {
         const hs = self.log.hardState();
-        self.current_term = hs.current_term;
-        self.voted_for = if (hs.voted_for == 0) null else hs.voted_for;
+        self.standing.term = hs.current_term;
+        self.standing.voted_for = if (hs.voted_for == 0) null else hs.voted_for;
         dbg("restoreState node={d} term={d} voted_for={?d}", .{
-            self.id, self.current_term, self.voted_for,
+            self.id, self.standing.term, self.standing.voted_for,
         });
     }
 
@@ -1033,7 +1054,8 @@ pub const Node = struct {
                 const role: PeerRole = p.role;
                 if (p.id == self.id) {
                     // Restore our own role from conf state.
-                    self.state = if (role == .learner) .learner else .follower;
+                    self.standing.state =
+                        if (role == .learner) .learner else .follower;
                 } else {
                     self.addPeer(p.id, role, p.addr);
                 }
@@ -1137,7 +1159,7 @@ pub const Node = struct {
         cs_peers[0] = .{
             .id = self.id,
             .addr = try self.allocator.dupe(u8, self.config.listen_addr),
-            .role = if (self.state != .learner) .voter else .learner,
+            .role = if (self.standing.state != .learner) .voter else .learner,
         };
 
         var i: usize = 1;
@@ -1202,7 +1224,7 @@ pub const Node = struct {
     /// refused, not misread, once it catches up to a floor above it.
     pub fn peersMinReadTs(self: *const Node) u64 {
         var oldest: u64 = std.math.maxInt(u64);
-        if (self.state != .leader) return oldest;
+        if (self.standing.state != .leader) return oldest;
 
         for (self.peers.values()) |peer| {
             if (peer.role != .voter or peer.min_read_ts == 0) continue;
@@ -1255,9 +1277,9 @@ pub const Node = struct {
     /// of it: the term and its vote stay, so it cannot vote twice in
     /// a term it led.
     fn abdicate(self: *Node) void {
-        self.state = .follower;
-        self.leader_id = null;
-        self.elapsed_ticks = 0;
+        self.standing.state = .follower;
+        self.standing.leader_id = null;
+        self.standing.elapsed_ticks = 0;
         self.resetElectionTimeout(.step_down);
         self.failAllPendingCallbacks(.step_down);
     }
@@ -1265,14 +1287,14 @@ pub const Node = struct {
     /// Returns true if a heartbeat is due (leader only).
     pub fn tick(self: *Node) RaftError!bool {
         self.tick_count += 1;
-        self.elapsed_ticks += 1;
+        self.standing.elapsed_ticks += 1;
         if (self.leave_tick != 0 and self.tick_count >= self.leave_tick) {
             self.leave_tick = 0;
             self.leave();
             return false;
         }
 
-        switch (self.state) {
+        switch (self.standing.state) {
             .leader => {
                 // Its state machine lost the snapshot's files with a
                 // backlog still to apply: it can answer no statement,
@@ -1280,7 +1302,7 @@ pub const Node = struct {
                 // The term and its vote stay as they are.
                 if (self.needsSnapshot()) {
                     raft_log.warn("node {d}: stops leading term {d} to" ++
-                        " take a snapshot", .{ self.id, self.current_term });
+                        " take a snapshot", .{ self.id, self.standing.term });
                     self.abdicate();
                     return false;
                 }
@@ -1290,21 +1312,22 @@ pub const Node = struct {
                 // does stops here.
                 if (self.config.check_quorum and !self.hearsQuorum()) {
                     raft_log.warn("node {d}: stops leading term {d}: no" ++
-                        " quorum answers", .{ self.id, self.current_term });
+                        " quorum answers", .{ self.id, self.standing.term });
                     self.abdicate();
                     return false;
                 }
-                if (self.elapsed_ticks >= self.config.heartbeat_ticks) {
-                    self.elapsed_ticks = 0;
+                const beat_ticks = self.config.heartbeat_ticks;
+                if (self.standing.elapsed_ticks >= beat_ticks) {
+                    self.standing.elapsed_ticks = 0;
                     return true;
                 }
             },
-            .follower, .candidate => if (self.elapsed_ticks >= self.election_timeout) {
+            .follower, .candidate => if (self.standing.elapsed_ticks >= self.standing.election_timeout) {
                 // Its log may be the longest, and a leader that cannot
                 // apply holds every statement: it votes, and waits
                 // for another to lead and send the snapshot.
                 if (self.needsSnapshot()) {
-                    self.elapsed_ticks = 0;
+                    self.standing.elapsed_ticks = 0;
                     self.resetElectionTimeout(.start_prevote);
                     return false;
                 }
@@ -1313,10 +1336,10 @@ pub const Node = struct {
                     .{
                         self.tick_count,
                         self.id,
-                        @tagName(self.state),
-                        self.current_term,
-                        self.elapsed_ticks,
-                        self.election_timeout,
+                        @tagName(self.standing.state),
+                        self.standing.term,
+                        self.standing.elapsed_ticks,
+                        self.standing.election_timeout,
                     },
                 );
                 if (self.config.enable_prevote) {
@@ -1346,14 +1369,15 @@ pub const Node = struct {
     }
 
     pub fn startPreVote(self: *Node) RaftError!void {
-        if (self.state == .learner) return;
-        self.elapsed_ticks = 0;
+        if (self.standing.state == .learner) return;
+        self.standing.elapsed_ticks = 0;
         self.resetElectionTimeout(.start_prevote);
         dbg(
             "start-prevote tick={d} node={d} term={d} last_idx={d} last_term={d}",
-            .{ self.tick_count, self.id, self.current_term, self.log.lastIndex(), self.log.lastTerm() },
+            .{ self.tick_count, self.id, self.standing.term, self.log.lastIndex(), self.log.lastTerm() },
         );
 
+        self.standing.prevoting = true;
         self.prevotes_received.clearRetainingCapacity();
         try self.prevotes_received.put(self.id, {});
 
@@ -1362,23 +1386,29 @@ pub const Node = struct {
             return try self.startElection();
         }
 
+        // A learner has no vote to give (`handleRequestVoteReply`).
         var it = self.peers.iterator();
         while (it.next()) |kv| {
+            if (kv.value_ptr.role != .voter) continue;
+
             try self.sendRequestVote(kv.key_ptr.*, true);
         }
     }
 
     pub fn startElection(self: *Node) RaftError!void {
-        if (self.state == .learner) return;
-        self.state = .candidate;
-        self.current_term += 1;
-        self.voted_for = self.id;
-        self.leader_id = null;
-        self.elapsed_ticks = 0;
-        self.resetElectionTimeout(.start_election);
+        if (self.standing.state == .learner) return;
+        // A term of its own: its vote is for itself, and nothing is
+        // heard in it yet. Read first: the literal is written in place.
+        const term = self.standing.term + 1;
+        self.standing = .{
+            .state = .candidate,
+            .term = term,
+            .voted_for = self.id,
+            .election_timeout = self.electionTimeout(),
+        };
         dbg(
             "start-election tick={d} node={d} term={d} timeout={d}",
-            .{ self.tick_count, self.id, self.current_term, self.election_timeout },
+            .{ self.tick_count, self.id, self.standing.term, self.standing.election_timeout },
         );
 
         self.votes_received.clearRetainingCapacity();
@@ -1393,15 +1423,18 @@ pub const Node = struct {
 
         var it = self.peers.iterator();
         while (it.next()) |kv| {
+            if (kv.value_ptr.role != .voter) continue;
+
             try self.sendRequestVote(kv.key_ptr.*, false);
         }
     }
 
     pub fn becomeLeader(self: *Node) RaftError!void {
-        if (self.state == .learner) return;
-        self.state = .leader;
-        self.leader_id = self.id;
-        self.elapsed_ticks = 0;
+        if (self.standing.state == .learner) return;
+        self.standing.state = .leader;
+        self.standing.prevoting = false;
+        self.standing.leader_id = self.id;
+        self.standing.elapsed_ticks = 0;
         // Of the term it last led: that change has applied since, or
         // was cut from the log, and `confProblem` waits out one that
         // is still in it.
@@ -1410,7 +1443,7 @@ pub const Node = struct {
         // and benchmarks/run wait for it as the ready signal.
         raft_log.info(
             "become-leader tick={d} node={d} term={d}",
-            .{ self.tick_count, self.id, self.current_term },
+            .{ self.tick_count, self.id, self.standing.term },
         );
 
         // Nothing is known of what a peer holds, so the first message
@@ -1463,7 +1496,7 @@ pub const Node = struct {
     /// Send AppendEntries only to peers that are behind (need entries or commit update).
     pub fn maybeBroadcast(self: *Node, do_send: bool) void {
         if (!do_send) return;
-        if (self.state != .leader) return;
+        if (self.standing.state != .leader) return;
         const tr = self.transport orelse return;
         const cutoff = self.config.lockstep_cutoff;
 
@@ -1569,7 +1602,7 @@ pub const Node = struct {
         }
 
         try ae_writer.set(.{
-            .term = self.current_term,
+            .term = self.standing.term,
             .leader_id = self.id,
             .prev_log_index = prev_index,
             .prev_log_term = prev_term,
@@ -1617,7 +1650,7 @@ pub const Node = struct {
         const bytes = try zen.marshalRoot(
             self.allocator,
             zen.InstallSnapshotStruct{
-                .term = self.current_term,
+                .term = self.standing.term,
                 .leader_id = self.id,
                 .base_entry = .{
                     .index = index,
@@ -1641,7 +1674,7 @@ pub const Node = struct {
     }
 
     pub fn sendAppendEntries(self: *Node, peer: NodeId) RaftError!void {
-        if (self.state != .leader) return;
+        if (self.standing.state != .leader) return;
         const state = self.peers.getPtr(peer) orelse return;
         const tr = self.transport orelse return;
         const value = try self.buildAppendEntries(state.next_index);
@@ -1659,14 +1692,24 @@ pub const Node = struct {
         const candidate_id = rv.candidateId();
         const last_log_index = rv.lastLogIndex();
         const last_log_term = rv.lastLogTerm();
-        // No member here, by this log: it gets no vote and moves no
-        // term. A node that was removed while it was cut off stands
-        // at every election timeout, until a member it dials refuses
-        // it (`knowsRemoved`): its term must not unseat the leader.
-        if (!self.peers.contains(candidate_id)) {
+        // Whoever asks: a vote goes by the terms and the logs, not by
+        // what this node's configuration makes of the candidate or
+        // of itself. Either may be a voter by an entry this node has
+        // yet to hear is committed, and its vote the one that elects
+        // anyone (Raft thesis, section 4.1). A vote counts only with
+        // a candidate that has this node as a voter
+        // (`handleRequestVoteReply`), and a node that was removed is
+        // kept out at the handshake (`knowsRemoved`).
+
+        // A leader is there, by what this node hears: the candidate
+        // gets no vote and moves no term (Raft, section 6). It missed
+        // some heartbeats or lost its own link to the leader, and
+        // with a log as long as any it would win the votes of nodes
+        // that follow a working leader, and unseat it.
+        if (self.hearsLeader()) {
             dbg(
                 "vote-reject tick={d} node={d} candidate={d}" ++
-                    " reason=unknown_peer",
+                    " reason=hears_leader",
                 .{ self.tick_count, self.id, candidate_id },
             );
             try self.sendRequestVoteReply(candidate_id, .{
@@ -1675,38 +1718,14 @@ pub const Node = struct {
             return;
         }
 
-        if (!is_prevote and rv_term > self.current_term) {
+        if (!is_prevote and rv_term > self.standing.term) {
             try self.stepDown(rv_term);
         }
 
-        if (rv_term < self.current_term) {
+        if (rv_term < self.standing.term) {
             dbg(
                 "vote-reject tick={d} node={d} candidate={d} reason=stale_term rv_term={d} cur_term={d}",
-                .{ self.tick_count, self.id, candidate_id, rv_term, self.current_term },
-            );
-            try self.sendRequestVoteReply(candidate_id, .{
-                .is_prevote = is_prevote,
-            });
-            return;
-        }
-
-        if (self.state == .learner) {
-            dbg(
-                "vote-reject tick={d} node={d} candidate={d} reason=self_is_learner",
-                .{ self.tick_count, self.id, candidate_id },
-            );
-            try self.sendRequestVoteReply(candidate_id, .{
-                .is_prevote = is_prevote,
-            });
-            return;
-        }
-
-        // A learner has no vote to ask for.
-        if (self.peers.get(candidate_id).?.role == .learner) {
-            dbg(
-                "vote-reject tick={d} node={d} candidate={d}" ++
-                    " reason=candidate_is_learner",
-                .{ self.tick_count, self.id, candidate_id },
+                .{ self.tick_count, self.id, candidate_id, rv_term, self.standing.term },
             );
             try self.sendRequestVoteReply(candidate_id, .{
                 .is_prevote = is_prevote,
@@ -1715,14 +1734,14 @@ pub const Node = struct {
         }
 
         const up_to_date = self.isLogUpToDate(last_log_term, last_log_index);
-        const can_vote = self.voted_for == null or self.voted_for.? == candidate_id;
+        const can_vote = self.standing.voted_for == null or self.standing.voted_for.? == candidate_id;
 
         var granted = false;
         if (is_prevote) {
             granted = up_to_date;
         } else if (can_vote and up_to_date) {
-            self.voted_for = candidate_id;
-            self.elapsed_ticks = 0;
+            self.standing.voted_for = candidate_id;
+            self.standing.elapsed_ticks = 0;
             self.resetElectionTimeout(.grant_vote);
             try self.persistHardState();
             granted = true;
@@ -1754,7 +1773,7 @@ pub const Node = struct {
                     granted,
                     can_vote,
                     up_to_date,
-                    self.voted_for,
+                    self.standing.voted_for,
                     last_log_term,
                     last_log_index,
                     self.log.lastTerm(),
@@ -1763,10 +1782,30 @@ pub const Node = struct {
             );
         }
 
+        // Given in the term it was asked in. A pre-vote moves no
+        // term here, and this node's may be behind the candidate's,
+        // one that was down through an election: the candidate
+        // counts the answers of its own term only, and with this
+        // node's own on it nobody is elected where its vote is the
+        // one that is needed.
         try self.sendRequestVoteReply(candidate_id, .{
+            .term = if (granted) rv_term else null,
             .vote_granted = granted,
             .is_prevote = is_prevote,
         });
+    }
+
+    /// Whether a leader is there as far as this node knows: it leads,
+    /// or heard from the leader within the shortest election timeout,
+    /// in which no node that hears the leader starts an election. A
+    /// leader that the others no longer hear stops leading by itself
+    /// (`hearsQuorum`), or steps down at the next leader's entries.
+    fn hearsLeader(self: *Node) bool {
+        if (self.standing.state == .leader) return true;
+        if (self.standing.leader_id == null) return false;
+
+        const heard_for = self.tick_count - self.standing.leader_heard_tick;
+        return heard_for < self.config.election_timeout_min_ticks;
     }
 
     /// Whether this node leads, has committed an entry of its term
@@ -1776,12 +1815,12 @@ pub const Node = struct {
     /// behind this term's first or still to be read from the log, is
     /// not among them yet.
     fn leadsCommitted(self: *Node) bool {
-        if (self.state != .leader) return false;
+        if (self.standing.state != .leader) return false;
         if (self.conf_applied_index < self.commit_index.load()) return false;
 
         const term = self.log.term(self.commit_index.load()) catch
             return false;
-        return term == self.current_term;
+        return term == self.standing.term;
     }
 
     /// A leader's own removal is committed. It leads on for the
@@ -1815,17 +1854,30 @@ pub const Node = struct {
     fn handleRequestVoteReply(self: *Node, rvr: zen.RequestVoteReplyReader) RaftError!void {
         const is_prevote = rvr.isPrevote();
         const term = rvr.term();
-        if (!is_prevote and term > self.current_term) {
+        // A refusal names the refuser's term, a grant the one it was
+        // asked in. A pre-vote refused for a term that is behind is
+        // asked again in the refuser's: left where it was, the node
+        // with the longest log is refused by those ahead of it for
+        // ever, and none of them can win either.
+        if (term > self.standing.term) {
             try self.stepDown(term);
             return;
         }
-        if (term < self.current_term) return;
+        if (term < self.standing.term) return;
         if (!rvr.voteGranted()) return;
 
+        // Of a voter by this node's configuration only. One that
+        // was made a learner and has not applied that yet still
+        // votes, and counted beside the voters it lets two
+        // candidates reach a quorum in one term.
         const from = rvr.from();
+        const peer = self.peers.get(from) orelse return;
+        if (peer.role != .voter) return;
+
         if (is_prevote) {
             // Neither stands: it became one since it asked.
-            if (self.state == .learner or self.needsSnapshot()) return;
+            if (self.standing.state == .learner or self.needsSnapshot()) return;
+            if (!self.standing.prevoting) return;
 
             _ = try self.prevotes_received.put(from, {});
             dbg(
@@ -1834,7 +1886,7 @@ pub const Node = struct {
                     self.tick_count,
                     self.id,
                     from,
-                    self.current_term,
+                    self.standing.term,
                     self.prevotes_received.count(),
                     self.quorumSize(),
                 },
@@ -1845,7 +1897,7 @@ pub const Node = struct {
             return;
         }
 
-        if (self.state != .candidate) return;
+        if (self.standing.state != .candidate) return;
         _ = try self.votes_received.put(from, {});
         dbg(
             "vote-reply tick={d} node={d} from={d} term={d} count={d} quorum={d}",
@@ -1853,7 +1905,7 @@ pub const Node = struct {
                 self.tick_count,
                 self.id,
                 from,
-                self.current_term,
+                self.standing.term,
                 self.votes_received.count(),
                 self.quorumSize(),
             },
@@ -1867,8 +1919,8 @@ pub const Node = struct {
     /// term is behind this node's, and the sender is told so. Else
     /// this node follows it, and its election timeout starts over.
     fn followLeader(self: *Node, term: u64, leader_id: NodeId) RaftError!bool {
-        if (term > self.current_term) try self.stepDown(term);
-        if (term < self.current_term) {
+        if (term > self.standing.term) try self.stepDown(term);
+        if (term < self.standing.term) {
             try self.sendAppendEntriesReply(leader_id, .{
                 .success = false,
                 .last_index = 0,
@@ -1878,11 +1930,14 @@ pub const Node = struct {
             return false;
         }
 
-        if (self.state != .follower and self.state != .learner) {
-            self.state = .follower;
+        const state = self.standing.state;
+        if (state != .follower and state != .learner) {
+            self.standing.state = .follower;
         }
-        self.leader_id = leader_id;
-        self.elapsed_ticks = 0;
+        self.standing.leader_id = leader_id;
+        self.standing.leader_heard_tick = self.tick_count;
+        self.standing.prevoting = false;
+        self.standing.elapsed_ticks = 0;
         self.resetElectionTimeout(.append_entries);
         return true;
     }
@@ -2114,18 +2169,18 @@ pub const Node = struct {
         raft_log.info(
             "node {d}: snapshot index={d} installed from node {?d}; " ++
                 "stopping to load it",
-            .{ self.id, index, self.leader_id },
+            .{ self.id, index, self.standing.leader_id },
         );
         self.adopted_snapshot = true;
         self.shutdown.fail();
     }
 
     pub fn handleAppendEntriesReply(self: *Node, aer: zen.AppendEntriesReplyReader) RaftError!void {
-        if (self.state != .leader) return;
+        if (self.standing.state != .leader) return;
 
         const term = aer.term();
-        if (term < self.current_term) return;
-        if (term > self.current_term) {
+        if (term < self.standing.term) return;
+        if (term > self.standing.term) {
             try self.stepDown(term);
             return;
         }
@@ -2322,7 +2377,7 @@ pub const Node = struct {
         self: *Node,
         requests: []ProposalRequest,
     ) RaftError!void {
-        if (self.state != .leader) return RaftError.NotLeader;
+        if (self.standing.state != .leader) return RaftError.NotLeader;
         // Removed, and about to stop (`leaveSoon`).
         if (self.leave_tick != 0) return RaftError.NotLeader;
         if (requests.len == 0) return;
@@ -2366,7 +2421,7 @@ pub const Node = struct {
             const ts = self.hlc.next().asU64();
             const data = try zen.marshalRoot(self.allocator, zen.LogEntryStruct{
                 .index = index,
-                .term = self.current_term,
+                .term = self.standing.term,
                 .timestamp = ts,
                 .data = if (is_conf) &.{} else req.data,
                 .entry_type = req.proposal_type,
@@ -2387,7 +2442,7 @@ pub const Node = struct {
             tl.record(index, .buffered, nowUs());
             if (req.waiter) |w| w.entry = .{
                 .index = index,
-                .term = self.current_term,
+                .term = self.standing.term,
                 .timestamp = ts,
             };
 
@@ -2888,11 +2943,11 @@ pub const Node = struct {
     }
 
     pub fn isLeader(self: *const Node) bool {
-        return self.state == .leader;
+        return self.standing.state == .leader;
     }
 
     pub fn getLeaderId(self: *const Node) ?NodeId {
-        return self.leader_id;
+        return self.standing.leader_id;
     }
 
     pub fn clusterSize(self: *const Node) u32 {
@@ -2927,8 +2982,8 @@ pub const Node = struct {
         // happens atomically inside DiskWAL.setHardState, so concurrent
         // commit_index persists won't be clobbered.
         try self.log.setHardState(.{
-            .current_term = self.current_term,
-            .voted_for = self.voted_for orelse 0,
+            .current_term = self.standing.term,
+            .voted_for = self.standing.voted_for orelse 0,
             // raft_id pins the metadata to this node so a misplaced data
             // dir can't be silently picked up by a different node id.
             .raft_id = self.id,
@@ -3017,7 +3072,7 @@ pub const Node = struct {
         defer writer.deinit();
 
         try writer.set(.{
-            .term = self.current_term,
+            .term = self.standing.term,
             .candidate_id = self.id,
             .last_log_index = self.log.lastIndex(),
             .last_log_term = self.log.lastTerm(),
@@ -3029,6 +3084,8 @@ pub const Node = struct {
     }
 
     fn sendRequestVoteReply(self: *Node, to: NodeId, reply: struct {
+        /// Null: this node's own.
+        term: ?u64 = null,
         vote_granted: bool = false,
         is_prevote: bool,
     }) !void {
@@ -3036,7 +3093,7 @@ pub const Node = struct {
         defer writer.deinit();
 
         try writer.set(.{
-            .term = self.current_term,
+            .term = reply.term orelse self.standing.term,
             .vote_granted = reply.vote_granted,
             .from = self.id,
             .is_prevote = reply.is_prevote,
@@ -3056,7 +3113,7 @@ pub const Node = struct {
         defer writer.deinit();
 
         try writer.set(.{
-            .term = self.current_term,
+            .term = self.standing.term,
             .success = opts.success,
             .from = self.id,
             .last_index = opts.last_index,
@@ -3076,7 +3133,7 @@ pub const Node = struct {
     }
 
     fn advanceCommitIndex(self: *Node) void {
-        if (self.state != .leader) return;
+        if (self.standing.state != .leader) return;
 
         var matches = std.ArrayList(u64).empty;
         defer matches.deinit(self.allocator);
@@ -3099,7 +3156,7 @@ pub const Node = struct {
         if (candidate <= self.commit_index.load()) return;
 
         const term = self.log.term(candidate) catch return orelse return;
-        if (term != self.current_term) return;
+        if (term != self.standing.term) return;
 
         const prev = self.commit_index.load();
         self.commit_index.advance(candidate);
@@ -3200,10 +3257,11 @@ pub const Node = struct {
             // Update our own role.
             switch (cc.change_type) {
                 .add_voter, .to_voter => {
-                    if (self.state == .learner) self.state = .follower;
+                    if (self.standing.state == .learner)
+                        self.standing.state = .follower;
                 },
-                .add_learner, .to_learner => self.state = .learner,
-                .remove_node => if (self.state == .leader)
+                .add_learner, .to_learner => self.standing.state = .learner,
+                .remove_node => if (self.standing.state == .leader)
                     self.leaveSoon()
                 else
                     self.leave(),
@@ -3276,7 +3334,7 @@ pub const Node = struct {
         }
         self.recomputeQuorum();
         if (id == self.id) {
-            self.state = .learner;
+            self.standing.state = .learner;
         }
     }
 
@@ -3303,16 +3361,16 @@ pub const Node = struct {
         }
         if (id == self.id) {
             if (role == .learner) {
-                self.state = .learner;
-            } else if (self.state == .learner) {
-                self.state = .follower;
+                self.standing.state = .learner;
+            } else if (self.standing.state == .learner) {
+                self.standing.state = .follower;
             }
         }
     }
 
     fn recomputeQuorum(self: *Node) void {
         var voters: usize = 0;
-        if (self.state != .learner) voters += 1;
+        if (self.standing.state != .learner) voters += 1;
         for (self.peers.values()) |peer| {
             if (peer.role == .voter) voters += 1;
         }
@@ -3320,47 +3378,32 @@ pub const Node = struct {
         dbg("node={d} quorum_size={d}", .{ self.id, self.quorum_size });
     }
 
-    fn resetElectionTimeout(self: *Node, reason: TimeoutResetReason) void {
-        const old_timeout = self.election_timeout;
-        const rand = self.prng.random();
-        const draw = rand.int(u32);
+    /// A draw between the shortest election timeout and the longest.
+    fn electionTimeout(self: *Node) u32 {
+        const draw = self.prng.random().int(u32);
         const min = self.config.election_timeout_min_ticks;
         const max = self.config.election_timeout_max_ticks;
-        const span = (max - min) + 1;
-        self.election_timeout = min + (draw % span);
+        return min + (draw % ((max - min) + 1));
+    }
 
-        _ = old_timeout;
+    fn resetElectionTimeout(self: *Node, reason: TimeoutResetReason) void {
         _ = reason;
-        // utils.logEvery(.debug, 5, "timeout-reset tick={d} node={d} " ++
-        //     "reason={s} old={d} new={d} range=[{d},{d}] elapsed={d}", .{
-        //     self.tick_count,
-        //     self.id,
-        //     @tagName(reason),
-        //     old_timeout,
-        //     self.election_timeout,
-        //     min,
-        //     max,
-        //     self.elapsed_ticks,
-        // });
+        self.standing.election_timeout = self.electionTimeout();
     }
 
     fn stepDown(self: *Node, new_term: u64) RaftError!void {
-        const prev_state = self.state;
-        const prev_term = self.current_term;
-        if (self.state == .learner) {
-            self.state = .learner;
-        } else {
-            self.state = .follower;
-        }
-        self.current_term = new_term;
-        self.voted_for = null;
-        self.leader_id = null;
-        self.elapsed_ticks = 0;
-        self.resetElectionTimeout(.step_down);
+        const prev_state = self.standing.state;
+        const prev_term = self.standing.term;
+        // A term it has no vote in and has heard no leader of.
+        self.standing = .{
+            .state = if (prev_state == .learner) .learner else .follower,
+            .term = new_term,
+            .election_timeout = self.electionTimeout(),
+        };
         self.failAllPendingCallbacks(.step_down);
         dbg(
             "step-down tick={d} node={d} {s}/term={d} -> {s}/term={d}",
-            .{ self.tick_count, self.id, @tagName(prev_state), prev_term, @tagName(self.state), self.current_term },
+            .{ self.tick_count, self.id, @tagName(prev_state), prev_term, @tagName(self.standing.state), self.standing.term },
         );
         try self.persistHardState();
     }
@@ -3406,21 +3449,21 @@ pub const Node = struct {
     fn reject(self: *Node, req: *ProposalRequest, status: CommitStatus) void {
         const w = req.waiter orelse return;
         req.waiter = null;
-        w.entry = .{ .term = self.current_term, .index = 0 };
+        w.entry = .{ .term = self.standing.term, .index = 0 };
         w.finish(status);
     }
 
     // TESTING ONLY
     // _propose is and should only being used by tests.
     pub fn _propose(self: *Node, data: String) RaftError!u64 {
-        if (self.state != .leader) return RaftError.NotLeader;
+        if (self.standing.state != .leader) return RaftError.NotLeader;
 
         const new_index = self.log.lastIndex() + 1;
         var writer = try zen.LogEntryWriter.init(self.allocator);
         defer writer.deinit();
         try writer.set(.{
             .index = new_index,
-            .term = self.current_term,
+            .term = self.standing.term,
             .timestamp = self.hlc.next().asU64(),
             .data = data,
             .entry_type = zen.EntryTypeEnum.data,
