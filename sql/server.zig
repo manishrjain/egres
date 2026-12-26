@@ -235,7 +235,8 @@ pub const Server = struct {
     /// and DML holds it shared before it gets here, so the catalog rows
     /// cannot change under the read, and a park on it stalls no other
     /// statement's lookup and not the apply fiber. `next_egid` stays 0
-    /// until publishTable seeds it.
+    /// until publishTable seeds it. The Table has one ref, the
+    /// caller's.
     fn loadTable(self: *Server, db: *Database, table_id: u32) !*_table.Table {
         const key: zdb.kv.TableKey = .{
             .namespace = db.ns,
@@ -260,38 +261,38 @@ pub const Server = struct {
         return t;
     }
 
-    /// The cached Table for `table_key` — schema for INSERT/SELECT.
-    pub fn openTable(
-        self: *Server,
-        table_key: zdb.kv.TableKey,
-    ) !*_table.Table {
-        return self.openTableIn(
-            try self.database(table_key.namespace),
-            table_key.table_id,
-        );
-    }
-
-    /// `openTable` for a caller that already holds the Database — the
-    /// per-statement path (Handler.openTable), which resolves it once
-    /// per session instead of under `databases_mu` every statement. A
-    /// hit costs a shared hold; a miss (first touch of a table) loads
-    /// the schema with no lock held, then seeds and publishes under
+    /// The cached Table for `table_id`, with a ref taken for the
+    /// caller (`Table.release`). The caller already holds the
+    /// Database: the per-statement path (Handler.openTable) resolves
+    /// it once per session instead of under `databases_mu` every
+    /// statement. A hit costs a shared hold; a miss (first touch of
+    /// a table) loads the schema with no lock held, then seeds and
+    /// publishes under
     /// the exclusive hold — unless another session published first,
     /// in which case ours is the wasted copy (once per table per
-    /// process at most).
+    /// process at most), or a schema changed under the load, in which
+    /// case it loads again.
     pub fn openTableIn(
         self: *Server,
         db: *Database,
         table_id: u32,
     ) !*_table.Table {
-        if (db.cachedTable(table_id)) |t| return t;
-        const fresh = try self.loadTable(db, table_id);
-        const stored = db.openAndCacheTable(self.engine.forest, table_id, fresh) catch |err| {
-            db.destroyTable(fresh);
-            return err;
-        };
-        if (stored != fresh) db.destroyTable(fresh);
-        return stored;
+        while (true) {
+            if (db.cachedTable(table_id)) |t| return t;
+            const seen_changes = db.schemaChanges();
+            const fresh = try self.loadTable(db, table_id);
+            const stored = db.openAndCacheTable(
+                self.engine.forest,
+                table_id,
+                fresh,
+                seen_changes,
+            ) catch |err| {
+                fresh.release();
+                return err;
+            };
+            if (stored != fresh) fresh.release();
+            return stored orelse continue;
+        }
     }
 
     /// Evict `table_id`'s cached Table (see Database.forgetTable).
@@ -312,10 +313,10 @@ pub const Server = struct {
     }
 
     /// `allocEgid` with the Database in hand (see openTableIn). A hit
-    /// costs a shared hold plus one fetchAdd; the caller's shared
-    /// table lock keeps the Table alive past the hold.
+    /// costs a shared hold, a ref taken and dropped, and one fetchAdd.
     pub fn allocEgidIn(self: *Server, db: *Database, table_id: u32) !u64 {
         const t = try self.openTableIn(db, table_id);
+        defer t.release();
         const egid = t.next_egid.fetchAdd(1, .monotonic);
         // egids start at 1 (updateEgidAndPut seeds the counter); 0 is
         // never a row.
@@ -490,6 +491,12 @@ pub const Handler = struct {
     /// first DML and reused by every statement after (a portal will
     /// keep it across Execute messages). See `batch`.
     exec_batch: ?_exec.Batch = null,
+    /// The Tables the statement in flight opened (`openTable`), each
+    /// by a ref that `releaseTables` drops when the statement is
+    /// answered: a schema change applied under the statement evicts
+    /// the cached Table, and the statement goes on reading the one it
+    /// holds.
+    open_tables: std.ArrayList(*_table.Table) = .empty,
 
     /// Session teardown: roll back any open transaction. Wired as a
     /// defer in handleConn, so it runs on every exit from serve.
@@ -498,6 +505,8 @@ pub const Handler = struct {
             self.destroyTxn(t);
             self.txn = null;
         }
+        self.releaseTables();
+        self.open_tables.deinit(self.alloc);
         if (self.exec_batch) |*b| b.deinit();
         self.clearParsed();
         self.parsed.deinit(self.alloc);
@@ -867,6 +876,7 @@ pub const Handler = struct {
     pub fn onQuery(self: *Handler, state: *pgwire.ConnState, sql_text: String) !void {
         self.mode = .simple;
         self.portal = .{};
+        defer self.releaseTables();
         state.error_sent = false;
         defer self.failBlockOnError(state);
 
@@ -896,6 +906,7 @@ pub const Handler = struct {
         self.mode = .extended;
         self.portal = ctx.portal;
         defer self.portal = .{};
+        defer self.releaseTables();
 
         state.error_sent = false;
         defer self.failBlockOnError(state);
@@ -949,6 +960,7 @@ pub const Handler = struct {
         // Parse declared: `SELECT n + $1 FROM t` describes by those.
         self.portal = ctx.portal;
         defer self.portal = .{};
+        defer self.releaseTables();
         state.error_sent = false;
         defer self.failBlockOnError(state);
         defer if (state.error_sent) {
@@ -1154,15 +1166,28 @@ pub const Handler = struct {
     }
 
     /// The cached Table for `table_key`, through the session's
-    /// Database — the per-statement schema lookup.
+    /// Database — the per-statement schema lookup. Held until the
+    /// statement is answered (`open_tables`), so no caller releases
+    /// it.
     pub fn openTable(
         self: *Handler,
         table_key: zdb.kv.TableKey,
     ) !*_table.Table {
-        return self.srv.openTableIn(
+        const tbl = try self.srv.openTableIn(
             try self.sessionDb(table_key.namespace),
             table_key.table_id,
         );
+        self.open_tables.append(self.alloc, tbl) catch |err| {
+            tbl.release();
+            return err;
+        };
+        return tbl;
+    }
+
+    /// The statement in flight is answered: its Tables go.
+    fn releaseTables(self: *Handler) void {
+        for (self.open_tables.items) |tbl| tbl.release();
+        self.open_tables.clearRetainingCapacity();
     }
 
     /// Reserve the next egid for a table (see Server.allocEgid).

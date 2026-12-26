@@ -105,7 +105,7 @@ pub fn createIndex(
         .namespace = ns,
         .table_id = base_tid,
     };
-    const t = self.srv.openTable(base_key) catch |err|
+    const t = self.openTable(base_key) catch |err|
         return _server.replySchemaErr(state, "create index on", ci.table, err);
     const col = t.column(ci.column) orelse
         return replyErrorCode(
@@ -602,7 +602,7 @@ const IndexBuild = struct {
         tbl: *const _table.Table,
         idx: *const _table.Index,
     } {
-        const tbl = try self.handler.srv.openTable(
+        const tbl = try self.handler.openTable(
             .{ .namespace = self.ns, .table_id = self.def.base_table_id },
         );
         for (tbl.indexes) |*idx| {
@@ -823,7 +823,7 @@ pub fn dropIndex(
         );
     const base_tid = scan.base_table_id.?;
 
-    const tbl = self.srv.openTable(.{
+    const tbl = self.openTable(.{
         .namespace = ns,
         .table_id = base_tid,
     }) catch |err| {

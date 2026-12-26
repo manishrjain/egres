@@ -12,6 +12,7 @@ const fiber = @import("zfiber");
 const utils = @import("utils");
 const zdb = @import("zdb");
 
+const _catalog = @import("catalog.zig");
 const _key = @import("key.zig");
 const _table = @import("table.zig");
 const Oracle = @import("oracle.zig").Oracle;
@@ -81,6 +82,10 @@ pub const Database = struct {
     /// with no lock held.
     tables_mu: fiber.RWMutex(.tracked) = .{},
     tables: std.AutoHashMap(u32, *_table.Table),
+    /// Counts the entries that changed a schema here (`schemaApplied`).
+    /// A load that began under an older count read the catalog while
+    /// it changed and is not published. Under `tables_mu`.
+    schema_changes: u64 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -99,7 +104,7 @@ pub const Database = struct {
 
     pub fn deinit(self: *Database) void {
         var it = self.tables.valueIterator();
-        while (it.next()) |t| self.destroyTable(t.*);
+        while (it.next()) |t| t.*.release();
         self.tables.deinit();
         self.tables_mu.deinit();
         self.row_locks.deinit();
@@ -140,46 +145,37 @@ pub const Database = struct {
         return out.items;
     }
 
-    /// A cached Table borrowed under the cache's shared lock: the
-    /// entry cannot be destroyed while the hold lasts (forgetTable
-    /// takes the lock exclusive), so the borrower needs no table lock
-    /// and no txn. Keep it short, copy out what you need, and never
-    /// write to a socket or take `tables_mu` while holding it.
-    pub const TableHold = struct {
-        db: *Database,
-        tbl: *_table.Table,
-
-        pub fn release(self: TableHold) void {
-            self.db.tables_mu.unlockShared();
-        }
-    };
-
-    /// Borrow `table_id`'s cached Table, or null on a miss (the
-    /// caller loads it the way a statement does).
-    pub fn holdTable(self: *Database, table_id: u32) ?TableHold {
-        self.tables_mu.lockShared(@src());
-        const tbl = self.tables.get(table_id) orelse {
-            self.tables_mu.unlockShared();
-            return null;
-        };
-        return .{ .db = self, .tbl = tbl };
+    /// The cached Table for `table_id` with a ref taken for the
+    /// caller (`Table.release`), or null on a miss. The caller holds
+    /// `tables_mu`, either way: the cache's own ref goes only under
+    /// the exclusive hold, so the Table is there to take a ref on.
+    fn lookup(self: *Database, table_id: u32) ?*_table.Table {
+        const tbl = self.tables.get(table_id) orelse return null;
+        tbl.acquire();
+        return tbl;
     }
 
-    /// The cached Table for `table_id`, or null on a miss. The pointer
-    /// outlives the lookup only under the caller's table lock: DML
-    /// holds it shared from dmlTxn to txn end, and forgetTable runs
-    /// under the exclusive one.
+    /// The cached Table for `table_id` with a ref taken for the
+    /// caller (`Table.release`), or null on a miss (the caller loads
+    /// it the way a statement does). The ref keeps the Table past an
+    /// eviction, so the caller needs no table lock and no txn.
     pub fn cachedTable(self: *Database, table_id: u32) ?*_table.Table {
         self.tables_mu.lockShared(@src());
         defer self.tables_mu.unlockShared();
-        return self.tables.get(table_id);
+        return self.lookup(table_id);
     }
 
     /// Publish a freshly loaded Table: seed `next_egid` past the
     /// table's max applied row id and put it in the cache, under one
     /// exclusive hold. Returns the cached entry — `fresh` if this call
-    /// published it, or the one another session published first (the
-    /// caller then destroys `fresh`, the wasted copy).
+    /// published it, the cache taking a ref of its own and the
+    /// caller keeping the one `fresh` came with, or the one another
+    /// session published first, with a ref taken for the caller (who
+    /// then releases `fresh`, the wasted copy), or null when
+    /// a schema changed since `seen_changes` was read: `fresh` may
+    /// hold a catalog read from both sides of the change, and the
+    /// caller loads again. On the leader the table lock keeps DDL out
+    /// of a load; a follower applies DDL with no lock.
     ///
     /// The seed and the publish are one step on purpose: the apply
     /// fiber skips uncached tables, so a row applied between the two
@@ -198,10 +194,12 @@ pub const Database = struct {
         forest: *zdb.forest.Forest,
         table_id: u32,
         fresh: *_table.Table,
-    ) !*_table.Table {
+        seen_changes: u64,
+    ) !?*_table.Table {
         self.tables_mu.lock(@src());
         defer self.tables_mu.unlock();
-        if (self.tables.get(table_id)) |t| return t;
+        if (self.lookup(table_id)) |t| return t;
+        if (self.schema_changes != seen_changes) return null;
 
         // Covers snapshot SSTs the apply observer never saw. Empty
         // table → start at 1.
@@ -215,30 +213,59 @@ pub const Database = struct {
             fresh.raiseNextEgid(1);
         }
         try self.tables.put(table_id, fresh);
+        fresh.acquire();
         return fresh;
+    }
+
+    /// The count a load reads before it starts (`openAndCacheTable`).
+    pub fn schemaChanges(self: *Database) u64 {
+        self.tables_mu.lockShared(@src());
+        defer self.tables_mu.unlockShared();
+        return self.schema_changes;
     }
 
     /// Drop a table's cache entry: DROP TABLE, and every DDL that
     /// changes the schema (CREATE/DROP INDEX). The next openTable
     /// loads fresh from the catalog and reseeds `next_egid` from
-    /// maxKey. The caller holds the table lock EXCLUSIVELY, which is
-    /// what makes destroying the entry safe: DML holds its Table only
-    /// under the shared table lock (taken before openTable), and
-    /// applyCommitted and holdTable touch cached tables only under
-    /// tables_mu. The counter needs no carry-over: under the
-    /// exclusive table lock no INSERT is in flight, and a committed
-    /// row is applied before its txn releases the shared table lock,
-    /// so the reseed already covers every handed-out id that became
-    /// a row.
+    /// maxKey. Only the cache's ref goes: a statement that holds the
+    /// Table keeps it by its own. The caller holds the table lock
+    /// EXCLUSIVELY, so the counter needs no carry-over: no INSERT is
+    /// in flight, and a committed row is applied before its txn
+    /// releases the shared table lock, so the reseed already covers
+    /// every handed-out id that became a row. The entry is usually
+    /// gone already, evicted when the DDL's own catalog rows were
+    /// applied.
     pub fn forgetTable(self: *Database, table_id: u32) void {
         self.tables_mu.lock(@src());
         defer self.tables_mu.unlock();
-        if (self.tables.fetchRemove(table_id)) |old| self.destroyTable(old.value);
+        if (self.tables.fetchRemove(table_id)) |old| old.value.release();
     }
 
-    pub fn destroyTable(self: *Database, t: *_table.Table) void {
-        t.deinit();
-        self.allocator.destroy(t);
+    /// Catalog rows were applied: the tables they describe have a new
+    /// schema, and their cached Tables go. This is the only eviction a
+    /// node gets for DDL another node ran; without it a follower keeps
+    /// a Table from before a CREATE INDEX and, once leader, writes rows
+    /// the index never hears of. Both catalogs key their rows by the
+    /// table they describe first.
+    ///
+    /// Only the cache's ref goes: a statement reading the Table, and
+    /// the DDL that wrote these rows, hold their own.
+    fn schemaApplied(self: *Database, items: []const zdb.kv.Item) void {
+        self.tables_mu.lock(@src());
+        defer self.tables_mu.unlock();
+        self.schema_changes += 1;
+        for (items) |item| {
+            if (!isCatalog(item.key.table_id)) continue;
+            const described = _key.U64.decode(item.key.primary) orelse continue;
+            const table_id = described.upper;
+            const old = self.tables.fetchRemove(table_id) orelse continue;
+            old.value.release();
+        }
+    }
+
+    fn isCatalog(table_id: u32) bool {
+        return table_id == _catalog.table_id or
+            table_id == _catalog.index_table_id;
     }
 
     /// Apply-fiber update for a run of committed items sharing this
@@ -246,8 +273,10 @@ pub const Database = struct {
     /// past every committed row id, and record every key in the oracle at
     /// its commit ts (apply already rewrote it to the entry's HLC).
     /// Uncached tables are skipped — first cache seeds egid from
-    /// forest.maxKey, covering rows applied before caching.
+    /// forest.maxKey, covering rows applied before caching. Catalog
+    /// rows among the items evict the tables they describe.
     pub fn applyCommitted(self: *Database, items: []const zdb.kv.Item) void {
+        var schema_changed = false;
         {
             self.tables_mu.lockShared(@src());
             defer self.tables_mu.unlockShared();
@@ -259,12 +288,14 @@ pub const Database = struct {
                 if (tbl == null or item.key.table_id != table_id) {
                     table_id = item.key.table_id;
                     tbl = self.tables.get(table_id);
+                    if (isCatalog(table_id)) schema_changed = true;
                 }
                 const cached = tbl orelse continue;
                 if (_key.decodeEgid(item.key.primary)) |egid|
                     cached.raiseNextEgid(egid + 1);
             }
         }
+        if (schema_changed) self.schemaApplied(items);
         self.oracle.updateItems(self.ns, items) catch |err|
             log.err("oracle ns={d}: {s}", .{ self.ns, @errorName(err) });
     }

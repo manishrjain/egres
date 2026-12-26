@@ -207,9 +207,15 @@ pub const Table = struct {
     ///
     /// Atomic so hand-out (fetchAdd) and the apply observer (fetchMax)
     /// need no lock: the counter carries no other data, so monotonic
-    /// ordering is enough. The Table pointer itself stays valid under
-    /// the table lock (see sql.Server.forgetTable).
+    /// ordering is enough. The Table itself stays while a ref on it
+    /// is held (`refs`).
     next_egid: std.atomic.Value(u64) = .init(0),
+    /// The refs on a Table that is on the heap (`Server.loadTable`):
+    /// the cache's while it lists the Table, and one per statement
+    /// that opened it. A schema change evicts the Table under the
+    /// statements reading it, so it is the last `release` that frees
+    /// it, not the eviction.
+    refs: std.atomic.Value(u32) = .init(1),
 
     /// Raise `next_egid` to at least `floor`: the apply observer's
     /// `max(next_egid, committed_egid + 1)`, and the reload merge.
@@ -219,6 +225,27 @@ pub const Table = struct {
 
     pub fn deinit(self: *Table) void {
         self.arena.deinit();
+    }
+
+    /// Take a ref, for a holder that has one already or that holds
+    /// `Database.tables_mu` over the cached Table.
+    pub fn acquire(self: *Table) void {
+        const prev = self.refs.fetchAdd(1, .acquire);
+        std.debug.assert(prev > 0);
+    }
+
+    /// Drop a ref; the last one frees the Table, which must be on the
+    /// heap of the allocator its arena is on, as `Server.loadTable`
+    /// makes it.
+    pub fn release(self: *Table) void {
+        const prev = self.refs.fetchSub(1, .release);
+        std.debug.assert(prev > 0);
+        if (prev > 1) return;
+
+        _ = self.refs.load(.acquire);
+        const allocator = self.arena.child_allocator;
+        self.arena.deinit();
+        allocator.destroy(self);
     }
 
     /// The live column with this name (exact match — libpg_query

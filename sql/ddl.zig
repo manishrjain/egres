@@ -287,7 +287,7 @@ pub fn createTableAs(
             "source table does not exist",
         );
     const src_key: zdb.kv.TableKey = .{ .namespace = ns, .table_id = src_tid };
-    const src = self.srv.openTable(src_key) catch |err| {
+    const src = self.openTable(src_key) catch |err| {
         log.err("create table as '{s}': load schema: {s}", .{
             cta.name, @errorName(err),
         });
@@ -537,8 +537,8 @@ pub fn dropTable(self: *Handler, state: *pgwire.ConnState, dt: _parse.DropTable)
         log.err("drop table '{s}': {s}", .{ dt.name, @errorName(err) });
         return replyError(state, "drop table failed");
     };
-    // Evict the cached Table (safe: we hold the exclusive table
-    // table lock, and DML holds its Table only under the shared one).
+    // Evict the cached Table; a statement that holds it keeps it by
+    // its ref.
     // Index table_ids are never cached — they have no columns.
     try self.srv.forgetTable(.{ .namespace = ns, .table_id = table_id });
 

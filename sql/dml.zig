@@ -1053,14 +1053,11 @@ fn evalSets(
 /// Describe of a prepared `SELECT id, n FROM t` or `INSERT ... RETURNING
 /// id`, before any Execute: the RowDescription its Execute would send,
 /// each field in the format the portal asked for. The Table comes from
-/// the database's cache under the cache's shared lock: forgetTable
-/// destroys an entry only under the exclusive one, so the Table lives
-/// for as long as the hold, and no table lock or txn is needed — which
-/// matters, since every prepared SELECT sends a Describe. The names
-/// are copied out before the hold ends and the reply goes out after
-/// it: nothing may write to the socket under the cache lock. A miss
-/// (the first touch of the table in this process) loads the schema the
-/// way a statement does, under the table lock (describeRowsLoad).
+/// the database's cache by a ref, which keeps it past an eviction, so
+/// no table lock or txn is needed — which matters, since every
+/// prepared SELECT sends a Describe. A miss (the first touch of the
+/// table in this process) loads the schema the way a statement does,
+/// under the table lock (describeRowsLoad).
 pub fn describeRows(
     self: *Handler,
     state: *pgwire.ConnState,
@@ -1075,7 +1072,7 @@ pub fn describeRows(
     const arloc = arena.allocator();
 
     // A join's tables are opened under their locks, as a run opens
-    // them; the cache hold below is for the one-table statement.
+    // them; the cached Table below is for the one-table statement.
     const src = from.sole() orelse
         return describeRowsLoad(self, state, arloc, ns, from, projection);
     const manifest = &eng.forest.ground.manifest;
@@ -1087,21 +1084,14 @@ pub fn describeRows(
         );
 
     const db = try self.sessionDb(ns);
-    const hold = db.holdTable(table_id) orelse
+    const tbl = db.cachedTable(table_id) orelse
         return describeRowsLoad(self, state, arloc, ns, from, projection);
+    defer tbl.release();
 
-    const resolved = blk: {
-        // state.send* can block below. Release the table hold here itself.
-        defer hold.release();
-        const sources = oneSource(src.name(), hold.tbl);
-        const scope = Scope{ .sources = &sources };
-        const r = projectionOf(arloc, scope, projection, self.portal.params);
-        if (r) |proj| {
-            for (proj.fields) |*fd| fd.name = try arloc.dupe(u8, fd.name);
-        } else |_| {}
-        break :blk r;
-    };
-
+    const sources = oneSource(src.name(), tbl);
+    const scope = Scope{ .sources = &sources };
+    const resolved =
+        projectionOf(arloc, scope, projection, self.portal.params);
     const proj = resolved catch |err| {
         if (err == error.OutOfMemory) return err;
         return _expr.replyBindErr(state, arloc, err, null);

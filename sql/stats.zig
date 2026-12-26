@@ -154,17 +154,17 @@ const State = struct {
     }
 
     /// The schema from the server's cache when the table is in it,
-    /// read under the cache's hold and copied out; else from the
+    /// copied out of the Table under a ref; else from the
     /// catalog, which a table nobody has opened since startup costs
     /// once per build.
     fn loadSchema(self: *State, sink: *ColumnSink, key: zdb.kv.TableKey) !void {
         if (sink.server) |srv| {
             if (srv.cachedDatabase(key.namespace)) |db| {
-                if (db.holdTable(key.table_id)) |held| {
-                    defer held.release();
+                if (db.cachedTable(key.table_id)) |tbl| {
+                    defer tbl.release();
                     self.logical = try copySchema(
                         self.arena.allocator(),
-                        held.tbl.logical,
+                        tbl.logical,
                     );
                     return;
                 }
