@@ -40,7 +40,14 @@ pub const Transport = struct {
     const PeerSlot = struct {
         addr: ?String, // "ip:port" string, null for inbound-only peers
         conn: [2]?*Serial, // indexed by @backingInt(Priority)
-        dial_loops: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+        /// The dial loops that run for this slot, under `mu`.
+        dial_loops: u8 = 0,
+        /// Which slot this is among all the transport made
+        /// (`slots_made`). A peer that is removed and comes back, by
+        /// dialing in or by being added again, has a new slot under
+        /// its id: the dial loops of the old one must not count
+        /// themselves on it, nor dial for it.
+        nth: u64,
 
         fn deinit(self: *PeerSlot, allocator: Allocator) void {
             for (&self.conn) |*c| {
@@ -60,6 +67,7 @@ pub const Transport = struct {
     mu: fiber.Mutex(.tracked),
     peers: std.AutoHashMap(u64, *PeerSlot),
     group: fiber.Group(void),
+    slots_made: u64 = 0,
     listener: ?fiber.net.Server,
     shutting_down: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
@@ -155,33 +163,50 @@ pub const Transport = struct {
             // First time we have an address — set it and start dial loops.
             log.debug("addPeer got address {s} for peer {d}\n", .{ addr, id });
             slot.addr = try self.allocator.dupe(u8, addr);
-            for ([_]Priority{ .p0, .p1 }) |pri| {
-                self.group.spawn(.{ .lane = .raft }, dialLoop, .{ self, id, pri }) catch |err| {
-                    log.err("failed to spawn dial loop for peer {d}: {s}", .{ id, @errorName(err) });
-                };
-            }
+            for ([_]Priority{ .p0, .p1 }) |pri| self.group.spawn(
+                .{ .lane = .raft },
+                dialLoop,
+                .{ self, id, slot.nth, pri },
+            ) catch |err| log.err(
+                "failed to spawn dial loop for peer {d}: {t}",
+                .{ id, err },
+            );
             return;
         }
 
         const slot = try self.allocator.create(PeerSlot);
-        slot.* = .{ .addr = try self.allocator.dupe(u8, addr), .conn = .{ null, null } };
+        self.slots_made += 1;
+        slot.* = .{
+            .addr = try self.allocator.dupe(u8, addr),
+            .conn = .{ null, null },
+            .nth = self.slots_made,
+        };
         try self.peers.put(id, slot);
 
         log.info("node {d}: added peer {d} addr={s}", .{ self.cfg.self_id, id, addr });
 
         // Start dial loops for this peer.
-        for ([_]Priority{ .p0, .p1 }) |pri| {
-            self.group.spawn(.{ .lane = .raft }, dialLoop, .{ self, id, pri }) catch {};
-        }
+        for ([_]Priority{ .p0, .p1 }) |pri| self.group.spawn(
+            .{ .lane = .raft },
+            dialLoop,
+            .{ self, id, slot.nth, pri },
+        ) catch {};
     }
 
     pub fn removePeer(self: *Transport, id: u64) void {
         self.mu.lock(@src());
         defer self.mu.unlock();
 
-        const slot = self.peers.get(id) orelse return;
+        const removed = self.peers.fetchRemove(id) orelse return;
+        const slot = removed.value;
+        // A connection is its fiber's, which frees it once its run
+        // returns and finds no slot (`removeConn`). Closed here, the
+        // run returns; freed here, the fiber would free it again.
+        for (&slot.conn) |*c| {
+            if (c.*) |s| s.closeConn();
+            c.* = null;
+        }
         slot.deinit(self.allocator);
-        _ = self.peers.remove(id);
         log.info("node {d}: removed peer {d}", .{ self.cfg.self_id, id });
     }
 
@@ -203,18 +228,13 @@ pub const Transport = struct {
         var it = self.peers.iterator();
         while (it.next()) |kv| {
             const peer_id = kv.key_ptr.*;
-            for ([_]Priority{ .p0, .p1 }) |pri| {
-                self.group.spawn(.{ .lane = .raft }, dialLoop, .{ self, peer_id, pri }) catch {};
-            }
+            const nth = kv.value_ptr.*.nth;
+            for ([_]Priority{ .p0, .p1 }) |pri| self.group.spawn(
+                .{ .lane = .raft },
+                dialLoop,
+                .{ self, peer_id, nth, pri },
+            ) catch {};
         }
-    }
-
-    /// Get Serial connection for a peer at given priority. Returns null if not connected.
-    pub fn getPeerConn(self: *Transport, peer_id: u64, priority: Priority) ?*Serial {
-        self.mu.lock(@src());
-        defer self.mu.unlock();
-        const slot = self.peers.get(peer_id) orelse return null;
-        return slot.conn[@backingInt(priority)];
     }
 
     /// Set drop_messages on all connections for a specific peer.
@@ -249,8 +269,21 @@ pub const Transport = struct {
     /// Borrows `value`: `queueMsg` incrRefs on successful enqueue (writer
     /// decrRefs after sending). Caller retains its own ref and is responsible
     /// for decrRef'ing when done. Fan-out is just calling this once per peer.
-    pub fn sendMsg(self: *Transport, peer_id: u64, priority: Priority, message_type: u16, value: *utils.RefValue) !void {
-        const s = self.getPeerConn(peer_id, priority) orelse return error.PeerNotConnected;
+    pub fn sendMsg(
+        self: *Transport,
+        peer_id: u64,
+        priority: Priority,
+        message_type: u16,
+        value: *utils.RefValue,
+    ) !void {
+        // Queued with the lock held: a connection in a slot is alive,
+        // and its fiber takes the lock before it frees it.
+        self.mu.lock(@src());
+        defer self.mu.unlock();
+        const slot = self.peers.get(peer_id) orelse
+            return error.PeerNotConnected;
+        const s = slot.conn[@backingInt(priority)] orelse
+            return error.PeerNotConnected;
         s.queueMsg(message_type, value);
     }
 
@@ -336,8 +369,7 @@ pub const Transport = struct {
             return;
         };
 
-        const installed = self.installConn(hs.node_id, hs.priority, s);
-        if (installed != s) {
+        if (!self.installConn(hs.node_id, null, hs.priority, s)) {
             s.deinit();
             return;
         }
@@ -354,21 +386,28 @@ pub const Transport = struct {
         self.removeConn(hs.node_id, hs.priority, s);
     }
 
-    fn dialLoop(self: *Transport, peer_id: u64, priority: Priority) void {
+    /// Dials `peer_id` for as long as its slot is the `nth`.
+    fn dialLoop(
+        self: *Transport,
+        peer_id: u64,
+        nth: u64,
+        priority: Priority,
+    ) void {
         const pri_idx = @backingInt(priority);
 
         {
             self.mu.lock(@src());
             defer self.mu.unlock();
-            if (self.peers.get(peer_id)) |slot| {
-                _ = slot.dial_loops.fetchAdd(1, .acq_rel);
-            }
+            const slot = self.peers.get(peer_id) orelse return;
+            if (slot.nth != nth) return;
+
+            slot.dial_loops += 1;
         }
         defer {
             self.mu.lock(@src());
             defer self.mu.unlock();
             if (self.peers.get(peer_id)) |slot| {
-                _ = slot.dial_loops.fetchSub(1, .acq_rel);
+                if (slot.nth == nth) slot.dial_loops -= 1;
             }
         }
 
@@ -382,8 +421,13 @@ pub const Transport = struct {
                 self.mu.lock(@src());
                 defer self.mu.unlock();
                 const slot = self.peers.get(peer_id) orelse return;
+                if (slot.nth != nth) return;
+
+                // Parsed with the lock held: the slot's string is
+                // freed when the peer is removed or moves.
+                const addr = slot.addr orelse return;
                 break :blk .{
-                    .addr = slot.addr orelse return,
+                    .addr = fiber.net.IpAddress.parseIpAndPort(addr),
                     .connected = slot.conn[pri_idx] != null,
                 };
             };
@@ -392,8 +436,10 @@ pub const Transport = struct {
                 continue;
             }
 
-            const addr = fiber.net.IpAddress.parseIpAndPort(state.addr) catch |err| {
-                log.err("node {d}: failed to parse addr for peer {d}: {s}", .{ self.cfg.self_id, peer_id, @errorName(err) });
+            const addr = state.addr catch |err| {
+                log.err("node {d}: failed to parse addr for peer {d}: {s}", .{
+                    self.cfg.self_id, peer_id, @errorName(err),
+                });
                 fiber.sleepMs(backoff_ms);
                 backoff_ms = @min(backoff_ms * 2, 5000);
                 continue;
@@ -429,14 +475,26 @@ pub const Transport = struct {
                 continue;
             }
 
+            // The address is another node's now: this peer moved, or
+            // was removed and its address given away.
+            if (hs.node_id != peer_id) {
+                utils.logEvery(.warn, 10, "node {d}: dial to peer {d}:" ++
+                    " node {d} answers at its address", .{
+                    self.cfg.self_id, peer_id, hs.node_id,
+                });
+                conn.close();
+                fiber.sleepMs(backoff_ms);
+                backoff_ms = @min(backoff_ms * 2, 5000);
+                continue;
+            }
+
             const s = Serial.init(self.allocator, conn) catch {
                 conn.close();
                 fiber.sleepMs(backoff_ms);
                 continue;
             };
 
-            const installed = self.installConn(peer_id, priority, s);
-            if (installed != s) {
+            if (!self.installConn(peer_id, nth, priority, s)) {
                 s.deinit();
                 fiber.sleepMs(backoff_ms);
                 continue;
@@ -476,11 +534,15 @@ pub const Transport = struct {
                 var peer_it = self.peers.iterator();
                 while (peer_it.next()) |kv| {
                     const slot = kv.value_ptr.*;
-                    // Check dial loop health.
-                    const loops = slot.dial_loops.load(.acquire);
-                    if (loops != 2) {
-                        log.err("liveness: peer {d} has {d} dial loops (expected 2)", .{ kv.key_ptr.*, loops });
-                    }
+                    // Check dial loop health. A peer that only dials
+                    // in, as one that was removed still does, has no
+                    // address to dial.
+                    const loops = slot.dial_loops;
+                    const want: u8 = if (slot.addr == null) 0 else 2;
+                    if (loops != want) log.err(
+                        "liveness: peer {d} has {d} dial loops (expected {d})",
+                        .{ kv.key_ptr.*, loops, want },
+                    );
                     for (&slot.conn) |*c| {
                         const s = c.* orelse continue;
                         const elapsed = now - s.last_recv_ms.load(.acquire);
@@ -505,31 +567,51 @@ pub const Transport = struct {
         if (self.peers.contains(peer_id)) return;
 
         const slot = try self.allocator.create(PeerSlot);
-        slot.* = .{ .addr = null, .conn = .{ null, null } };
+        self.slots_made += 1;
+        slot.* = .{
+            .addr = null,
+            .conn = .{ null, null },
+            .nth = self.slots_made,
+        };
         try self.peers.put(peer_id, slot);
     }
 
-    fn installConn(self: *Transport, peer_id: u64, priority: Priority, s: *Serial) *Serial {
+    /// Makes `s` the connection to `peer_id` at `priority`, unless the
+    /// slot has one or the transport is shutting down: the caller then
+    /// closes `s`. `deinit` closes the connections it finds in the
+    /// slots, and one installed after that would run for ever.
+    fn installConn(
+        self: *Transport,
+        peer_id: u64,
+        /// The slot that was dialed for; null for a peer that dialed in.
+        nth: ?u64,
+        priority: Priority,
+        s: *Serial,
+    ) bool {
         const pri_idx = @backingInt(priority);
 
         self.mu.lock(@src());
         defer self.mu.unlock();
 
-        const slot = self.peers.get(peer_id) orelse return s;
+        if (self.shutting_down.load(.acquire)) return false;
+        // Removed while it was dialed: a connection in no slot is
+        // one nothing closes. Removed and back: the address dialed
+        // was the old slot's.
+        const slot = self.peers.get(peer_id) orelse return false;
+        if (nth) |dialed| if (slot.nth != dialed) return false;
 
-        if (slot.conn[pri_idx]) |existing| {
+        if (slot.conn[pri_idx] != null) {
             log.debug("node {d}: found existing conn for peer {d} pri={d}", .{
                 self.cfg.self_id, peer_id, pri_idx,
             });
-            // The caller can close this new conn, we don't need to do it here.
-            return existing;
+            return false;
         }
         log.debug("node {d}: installed conn to peer {d} pri={d}", .{
             self.cfg.self_id, peer_id, pri_idx,
         });
 
         slot.conn[pri_idx] = s;
-        return s;
+        return true;
     }
 
     fn removeConn(self: *Transport, peer_id: u64, priority: Priority, s: *Serial) void {
