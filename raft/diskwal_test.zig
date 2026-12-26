@@ -890,6 +890,150 @@ test "diskwal: an open fails when HardState names no snapshot entry" {
     }
 }
 
+/// A base for `snap`: a `.snapshot` entry at the index it covers, as
+/// `Node.sendInstallSnapshot` builds one.
+fn makeBase(
+    alloc: std.mem.Allocator,
+    snap: raft.diskwal.Snapshot,
+) !zen.LogEntryBuffer {
+    const payload = try zen.marshalRoot(alloc, snap);
+    defer alloc.free(payload);
+    var writer = try zen.LogEntryWriter.init(alloc);
+    defer writer.deinit();
+    try writer.set(.{
+        .index = snap.index,
+        .term = snap.term,
+        .data = payload,
+        .entry_type = zen.EntryTypeEnum.snapshot,
+        .conf_change = zen.NullOffset,
+    });
+    return writer.finishWithTail();
+}
+
+test "diskwal: a base starts the log over above a gap" {
+    const alloc = std.testing.allocator;
+    const wal_dir = try makeTempWalDir(alloc);
+    defer {
+        vfs.deleteTree(wal_dir) catch {};
+        alloc.free(wal_dir);
+    }
+
+    const snap: raft.diskwal.Snapshot = .{
+        .index = 40,
+        .term = 3,
+        .data = "snap",
+    };
+    {
+        var ds = try raft.DiskWAL.openPath(wal_dir, alloc, .{});
+        defer ds.deinit();
+        try appendRange(alloc, &ds, 1, 10, 1);
+
+        var base = try makeBase(alloc, snap);
+        defer base.deinit();
+        try ds.addBase(base);
+        try std.testing.expectEqual(@as(u64, 40), ds.lastIndex());
+        try std.testing.expectEqual(@as(u64, 3), ds.lastTerm());
+        try std.testing.expectEqual(@as(?u64, 3), try ds.term(40));
+        // Nothing between what was kept and the base.
+        try std.testing.expectEqual(@as(?u64, null), try ds.term(25));
+        try std.testing.expectEqual(@as(?u64, 1), try ds.term(10));
+
+        try ds.setSnapshot(snap, 40);
+        try ds.compactUntil(40);
+        try std.testing.expectEqual(@as(u64, 40), ds.firstIndex());
+        try std.testing.expectEqual(@as(?u64, null), try ds.term(10));
+
+        // The leader's entries follow the base.
+        try appendRange(alloc, &ds, 41, 45, 3);
+        try checkRange(&ds, 41, 46);
+    }
+
+    var ds = try raft.DiskWAL.openPath(wal_dir, alloc, .{});
+    defer ds.deinit();
+    try std.testing.expectEqual(@as(u64, 40), ds.snapshot().index);
+    try std.testing.expectEqual(@as(u64, 40), ds.firstIndex());
+    try std.testing.expectEqual(@as(u64, 45), ds.lastIndex());
+    try checkRange(&ds, 41, 46);
+}
+
+test "diskwal: a base drops what the log held from its index on" {
+    const alloc = std.testing.allocator;
+    const wal_dir = try makeTempWalDir(alloc);
+    defer {
+        vfs.deleteTree(wal_dir) catch {};
+        alloc.free(wal_dir);
+    }
+
+    const snap: raft.diskwal.Snapshot = .{
+        .index = 40,
+        .term = 3,
+        .data = "snap",
+    };
+    var ds = try raft.DiskWAL.openPath(wal_dir, alloc, .{});
+    defer ds.deinit();
+    try appendRange(alloc, &ds, 1, 50, 1);
+
+    var base = try makeBase(alloc, snap);
+    defer base.deinit();
+    try ds.addBase(base);
+    try std.testing.expectEqual(@as(u64, 40), ds.lastIndex());
+    try std.testing.expectEqual(@as(?u64, 3), try ds.term(40));
+    try std.testing.expectEqual(@as(?u64, null), try ds.term(45));
+    try std.testing.expectEqual(@as(?u64, 1), try ds.term(39));
+}
+
+test "diskwal: an open names a base that its run did not" {
+    const alloc = std.testing.allocator;
+    const wal_dir = try makeTempWalDir(alloc);
+    defer {
+        vfs.deleteTree(wal_dir) catch {};
+        alloc.free(wal_dir);
+    }
+
+    // The node had a snapshot of its own, which the leader's passed.
+    const old: raft.diskwal.Snapshot = .{
+        .index = 5,
+        .term = 1,
+        .data = "old",
+    };
+    const snap: raft.diskwal.Snapshot = .{
+        .index = 40,
+        .term = 3,
+        .data = "snap",
+        .timestamp = 77,
+    };
+    {
+        var ds = try raft.DiskWAL.openPath(wal_dir, alloc, .{});
+        defer ds.deinit();
+        try appendRange(alloc, &ds, 1, 5, 1);
+        try appendSnapshot(alloc, &ds, 6, old);
+        try ds.setSnapshot(old, 6);
+        try appendRange(alloc, &ds, 7, 10, 1);
+
+        // Stopped between the base and `setSnapshot`.
+        var base = try makeBase(alloc, snap);
+        defer base.deinit();
+        try ds.addBase(base);
+        try ds.sync();
+        try std.testing.expectEqual(@as(u64, 5), ds.snapshot().index);
+    }
+
+    var ds = try raft.DiskWAL.openPath(wal_dir, alloc, .{});
+    defer ds.deinit();
+    try std.testing.expectEqual(
+        @as(u64, 40),
+        ds.hardState().snapshot_entry_index,
+    );
+    try std.testing.expectEqual(@as(u64, 40), ds.snapshot().index);
+    try std.testing.expectEqual(@as(u64, 77), ds.snapshot().timestamp);
+    try std.testing.expectEqual(@as(u64, 40), ds.lastIndex());
+    try std.testing.expectEqual(@as(u64, 3), ds.lastTerm());
+    // What the log held under the base was not the leader's to vouch
+    // for: the open truncated it, as the run would have.
+    try std.testing.expectEqual(@as(u64, 40), ds.firstIndex());
+    try std.testing.expectEqual(@as(?u64, null), try ds.term(10));
+}
+
 test "BIG: diskwal storage" {
     const alloc = std.testing.allocator;
     const wal_dir = try makeTempWalDir(alloc);

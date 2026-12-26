@@ -18,7 +18,9 @@ const _meta = @import("meta.zig");
 //
 // The snapshot is an entry in the log: the `.snapshot` entry that
 // `HardState.snapshot_entry_index` names, read back at open. It sits
-// above the index it covers, so the cleanup below keeps it.
+// above the index it covers, so the cleanup below keeps it. One a
+// leader sent whole (`addBase`) sits at the index it covers, as the
+// log's first entry.
 //
 // --- cleanup ---
 // If snapshot index is `idx_s`, keep the first log file whose first entry is <= `idx_s`,
@@ -769,6 +771,35 @@ pub const wal = struct {
         self.next.prepare();
     }
 
+    /// Start the log over at `base`, an entry above every index it
+    /// keeps: what it held from `base`'s index on is dropped, and
+    /// `base` begins a file of its own, as a file finds a slot by its
+    /// distance from the file's first. The entries below stay until
+    /// the caller truncates them (`deleteBefore`); a read between
+    /// them and `base` finds nothing.
+    pub fn addBase(self: *wal, base: LogEntryBuffer) !void {
+        const reader = try base.initReader();
+        const bytes = base.bytes orelse return RaftLogError.Invalid;
+        const index = reader.index();
+        // Either one puts every entry kept on disk, which the cache
+        // then need not hold: it finds an entry by its distance from
+        // the oldest too.
+        if (index <= self.lastIndex()) {
+            try self.truncateFrom(index);
+        } else {
+            try self.syncLocked();
+        }
+        if (self.lastIndex() >= index) return RaftLogError.Invalid;
+
+        if (self.current.firstEmptySlot() > 0) try self.rotate();
+        self.cache.clear();
+
+        try self.buf.append(self.current, bytes, reader);
+        self.cache.append(index, reader.term(), bytes) catch {};
+        self.buf.advance(index);
+        self.next.prepare();
+    }
+
     pub fn deleteBefore(self: *wal, raft_index: u64) void {
         // A rotated file's last records and header still queued for
         // the writer must land before that file can be closed under it.
@@ -971,12 +1002,43 @@ pub const DiskWAL = struct {
         var wf = try wal.openPath(path, allocator, opts);
         errdefer wf.deinit();
 
-        const snap = try openSnapshot(
+        // A base written by a run that stopped before it named it
+        // (`Node.handleInstallSnapshot`): the log already starts over
+        // from it, so it is the snapshot. Hard state names an entry
+        // of the log, so it is at the base, the log's last entry, or
+        // below it; one it names above was lost with the log's tail,
+        // and the read below fails on it. Before the chain check,
+        // which would take an entry above a gap for a stranded tail.
+        if (try lastBase(&wf, allocator)) |base_index| {
+            if (base_index > ms.hardState().snapshot_entry_index) {
+                var next = ms.hardState().*;
+                next.snapshot_entry_index = base_index;
+                try ms.setHardState(next);
+            }
+        }
+
+        const snap = openSnapshot(
             &wf,
             allocator,
             ms.hardState().snapshot_entry_index,
-        );
+        ) catch |err| {
+            log.err("{s}: snapshot entry {d}: {s}; the log holds {d} to" ++
+                " {d} in {d} files", .{
+                path,            ms.hardState().snapshot_entry_index,
+                @errorName(err), wf.firstIndex(),
+                wf.lastIndex(),  wf.files.items.len,
+            });
+            return err;
+        };
         errdefer snap.destroy(allocator);
+
+        // The snapshot's entry is a base: the log starts over from it,
+        // and what is below is another log's, which may differ from
+        // the leader's. The run that named the base stopped before it
+        // truncated that (`Node.installSnapshot`).
+        const named = ms.hardState().snapshot_entry_index;
+        if (snap.index > 0 and snap.index == named and
+            wf.firstIndex() < snap.index) wf.deleteBefore(snap.index);
 
         // Verify the WAL forms an unbroken chain from snap.index+1
         // forward. Pre-snapshot entries on disk are fine — apply_index
@@ -1029,6 +1091,18 @@ pub const DiskWAL = struct {
             &scratch,
         );
         return (try zen.SnapshotReader.parseRoot(payload)).toStruct(alloc);
+    }
+
+    /// The index of the log's last entry when that entry is a base
+    /// (`addBase`): a `.snapshot` entry at the index its snapshot
+    /// covers, where one a leader proposed is above it.
+    fn lastBase(wf: *wal, alloc: std.mem.Allocator) !?u64 {
+        const last = wf.lastSlot() orelse return null;
+        if (last.entry_type != .snapshot) return null;
+
+        const snap = try openSnapshot(wf, alloc, last.index);
+        defer snap.destroy(alloc);
+        return if (snap.index == last.index) last.index else null;
     }
 
     /// The entry at `index` from `wf`, as `entriesRange` reads one.
@@ -1096,19 +1170,36 @@ pub const DiskWAL = struct {
         self.meta.setHardState(next) catch |err| return mapToRaftLogError(err);
     }
 
-    /// The installed snapshot. Valid until the next `setSnapshot`.
+    /// The installed snapshot. Valid until the next `setSnapshot`,
+    /// which another fiber may run: a caller that is not the one
+    /// installing snapshots takes `snapshotIndex` or `cloneSnapshot`.
     pub fn snapshot(self: *DiskWAL) *const Snapshot {
         self.mu.lockShared(@src());
         defer self.mu.unlockShared();
         return self.snap;
     }
 
+    /// The index the installed snapshot covers.
+    pub fn snapshotIndex(self: *DiskWAL) u64 {
+        self.mu.lockShared(@src());
+        defer self.mu.unlockShared();
+        return self.snap.index;
+    }
+
+    /// A copy of the installed snapshot, the caller's to destroy.
+    pub fn cloneSnapshot(self: *DiskWAL) RaftLogError!*Snapshot {
+        self.mu.lockShared(@src());
+        defer self.mu.unlockShared();
+        return self.snap.clone(self.allocator);
+    }
+
     /// Install `snap`, which the `.snapshot` entry at `entry_index`
     /// carries. That entry is the durable copy: HardState is pointed at
-    /// it, an open reads it back, and the caller may cut the log below
-    /// `snap.index` once this returns. The entry is above `snap.index`,
-    /// so that cut keeps it until a later snapshot's passes it, by when
-    /// HardState names the later one's entry.
+    /// it, an open reads it back, and the caller may truncate the log
+    /// below `snap.index` once this returns. The entry is at
+    /// `snap.index` (a base) or above it, so truncating below keeps
+    /// it until a later snapshot's passes it, by when HardState names
+    /// the later one's entry.
     pub fn setSnapshot(
         self: *DiskWAL,
         snap: Snapshot,
@@ -1320,6 +1411,20 @@ pub const DiskWAL = struct {
         self.mu.lock(@src());
         defer self.mu.unlock();
         self.wal_store.truncateFrom(from_index) catch |err| return mapToRaftLogError(err);
+    }
+
+    /// Start the log over at `base`, the `.snapshot` entry of a
+    /// snapshot a leader sent, at the index that snapshot covers
+    /// (`wal.addBase`). The caller names it with `setSnapshot` once
+    /// this returns, and then truncates the log below it; an open
+    /// between the two finds the base as the log's last entry and
+    /// names it.
+    pub fn addBase(self: *DiskWAL, base: LogEntryBuffer) RaftLogError!void {
+        self.mu.lock(@src());
+        defer self.mu.unlock();
+        self.wal_store.addBase(base) catch |err|
+            return mapToRaftLogError(err);
+        self.startWriter();
     }
 
     pub fn compactUntil(self: *DiskWAL, index: u64) RaftLogError!void {
