@@ -108,10 +108,9 @@ pub const Database = struct {
         self.tables.deinit();
         self.tables_mu.deinit();
         self.row_locks.deinit();
-        var im = self.table_locks.valueIterator();
-        while (im.next()) |m| {
-            m.*.deinit();
-            self.allocator.destroy(m.*);
+        for (self.table_locks.values()) |m| {
+            m.deinit();
+            self.allocator.destroy(m);
         }
         self.table_locks.deinit();
     }

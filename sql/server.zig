@@ -56,6 +56,12 @@ pub const Server = struct {
     /// the next lane worker (see runListener). Only the accept loop
     /// touches it.
     conn_seq: u64 = 0,
+    /// The open sessions' sockets by connection number. A session's
+    /// fiber is detached and reads the server until it returns, so
+    /// `deinit` ends them first: added by the accept loop before the
+    /// fiber exists, removed by the fiber as the last thing it does
+    /// with the server.
+    sessions: fiber.SafeHashMap(u64, fiber.net.Stream),
     /// The compiled layouts of the system catalogs' rows, the same in
     /// every database (see catalog.Layouts).
     catalogs: _catalog.Layouts,
@@ -96,6 +102,7 @@ pub const Server = struct {
             .engine = eng,
             .listen_addr = listen_addr,
             .backlog = backlog,
+            .sessions = .init(alloc),
             .catalogs = catalogs,
             .oracle = oracle,
             .column_sink = .{
@@ -118,9 +125,13 @@ pub const Server = struct {
         try self.engine.spawnLoop("lock-sweep", runLockSweep, .{self});
     }
 
-    /// After `eng.stop`: the apply loop calls the hook until then.
+    /// After `eng.stop`: the apply loop calls the hook until then, and
+    /// the listener, which is the one that adds sessions, has
+    /// returned.
     pub fn deinit(self: *Server) void {
         const alloc = self.engine.allocator;
+        _ = self.endSessions(std.math.maxInt(u64));
+        self.sessions.deinit();
         self.catalogs.deinit(alloc);
         for (self.databases.values()) |d| {
             d.deinit();
@@ -131,6 +142,33 @@ pub const Server = struct {
         self.ddl_mu.deinit();
         self.databases_mu.deinit();
         alloc.destroy(self);
+    }
+
+    /// Every session's socket is shut, and its fiber waited for, up
+    /// to `wait_ms`: whether all have left. One parked in a read sees
+    /// its socket end; one in a statement was stopped by `eng.stop`,
+    /// and fails its reply. A server that is freed while the process
+    /// goes on, as a simulated node is, must not leave a fiber reading
+    /// it, and `deinit` waits them all out; a process on its way out
+    /// asks first, with a bound, and exits over a session that is
+    /// stuck on a store that never answers.
+    pub fn endSessions(self: *Server, wait_ms: u64) bool {
+        {
+            var it = self.sessions.iterator();
+            defer it.deinit();
+            while (it.next()) |entry|
+                entry.value_ptr.shutdown(.both) catch {};
+        }
+        var waited_ms: u64 = 0;
+        while (self.openSessions() > 0) : (waited_ms += 10) {
+            if (waited_ms >= wait_ms) return false;
+            fiber.sleepMs(10);
+        }
+        return true;
+    }
+
+    pub fn openSessions(self: *Server) usize {
+        return self.sessions.count();
     }
 
     /// The Database for `ns`, created on first use and never deleted
@@ -367,11 +405,17 @@ pub const Server = struct {
             // connection onto this worker and leave stealing to sort it
             // out one fiber at a time.
             self.conn_seq +%= 1;
+            const id = self.conn_seq;
+            self.sessions.put(id, stream) catch {
+                stream.close();
+                continue;
+            };
             fiber.spawnDetached(
-                .{ .worker_id = @truncate(self.conn_seq), .name = "sql-conn" },
+                .{ .worker_id = @truncate(id), .name = "sql-conn" },
                 handleConn,
-                .{ self, stream },
+                .{ self, id, stream },
             ) catch {
+                _ = self.sessions.remove(id);
                 stream.close();
                 continue;
             };
@@ -379,9 +423,13 @@ pub const Server = struct {
     }
 };
 
-fn handleConn(self: *Server, stream: fiber.net.Stream) void {
+fn handleConn(self: *Server, id: u64, stream: fiber.net.Stream) void {
     var s = stream;
     defer s.close();
+    // After the handler is done with the server, which `deinit` frees
+    // once no session is left, and before the socket's number can be
+    // another connection's.
+    defer _ = self.sessions.remove(id);
 
     var handler = Handler{
         .srv = self,

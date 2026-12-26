@@ -87,8 +87,7 @@ fn fakeTree(tree_id: u64, range: KeyRange) Tree {
 // Total trees across all tables (replaces the old Forest.trees count).
 fn treeCount(f: *Forest) usize {
     var n: usize = 0;
-    var it = f.tables.valueIterator();
-    while (it.next()) |trees| n += trees.*.entries.items.len;
+    for (f.tables.values()) |trees| n += trees.entries.items.len;
     return n;
 }
 

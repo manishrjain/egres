@@ -4,22 +4,27 @@
 const std = @import("std");
 const _sync = @import("sync.zig");
 
-/// Thread-safe wrapper around std.AutoHashMap. Every operation takes
-/// the lock.
+/// Thread-safe wrapper around an array hash map. Every operation
+/// takes the lock. The entries are dense, a remove moving the last
+/// one into the gap: std.AutoHashMap leaves a tombstone there, which
+/// only its `rehash` clears, and a map of keys that are never used
+/// again (a connection's number) fills with them until every insert
+/// probes the whole table.
 /// Init with `.init(allocator)`.
 pub fn SafeHashMap(comptime K: type, comptime V: type) type {
     return struct {
         const Self = @This();
-        const HashMap = std.AutoHashMap(K, V);
+        const HashMap = std.AutoArrayHashMapUnmanaged(K, V);
 
-        map: HashMap,
+        allocator: std.mem.Allocator,
+        map: HashMap = .empty,
         /// Readers share; only put/remove/getOrPut take it exclusively. A
         /// map on a read hot path (the forest's table map) would otherwise
         /// serialize every lookup behind one mutex.
         mu: _sync.RWMutex(.untracked) = .{},
 
         pub fn init(allocator: std.mem.Allocator) Self {
-            return .{ .map = HashMap.init(allocator) };
+            return .{ .allocator = allocator };
         }
 
         pub fn get(self: *Self, key: K) ?V {
@@ -31,19 +36,19 @@ pub fn SafeHashMap(comptime K: type, comptime V: type) type {
         pub fn put(self: *Self, key: K, value: V) !void {
             self.mu.lock(@src());
             defer self.mu.unlock();
-            try self.map.put(key, value);
+            try self.map.put(self.allocator, key, value);
         }
 
         pub fn remove(self: *Self, key: K) bool {
             self.mu.lock(@src());
             defer self.mu.unlock();
-            return self.map.remove(key);
+            return self.map.swapRemove(key);
         }
 
         pub fn fetchRemove(self: *Self, key: K) ?HashMap.KV {
             self.mu.lock(@src());
             defer self.mu.unlock();
-            return self.map.fetchRemove(key);
+            return self.map.fetchSwapRemove(key);
         }
 
         pub fn contains(self: *Self, key: K) bool {
@@ -60,15 +65,15 @@ pub fn SafeHashMap(comptime K: type, comptime V: type) type {
         pub fn getOrPut(self: *Self, key: K, value: V) !V {
             self.mu.lock(@src());
             defer self.mu.unlock();
-            const gop = try self.map.getOrPut(key);
+            const gop = try self.map.getOrPut(self.allocator, key);
             if (!gop.found_existing) gop.value_ptr.* = value;
             return gop.value_ptr.*;
         }
 
-        /// Unlocked iteration for teardown — caller must guarantee no
-        /// concurrent access.
-        pub fn valueIterator(self: *Self) HashMap.ValueIterator {
-            return self.map.valueIterator();
+        /// The values with no lock taken, for teardown — caller must
+        /// guarantee no concurrent access.
+        pub fn values(self: *Self) []V {
+            return self.map.values();
         }
 
         /// Iteration under the map lock (shared — readers still proceed,
@@ -96,22 +101,21 @@ pub fn SafeHashMap(comptime K: type, comptime V: type) type {
         pub fn count(self: *Self) u32 {
             self.mu.lockShared(@src());
             defer self.mu.unlockShared();
-            return self.map.count();
+            return @intCast(self.map.count());
         }
 
         pub fn countValue(self: *Self, value: V) u32 {
             self.mu.lockShared(@src());
             defer self.mu.unlockShared();
             var n: u32 = 0;
-            var it = self.map.valueIterator();
-            while (it.next()) |v| {
-                if (std.meta.eql(v.*, value)) n += 1;
+            for (self.map.values()) |v| {
+                if (std.meta.eql(v, value)) n += 1;
             }
             return n;
         }
 
         pub fn deinit(self: *Self) void {
-            self.map.deinit();
+            self.map.deinit(self.allocator);
         }
     };
 }

@@ -774,11 +774,10 @@ pub const Forest = struct {
 
         // TableTreess own the trees: drop each list's ref (the last one at
         // shutdown, so the tree closes here), then the table.
-        var tables_it = self.tables.valueIterator();
-        while (tables_it.next()) |trees| {
-            for (trees.*.entries.items) |tree| tree.release();
-            trees.*.deinit();
-            self.allocator.destroy(trees.*);
+        for (self.tables.values()) |trees| {
+            for (trees.entries.items) |tree| tree.release();
+            trees.deinit();
+            self.allocator.destroy(trees);
         }
         self.tables.deinit();
         self.compactions.deinit();

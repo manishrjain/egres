@@ -746,16 +746,46 @@ fn writeHex(w: *std.Io.Writer, bytes: String) !void {
 pub const AdminServer = struct {
     engine: *Engine,
     listen_addr: fiber.net.IpAddress,
+    /// The open connections' sockets by connection number, for
+    /// `endSessions`.
+    sessions: fiber.SafeHashMap(u64, fiber.net.Stream),
 
     pub fn init(engine: *Engine, client_addr: String) !AdminServer {
         return .{
             .engine = engine,
             .listen_addr = try fiber.net.IpAddress.parseIpAndPort(client_addr),
+            .sessions = .init(engine.allocator),
         };
     }
 
+    /// The engine is freed next, under no connection.
     pub fn deinit(self: *AdminServer) void {
-        _ = self;
+        _ = self.endSessions(std.math.maxInt(u64));
+        self.sessions.deinit();
+    }
+
+    /// Ends every connection and waits up to `wait_ms` for their
+    /// fibers; false when some are still there. One that reads has
+    /// its socket end; one in a command was failed by the engine's
+    /// stop. A process that goes on after this server, to open its
+    /// node again, must leave no fiber reading it or its engine.
+    pub fn endSessions(self: *AdminServer, wait_ms: u64) bool {
+        {
+            var it = self.sessions.iterator();
+            defer it.deinit();
+            while (it.next()) |entry|
+                entry.value_ptr.shutdown(.both) catch {};
+        }
+        var waited_ms: u64 = 0;
+        while (self.openSessions() > 0) : (waited_ms += 10) {
+            if (waited_ms >= wait_ms) return false;
+            fiber.sleepMs(10);
+        }
+        return true;
+    }
+
+    pub fn openSessions(self: *AdminServer) usize {
+        return self.sessions.count();
     }
 
     pub fn runListener(self: *AdminServer) void {
@@ -782,8 +812,9 @@ pub const AdminServer = struct {
         // Per-connection handlers are detached: each frees itself when its
         // connection closes and `handleClient` returns. Without this, the
         // accumulating handles would pin one ~1 MiB-stack fiber per connection
-        // in the registry for the whole server lifetime. Handlers self-exit on
-        // `isShuttingDown()`, so no collective join is needed at shutdown.
+        // in the registry for the whole server lifetime. Each is in
+        // `sessions` from here until it returns: `endSessions` ends one
+        // that sits in a read.
         const shutdown: *const fiber.Shutdown = &self.engine.node.shutdown;
         var conn_id: u64 = 0;
         while (!shutdown.isStopping()) {
@@ -799,20 +830,33 @@ pub const AdminServer = struct {
             }
             conn_id += 1;
             log.debug("accepted client connection #{d}", .{conn_id});
+            self.sessions.put(conn_id, stream) catch {
+                stream.close();
+                continue;
+            };
             fiber.spawnDetached(
                 .{ .name = "admin-conn" },
                 handleClient,
-                .{ self, stream },
+                .{ self, stream, conn_id },
             ) catch {
                 log.err("failed to spawn handler for connection #{d}", .{conn_id});
+                _ = self.sessions.remove(conn_id);
                 stream.close();
                 continue;
             };
         }
     }
 
-    fn handleClient(self: *AdminServer, stream: fiber.net.Stream) void {
+    fn handleClient(
+        self: *AdminServer,
+        stream: fiber.net.Stream,
+        conn_id: u64,
+    ) void {
+        // Out of `sessions` before the socket closes: its number is
+        // then another socket's, which `endSessions` must not shut.
+        // Nothing of the server is read after.
         defer stream.close();
+        defer _ = self.sessions.remove(conn_id);
 
         var ops: u64 = 0;
         // One buffered reader per connection — protocol reads (command
