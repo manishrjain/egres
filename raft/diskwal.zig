@@ -227,17 +227,17 @@ pub const wal = struct {
         return if (fid == 0) null else fid;
     }
 
-    fn deleteFileByFid(self: *wal, fid: u64) void {
+    fn deleteFileByFid(self: *wal, fid: u64) !void {
         var name_buf: LogFile.NameBuf = undefined;
-        const name = LogFile.fname(fid, &name_buf) catch return;
-        _lf.deleteFileByName(self.allocator, self.dir_path, name);
+        const name = try LogFile.fname(fid, &name_buf);
+        try _lf.deleteFileByName(self.allocator, self.dir_path, name);
     }
 
     fn deleteFidFiles(alloc: std.mem.Allocator, dir_path: String, fids: []const u64) void {
         for (fids) |fid| {
             var name_buf: LogFile.NameBuf = undefined;
             const name = LogFile.fname(fid, &name_buf) catch continue;
-            _lf.deleteFileByName(alloc, dir_path, name);
+            _lf.deleteFileByName(alloc, dir_path, name) catch {};
         }
     }
 
@@ -806,7 +806,7 @@ pub const wal = struct {
         self.next.dropSpares();
         while (self.files.items.len > 0) {
             var ef = self.files.pop().?;
-            self.deleteFileByFid(ef.fid);
+            self.deleteFileByFid(ef.fid) catch {};
             ef.deinit();
         }
         self.current.slots.shrinkRetainingCapacity(0);
@@ -880,22 +880,34 @@ pub const wal = struct {
         const pos = self.slotGe(from_index);
         const slot_idx = pos.slot_idx orelse return;
 
-        // Delete all files after the target file.
-        while (self.files.items.len > pos.file_idx + 1) {
-            var extra = self.files.pop().?;
-            self.deleteFileByFid(extra.fid);
-            extra.deinit();
+        // What is held in memory follows what the files hold on every
+        // way out: a step that fails leaves a log that ends earlier,
+        // or the one asked to be truncated, and the caller asks again.
+        defer {
+            const next = self.lastIndex() + 1;
+            self.cache.truncateFrom(next);
+            if (self.buf.syncedIndex() >= next) self.buf.setSynced(next - 1);
         }
 
-        // Truncate the target file's slots and update current pointer.
-        self.current = &self.files.items[pos.file_idx];
-        self.current.truncateFromSlot(slot_idx);
-        self.current.is_current = true;
-        self.cache.truncateFrom(from_index);
-        // The synced index cannot exceed what's still in the log.
-        if (from_index > 0 and self.buf.syncedIndex() >= from_index) {
-            self.buf.setSynced(from_index - 1);
+        // The files after the target go, and the directory is synced
+        // before this returns: an unlink is durable only with it,
+        // and a file that a crash brought back with its records would
+        // follow the ones written in their place.
+        const target = &self.files.items[pos.file_idx];
+        const dropped = self.files.items[pos.file_idx + 1 ..];
+        if (dropped.len > 0) {
+            for (dropped) |*lf| try self.deleteFileByFid(lf.fid);
+            try _vfs.syncDir(self.dir_path);
+            // The target takes the appends again. It lists its
+            // records in its header, which an open trusts over the
+            // records: cleared, so an open scans the file.
+            try target.clearHeader();
+            for (dropped) |*lf| lf.deinit();
+            self.files.shrinkRetainingCapacity(pos.file_idx + 1);
+            target.is_current = true;
+            self.current = target;
         }
+        try target.truncateFromSlot(slot_idx);
     }
 
     /// Make everything appended so far durable, on the caller's fiber,

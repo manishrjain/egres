@@ -443,6 +443,94 @@ test "diskwal: a crash keeps every synced entry and the hardstate" {
     try std.testing.expectEqual(@as(u64, 2), hs.voted_for);
 }
 
+test "diskwal: a crash after truncateFrom drops files brings none back" {
+    // Only the simulated disk can lose power.
+    const disk = fiber.simDisk() orelse return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const wal_dir = try makeTempWalDir(alloc);
+    defer {
+        vfs.deleteTree(wal_dir) catch {};
+        alloc.free(wal_dir);
+    }
+    // 1 MiB of records to a file, 300 KiB each: three to a file.
+    const opts: raft.diskwal.OpenOptions = .{
+        .log_file_size = 17 << 20,
+        .prezero = .true,
+    };
+    const payload = try alloc.alloc(u8, 300 * 1024);
+    defer alloc.free(payload);
+
+    {
+        var ds = try raft.DiskWAL.openPath(wal_dir, alloc, opts);
+        defer ds.deinit();
+        for (1..8) |i| {
+            fillLargePayload(payload, @intCast(i));
+            try appendEntry(alloc, &ds, @intCast(i), 1, payload);
+        }
+        try ds.sync();
+        settleNext(&ds.wal_store.next);
+        try std.testing.expectEqual(@as(usize, 3), ds.wal_store.files.items.len);
+
+        // A later leader's entry 3 goes over the old one: the first
+        // file ends at 3 as it did, and the two files after it, whose
+        // names are durable, are unlinked. With no sync of the
+        // directory before the power cut they would come back, and
+        // what they held, 4 to 7 of the old term, would follow the
+        // new 3 with no gap to tell.
+        fillLargePayload(payload, 103);
+        try appendEntry(alloc, &ds, 3, 2, payload);
+        try ds.sync();
+        disk.crash(wal_dir, .lose_all);
+    }
+
+    var ds = try raft.DiskWAL.openPath(wal_dir, alloc, opts);
+    defer ds.deinit();
+    try std.testing.expectEqual(@as(u64, 3), ds.lastIndex());
+    try std.testing.expectEqual(@as(?u64, 2), try ds.term(3));
+    var last = try ds.entriesRange(.{ .lo = 3, .hi = 4 });
+    defer last.deinit();
+    const reader = try zen.LogEntryReader.parseRoot(last.entries[0].bytes);
+    fillLargePayload(payload, 103);
+    try std.testing.expectEqualSlices(u8, payload, reader.data());
+}
+
+test "diskwal: truncateFrom drops the entries though its sync fails" {
+    // Only the simulated disk fails and loses power on purpose.
+    const disk = fiber.simDisk() orelse return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const wal_dir = try makeTempWalDir(alloc);
+    defer {
+        vfs.deleteTree(wal_dir) catch {};
+        alloc.free(wal_dir);
+    }
+
+    {
+        var ds = try raft.DiskWAL.openPath(wal_dir, alloc, .{});
+        defer ds.deinit();
+        for (1..4) |i| try appendEntry(alloc, &ds, @intCast(i), 1, "old");
+        try ds.sync();
+
+        // The truncation lands and its sync does not: the entries it took
+        // are gone from the log held in memory too, where a node that
+        // still counted them would vote and lead on them.
+        try disk.setFaults(wal_dir, .{ .sync = 1000 });
+        try std.testing.expect(
+            std.meta.isError(appendEntry(alloc, &ds, 2, 2, "new")),
+        );
+        try std.testing.expectEqual(@as(u64, 1), ds.lastIndex());
+
+        try disk.setFaults(wal_dir, .{});
+        try appendEntry(alloc, &ds, 2, 2, "new");
+        try ds.sync();
+        disk.crash(wal_dir, .lose_all);
+    }
+
+    var ds = try raft.DiskWAL.openPath(wal_dir, alloc, .{});
+    defer ds.deinit();
+    try std.testing.expectEqual(@as(u64, 2), ds.lastIndex());
+    try std.testing.expectEqual(@as(?u64, 2), try ds.term(2));
+}
+
 test "diskwal: no entry goes into a file whose name is not durable" {
     // Only the simulated disk fails and loses power on purpose.
     const disk = fiber.simDisk() orelse return error.SkipZigTest;
@@ -2014,6 +2102,68 @@ test "diskwal prepared log file: renamed in at rotation, a spare at open" {
         defer ds.deinit();
         try std.testing.expectEqual(@as(u64, 5), ds.lastIndex());
         for (1..6) |i| try std.testing.expectEqual(@as(?u64, 1), try ds.term(@intCast(i)));
+    }
+}
+
+test "diskwal: a file with a header that takes appends again is scanned" {
+    const alloc = std.testing.allocator;
+    const wal_dir = try makeTempWalDir(alloc);
+    defer {
+        vfs.deleteTree(wal_dir) catch {};
+        alloc.free(wal_dir);
+    }
+    // 1 MiB of records to a file, 300 KiB each: the fourth rotates.
+    const opts: raft.diskwal.OpenOptions = .{
+        .log_file_size = 17 << 20,
+        .prezero = .true,
+    };
+    const payload = try alloc.alloc(u8, 300 * 1024);
+    defer alloc.free(payload);
+
+    {
+        var ds = try raft.DiskWAL.openPath(wal_dir, alloc, opts);
+        defer ds.deinit();
+        for (1..5) |i| {
+            fillLargePayload(payload, @intCast(i));
+            try appendEntry(alloc, &ds, @intCast(i), 1, payload);
+        }
+        try ds.sync();
+        settleNext(&ds.wal_store.next);
+    }
+    {
+        // A leader of a later term writes over the log from 2 on, as
+        // it does on a follower whose tail it does not share. The
+        // first file, whose header lists 1 to 3 as they were, is the
+        // current file again, and a file is prepared above it.
+        var ds = try raft.DiskWAL.openPath(wal_dir, alloc, opts);
+        defer ds.deinit();
+        try ds.truncateFrom(2);
+        const first_fid = ds.wal_store.current.fid;
+        for (2..4) |i| {
+            fillLargePayload(payload, @intCast(i + 100));
+            try appendEntry(alloc, &ds, @intCast(i), 2, payload);
+        }
+        try ds.sync();
+        settleNext(&ds.wal_store.next);
+        // Still the file that was truncated: one that rotated out would
+        // have its header written anew.
+        try std.testing.expectEqual(first_fid, ds.wal_store.current.fid);
+    }
+
+    // File 1 is below the prepared one at this open, where a file is
+    // read from its header: the entries are the ones written last.
+    var ds = try raft.DiskWAL.openPath(wal_dir, alloc, opts);
+    defer ds.deinit();
+    try std.testing.expectEqual(@as(u64, 3), ds.lastIndex());
+    try std.testing.expectEqual(@as(?u64, 1), try ds.term(1));
+    var rest = try ds.entriesRange(.{ .lo = 2, .hi = 4 });
+    defer rest.deinit();
+    try std.testing.expectEqual(@as(usize, 2), rest.entries.len);
+    for (rest.entries, 2..) |stored, i| {
+        try std.testing.expectEqual(@as(?u64, 2), try ds.term(i));
+        const reader = try zen.LogEntryReader.parseRoot(stored.bytes);
+        fillLargePayload(payload, @intCast(i + 100));
+        try std.testing.expectEqualSlices(u8, payload, reader.data());
     }
 }
 

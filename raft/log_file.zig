@@ -441,7 +441,7 @@ pub const LogFile = struct {
         // file whose name may not be durable is not used.
         _vfs.syncDir(dir_path) catch |err| {
             lf.deinit();
-            deleteFileByName(alloc, dir_path, name);
+            deleteFileByName(alloc, dir_path, name) catch {};
             return err;
         };
         return lf;
@@ -561,18 +561,42 @@ pub const LogFile = struct {
         return slot;
     }
 
-    /// Truncate slots and file from slot_index onward.
-    pub fn truncateFromSlot(self: *LogFile, from_slot: usize) void {
-        if (from_slot == 0) {
-            self.slots.shrinkRetainingCapacity(0);
-            self.write_offset = log_file_offset;
-        } else if (from_slot < self.slots.items.len) {
-            self.write_offset = self.slots.items[from_slot].data_offset;
-            self.slots.shrinkRetainingCapacity(from_slot);
-        } else {
-            return;
-        }
-        self.truncateFile(self.write_offset) catch {};
+    /// Drop the records from `from_slot` on, and sync before any
+    /// record goes into the file: a crash that brought the truncated
+    /// bytes back would leave them after the records appended in
+    /// their place, for a scan to take for the log wherever a new
+    /// record ends where an old one began. The slots follow the
+    /// file: a truncation that fails leaves them as they were, and
+    /// one that lands drops them whether or not its sync does.
+    pub fn truncateFromSlot(self: *LogFile, from_slot: usize) !void {
+        if (from_slot >= self.slots.items.len) return;
+
+        const offset: u64 = if (from_slot == 0)
+            log_file_offset
+        else
+            self.slots.items[from_slot].data_offset;
+        try self.truncateFile(offset);
+        self.slots.shrinkRetainingCapacity(from_slot);
+        self.write_offset = offset;
+        try self.handle.syncData();
+    }
+
+    /// The header lists no record again, as when the file was
+    /// created, so an open finds the records by a scan
+    /// (`openRotated`). For a file with a header that takes appends
+    /// again: the list an open would trust is of what it held before.
+    pub fn clearHeader(self: *LogFile) !void {
+        const created: LogFile = .{
+            .fid = self.fid,
+            .handle = self.handle,
+            .allocator = self.allocator,
+            .slots = .empty,
+            .write_offset = log_file_offset,
+            .is_current = true,
+        };
+        const frame = try created.encodeHeader();
+        defer self.allocator.free(frame);
+        try self.handle.write(frame, 0);
     }
 
     // --- Disk I/O ---
@@ -1465,11 +1489,19 @@ pub const LogBuf = struct {
     }
 };
 
-/// Delete `<dir_path>/<name>`, errors ignored.
-pub fn deleteFileByName(alloc: std.mem.Allocator, dir_path: String, name: String) void {
-    const path = LogFile.fullPath(alloc, dir_path, name) catch return;
+/// Delete `<dir_path>/<name>`. One that is gone is no error: an
+/// unlink can fail after it took effect.
+pub fn deleteFileByName(
+    alloc: std.mem.Allocator,
+    dir_path: String,
+    name: String,
+) !void {
+    const path = try LogFile.fullPath(alloc, dir_path, name);
     defer alloc.free(path);
-    _vfs.deleteFile(path) catch {};
+    _vfs.deleteFile(path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
 }
 
 /// Delete a log file by fid.
@@ -1480,12 +1512,12 @@ pub fn deleteLogByFid(
 ) void {
     var name_buf: LogFile.NameBuf = undefined;
     const name = LogFile.fname(fid, &name_buf) catch return;
-    deleteFileByName(alloc, dir_path, name);
+    deleteFileByName(alloc, dir_path, name) catch {};
 }
 
 /// Delete the temporary file of a log file prepared ahead of rotation.
 pub fn deleteTmpByFid(alloc: std.mem.Allocator, dir_path: String, fid: u64) void {
     var name_buf: LogFile.NameBuf = undefined;
     const name = LogFile.tmpName(fid, &name_buf) catch return;
-    deleteFileByName(alloc, dir_path, name);
+    deleteFileByName(alloc, dir_path, name) catch {};
 }
