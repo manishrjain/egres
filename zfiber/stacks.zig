@@ -18,66 +18,58 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const zio = @import("zio");
 const utils = @import("utils");
 const _fb = @import("fiber.zig");
 const Spinlock = @import("spinlock.zig").Spinlock;
-
-const coro = zio.coro;
-pub const StackInfo = coro.Stack;
+const Stack = @import("coro.zig").Stack;
 
 pub const StackPool = struct {
     sl: Spinlock = .{},
     /// Capacity reserved at init, so a put under the spinlock never
     /// allocates.
-    free: std.ArrayList(StackInfo),
+    free: std.ArrayList(Stack),
     allocator: std.mem.Allocator,
 
     /// Idle stacks kept. Past it a stack is unmapped as before.
     pub const cap = 4096;
 
     pub fn init(allocator: std.mem.Allocator) !StackPool {
-        var free: std.ArrayList(StackInfo) = .empty;
+        var free: std.ArrayList(Stack) = .empty;
         try free.ensureTotalCapacityPrecise(allocator, cap);
         return .{ .free = free, .allocator = allocator };
     }
 
     pub fn deinit(self: *StackPool) void {
-        for (self.free.items) |info| coro.stackFree(info);
+        for (self.free.items) |stack| stack.unmap();
         self.free.deinit(self.allocator);
     }
 
-    /// A stack of `size` bytes, fully committed: a pooled one when the
-    /// size is the default and one is idle, else freshly mapped.
-    pub fn get(self: *StackPool, info: *StackInfo, size: usize) !void {
+    /// A stack of `size` bytes: a pooled one when the size is the
+    /// default and one is idle, else freshly mapped.
+    pub fn get(self: *StackPool, size: usize) !Stack {
         if (size == _fb.default_stack_size) {
             self.sl.lock();
             const pooled = self.free.pop();
             self.sl.unlock();
-            if (pooled) |p| {
-                info.* = p;
-                return;
-            }
+            if (pooled) |stack| return stack;
         }
-        try coro.stackAlloc(info, size, size);
+        return Stack.map(size);
     }
 
     /// Keeps a default-size stack for the next `get`, wiped, or unmaps
     /// it. The wipe runs outside the spinlock, and only once there is
     /// room: a stack the pool will not keep is unmapped as it is.
-    pub fn put(self: *StackPool, info: StackInfo) void {
-        if (askedSize(info) == _fb.default_stack_size and
-            self.hasRoom())
-        {
-            wipe(info);
+    pub fn put(self: *StackPool, stack: Stack) void {
+        if (stack.size() == _fb.default_stack_size and self.hasRoom()) {
+            wipe(stack);
             self.sl.lock();
             defer self.sl.unlock();
             if (self.free.items.len < cap) {
-                self.free.appendAssumeCapacity(info);
+                self.free.appendAssumeCapacity(stack);
                 return;
             }
         }
-        coro.stackFree(info);
+        stack.unmap();
     }
 
     fn hasRoom(self: *StackPool) bool {
@@ -87,16 +79,6 @@ pub const StackPool = struct {
     }
 };
 
-/// The size `info` was asked for. zio keeps a few bytes above `base`
-/// for itself, so `base - limit` is that much short of whole pages.
-fn askedSize(info: StackInfo) usize {
-    return std.mem.alignForward(
-        usize,
-        info.base - info.limit,
-        std.heap.pageSize(),
-    );
-}
-
 /// What a fresh `undefined` reads as: the compiler's fill in Debug, so
 /// a stale read trips the same checks, zero as a new mapping elsewhere.
 const fill_byte: u8 = if (builtin.mode == .debug) 0xAA else 0;
@@ -105,21 +87,20 @@ const fill_byte: u8 = if (builtin.mode == .debug) 0xAA else 0;
 /// the touched pages run from the deepest one up to it, and the deepest
 /// is the lowest page mincore reports resident. A page never touched
 /// still maps the zero page and costs nothing to skip.
-fn wipe(info: StackInfo) void {
+fn wipe(stack: Stack) void {
     const page = std.heap.pageSize();
-    const len = info.base - info.limit;
-    const stack: [*]align(std.heap.page_size_min) u8 =
-        @ptrFromInt(info.limit);
+    const len = stack.size();
+    const bytes: [*]align(std.heap.page_size_min) u8 =
+        @ptrFromInt(stack.limit);
     var vec: [_fb.default_stack_size / std.heap.page_size_min]u8 =
         undefined;
-    std.posix.mincore(stack, len, &vec) catch {
-        utils.fill(stack[0..len], fill_byte);
+    std.posix.mincore(bytes, len, &vec) catch {
+        utils.fill(bytes[0..len], fill_byte);
         return;
     };
-    const pages = askedSize(info) / page;
-    for (vec[0..pages], 0..) |resident, idx| {
+    for (vec[0 .. len / page], 0..) |resident, idx| {
         if (resident & 1 == 0) continue;
-        utils.fill(stack[idx * page .. len], fill_byte);
+        utils.fill(bytes[idx * page .. len], fill_byte);
         return;
     }
 }

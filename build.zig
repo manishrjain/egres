@@ -16,7 +16,6 @@ const Translator = @import("translate_c").Translator;
 /// `@field`, so a typo is a compile error rather than a runtime miss.
 const Modules = struct {
     // External deps
-    zio: *std.Build.Module,
     metrics: *std.Build.Module,
     zroar: *std.Build.Module,
 
@@ -180,7 +179,7 @@ pub fn build(b: *std.Build) void {
         check_step,
     );
     addZdbBench(b, target, optimize, mods);
-    addZioBench(b, target, optimize, mods);
+    addThreadBench(b, target, optimize, mods);
     addStress(b, target, optimize, mods);
     // Load-test driver lives in `scripts/loadtest.py` (orchestration glue is
     // far cleaner in Python than in Zig's std.process/std.Io.Dir surface).
@@ -263,7 +262,6 @@ fn makeModules(
     // External deps — fetched once, shared across every consumer. b.dependency
     // memoizes per (name, args), so even repeated calls would resolve to the
     // same artifact, but pulling once keeps the dependency surface explicit.
-    const zio = b.dependency("zio", .{ .target = target, .optimize = optimize }).module("zio");
     const metrics = b.dependency("metrics", .{ .target = target, .optimize = optimize }).module("metrics");
     const zroar = b.dependency("zroar", .{ .target = target, .optimize = optimize }).module("zroar");
 
@@ -274,8 +272,7 @@ fn makeModules(
     const buffers_gen = makeModule(b, target, optimize, "zbuf/buffers.gen.zig");
     buffers_gen.addImport("zbuf", zbuf);
 
-    // Infra. Only `fiber` imports zio now (for its coroutine engine,
-    // `zio.coro`); every other module is zio-free post-migration.
+    // Infra.
     const utils = makeModule(b, target, optimize, "u/utils.zig");
     addCompressHeaders(b, target, optimize, utils);
     // The coarse clock keeps its gap histogram as a metric.
@@ -291,7 +288,6 @@ fn makeModules(
     // Wired into every module that used to go through the `runtime` seam.
     const xev = b.dependency("xev", .{ .target = target, .optimize = optimize }).module("xev");
     const fiber = makeModule(b, target, optimize, "zfiber/root.zig");
-    fiber.addImport("zio", zio);
     fiber.addImport("xev", xev);
 
     fiber.addImport("utils", utils);
@@ -401,7 +397,6 @@ fn makeModules(
     sql.addImport("zbuf", zbuf);
 
     return .{
-        .zio = zio,
         .metrics = metrics,
         .zroar = zroar,
         .schema = schema,
@@ -542,27 +537,6 @@ fn testFileLessThan(_: void, a: []const u8, b: []const u8) bool {
 // renaming or adding files in these locations.
 const extra_test_files = [_][]const u8{};
 
-// Test files that the auto-discovery walker finds but that don't currently
-// compile against the live source. These were not in any pre-unification
-// `addTest` step either, so excluding them matches existing behavior.
-// Each entry should have a follow-up to rehabilitate or delete the file.
-//
-// (The Mux multiplexer + its mux_test/transport_test moved to `unused/`,
-//  which isSkippedPath excludes wholesale — no entries needed here.)
-const skip_test_files = [_][]const u8{
-    // Legacy thread-vs-fiber benchmark. Uses std.Thread.spawn (removed
-    // elsewhere) and produces a multi-cell sweep + p50/p99 latencies that
-    // don't fit the simple `b.n` framework. Conclusion is captured in
-    // MEMORY.md (std.posix.pread for VFS, zio everywhere else); kept on
-    // disk as documentation, excluded from auto-discovery.
-    "benchmarks/zio_bench.zig",
-};
-
-fn isSkippedTestFile(path: []const u8) bool {
-    for (skip_test_files) |s| if (std.mem.eql(u8, s, path)) return true;
-    return false;
-}
-
 fn collectTestFiles(b: *std.Build) [][]const u8 {
     var paths = std.ArrayList([]const u8).empty;
     const io = b.graph.io;
@@ -580,7 +554,6 @@ fn collectTestFiles(b: *std.Build) [][]const u8 {
         const is_bench = std.mem.endsWith(u8, entry.basename, "_bench.zig");
         if (!is_test and !is_bench) continue;
         if (isSkippedPath(entry.path)) continue;
-        if (isSkippedTestFile(entry.path)) continue;
 
         const dup = b.allocator.dupe(u8, entry.path) catch {
             @panic("out of memory collecting test files");
@@ -644,13 +617,10 @@ fn addAllTests(
 
     // BIG/BENCH gating happens at runtime via the test_runner CLI flags
     // (`--bigtest`, `--bench`); no compile-time `build_options` flag needed.
-    // `zio` stays available because auto-discovered `benchmarks/*_bench.zig`
-    // tools (e.g. mutex_bench, zio_bench) still benchmark zio primitives; no
-    // *test* uses it. Production modules above are wired zio-free.
     const test_imports = .{
-        "zbuf",    "zdb",         "raft",      "utils",  "zio",    "vfs",
-        "metrics", "buffers_gen", "transport", "serial", "pgwire", "zfiber",
-        "sql",     "engine",      "flags",     "zroar",  "cache",
+        "zbuf",        "zdb",       "raft",   "utils",  "vfs",    "metrics",
+        "buffers_gen", "transport", "serial", "pgwire", "zfiber", "sql",
+        "engine",      "flags",     "zroar",  "cache",
     };
 
     const root_mod = b.createModule(.{
@@ -864,53 +834,32 @@ fn addZdbBench(
     step.dependOn(&install.step);
 }
 
-/// Standalone thread-vs-zio-vs-fiber I/O & CPU micro-benchmark. Not a test
-/// (it has its own `main`), so it's excluded from auto-discovery and built
-/// here as its own exe.
-///
-/// ALWAYS ReleaseFast, regardless of `-Doptimize`: the benchmark's hot path
-/// runs through the fiber scheduler and zio, so Debug bounds-checks +
-/// allocator overhead there would dominate the inner loops and make the
-/// numbers meaningless. We rebuild `zio`/`xev`/`fiber` at ReleaseFast here
-/// (not reuse the shared `mods`, which follow the user's `-Doptimize`) so the
-/// benchmarked runtime is genuinely optimized, not just the harness shell.
-///
-/// Step-only (no `installArtifact`): a bare `zig build` won't pay for this
-/// ReleaseFast compile — it builds solely on `zig build bench-zio`.
-fn addZioBench(
+/// `zig build bench-threads`: blocking threads against zfiber on a CPU
+/// loop and a random-read sweep. It has its own `main` and prints a
+/// table, so it is not a `BENCH:` test and its name does not end in
+/// `_bench.zig`, which keeps it out of test discovery. Follows
+/// `-Doptimize`; the numbers mean something only with ReleaseFast.
+fn addThreadBench(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    _: std.lang.Optimize, // ignored — always ReleaseFast (see above)
-    _: Modules, // ignored — deps rebuilt at ReleaseFast below
+    optimize: std.lang.Optimize,
+    mods: Modules,
 ) void {
-    const opt: std.lang.Optimize = .fast;
-
-    const zio = b.dependency("zio", .{ .target = target, .optimize = opt }).module("zio");
-    const xev = b.dependency("xev", .{ .target = target, .optimize = opt }).module("xev");
-    const fiber = makeModule(b, target, opt, "zfiber/root.zig");
-    fiber.addImport("zio", zio);
-    fiber.addImport("xev", xev);
-    // zfiber reads the process context and drives the coarse clock in
-    // utils; a ReleaseFast utils to match.
-    const utils = makeModule(b, target, opt, "u/utils.zig");
-    addCompressHeaders(b, target, opt, utils);
-    const metrics = b.dependency("metrics", .{
-        .target = target,
-        .optimize = opt,
-    }).module("metrics");
-    utils.addImport("metrics", metrics);
-    fiber.addImport("utils", utils);
-
     const exe = b.addExecutable(.{
-        .name = "bench-zio",
-        .root_module = makeModule(b, target, opt, "benchmarks/zio_bench.zig"),
+        .name = "bench-threads",
+        .root_module = makeModule(
+            b,
+            target,
+            optimize,
+            "benchmarks/thread_vs_fiber.zig",
+        ),
     });
-    exe.root_module.addImport("zio", zio);
-    exe.root_module.addImport("zfiber", fiber);
-    exe.root_module.addImport("utils", utils);
-
+    addImports(exe.root_module, mods, .{ "zfiber", "utils" });
     const install = b.addInstallArtifact(exe, .{});
-    const step = b.step("bench-zio", "Build the thread/zio/fiber benchmark (always ReleaseFast)");
+    const step = b.step(
+        "bench-threads",
+        "Build the threads against fibers benchmark",
+    );
     step.dependOn(&install.step);
 }
 

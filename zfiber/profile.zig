@@ -124,9 +124,8 @@ fn onProf(
     var stack_lo: usize = sp;
     var stack_hi: usize = sp +| (16 << 20);
     if (worker) |w| if (w.current_fiber) |f| {
-        const info = f.coro.context.stack_info;
-        stack_lo = @intFromPtr(info.allocation_ptr);
-        stack_hi = stack_lo + info.allocation_len;
+        stack_lo = f.coro.stack.limit;
+        stack_hi = f.coro.stack.base;
         tag |= on_fiber;
     };
 

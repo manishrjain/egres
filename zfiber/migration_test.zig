@@ -8,9 +8,8 @@ const fiber = @import("zfiber");
 // stamps a stack buffer + keeps several locals live, then `yield()`s — which
 // re-queues it so a thief on a DIFFERENT OS thread can resume it — and verifies
 // its own state survived the cross-thread context switch. No I/O, no zdb/pgwire:
-// a failure here implicates coro `switchContext` / stack handling under
-// migration (the thing zio's own single-thread-per-coro runtime never does),
-// NOT the workload. `BIG:` so it only runs under --bigtest.
+// a failure here implicates coro `switchTo` / stack handling under
+// migration, NOT the workload. `BIG:` so it only runs under --bigtest.
 test "BIG: coro state survives work-stealing migration" {
     const N = 96;
     const ITERS = 4000;
@@ -18,7 +17,7 @@ test "BIG: coro state survives work-stealing migration" {
         fn run(seed: u64, failures: *std.atomic.Value(u64)) void {
             var buf: [512]u8 = undefined;
             // Locals the compiler must keep live across the yield — exercises the
-            // callee-saved register spill/restore that switchContext relies on.
+            // callee-saved register spill/restore that switchTo relies on.
             var a: u64 = seed *% 0x9E3779B97F4A7C15;
             var b: u64 = seed ^ 0xDEADBEEFCAFEF00D;
             var c: u64 = ~seed;

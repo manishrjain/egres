@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 const std = @import("std");
-const zio = @import("zio");
 const fiber = @import("zfiber");
 const utils = @import("utils");
 const linux = std.os.linux;
@@ -88,28 +87,16 @@ const Stats = struct {
 
 // ── I/O work ─────────────────────────────────────────────────────────
 //
-// Three structurally-identical readers, one per runtime. Each times every
-// individual pread so we can build a latency distribution; the only
-// difference is which `read` it calls — a blocking syscall (posix), a
-// zio-fiber park (zio), or an in-tree-fiber park (fiber). Same fd, same
-// offsets, same buffer alignment → the spread is pure runtime overhead.
+// Two readers of the same shape, one per runtime. Each times every
+// pread for a latency distribution; they differ only in the `read`
+// they call: a blocking syscall (posix) or a fiber park (fiber). Same
+// fd, offsets and buffer alignment, so the spread is runtime overhead.
 
 fn ioWorkPosix(fd: std.posix.fd_t, offsets: []const u64, latencies: []u64) void {
     var buf: [BLOCK_SIZE]u8 align(4096) = undefined;
     for (offsets, 0..) |offset, i| {
         const t0 = nowNs();
         _ = blockingPread(fd, &buf, offset);
-        const t1 = nowNs();
-        latencies[i] = @intCast(t1 - t0);
-    }
-}
-
-fn ioWorkZio(fd_int: std.posix.fd_t, offsets: []const u64, latencies: []u64) void {
-    var buf: [BLOCK_SIZE]u8 align(4096) = undefined;
-    const file = zio.File.fromFd(fd_int);
-    for (offsets, 0..) |offset, i| {
-        const t0 = nowNs();
-        _ = file.read(&buf, offset) catch {};
         const t1 = nowNs();
         latencies[i] = @intCast(t1 - t0);
     }
@@ -142,8 +129,7 @@ fn cpuWork(count: usize) void {
     std.mem.doNotOptimizeAway(sink);
 }
 
-/// Group-spawnable wrapper around `cpuWork`. Shared by the zio and fiber
-/// CPU benches — both Groups want a `fn(usize) void` entry point.
+/// `cpuWork` as the `fn(usize) void` a fiber Group spawns.
 fn cpuWorker(count: usize) void {
     cpuWork(count);
 }
@@ -157,16 +143,6 @@ fn benchThreadCpu(num_workers: usize, ops_per_worker: usize) Stats {
         threads[i] = std.Thread.spawn(.{}, cpuWork, .{ops_per_worker}) catch @panic("spawn");
     }
     for (0..num_workers) |i| threads[i].join();
-    const t1 = nowNs();
-    return .{ .total_ops = @intCast(num_workers * ops_per_worker), .total_ns = @intCast(t1 - t0), .latencies = null };
-}
-
-fn benchZioCpu(num_workers: usize, ops_per_worker: usize) !Stats {
-    var group = zio.Group{};
-    defer group.cancel();
-    const t0 = nowNs();
-    for (0..num_workers) |_| try group.spawn(cpuWorker, .{ops_per_worker});
-    try group.wait();
     const t1 = nowNs();
     return .{ .total_ops = @intCast(num_workers * ops_per_worker), .total_ns = @intCast(t1 - t0), .latencies = null };
 }
@@ -197,43 +173,13 @@ fn benchThreadIo(
     return .{ .total_ops = @intCast(num_workers * ops_per), .total_ns = @intCast(t1 - t0), .latencies = latencies };
 }
 
-fn benchZioIo(
-    allocator: std.mem.Allocator,
-    num_fibers: usize,
-    total_ops: usize,
-    fd: std.posix.fd_t,
-    offsets: []const u64,
-) !Stats {
-    const ops_per = total_ops / num_fibers;
-    const latencies = try allocator.alloc(u64, num_fibers * ops_per);
-
-    var group = zio.Group{};
-    defer group.cancel();
-
-    const t0 = nowNs();
-    for (0..num_fibers) |i| {
-        try group.spawn(ioWorkZio, .{
-            fd,
-            offsets[i * ops_per .. (i + 1) * ops_per],
-            latencies[i * ops_per .. (i + 1) * ops_per],
-        });
-    }
-    try group.wait();
-    const t1 = nowNs();
-
-    std.mem.sort(u64, latencies, {}, std.sort.asc(u64));
-    return .{ .total_ops = @intCast(num_fibers * ops_per), .total_ns = @intCast(t1 - t0), .latencies = latencies };
-}
-
-// ── Fiber (in-tree runtime) benchmarks ───────────────────────────────
+// ── Fiber benchmarks ─────────────────────────────────────────────────
 //
-// Unlike zio's `Group` (callable from any context — `wait()` blocks the
-// calling OS thread), the in-tree fiber runtime's `Runtime.run()` takes
-// over the calling thread as worker 0 and only returns once a fiber calls
-// `fiber.stop()`. So `fiber.spawn`/`fiber.Group` must run *inside* a fiber.
-// These two `bench*` helpers therefore run from a bootstrap fiber (see
-// `cpuBootstrap`/`ioBootstrap`), writing their result into a caller-owned
-// slot so `main` can read it after `run()` returns.
+// `Runtime.run()` takes over the calling thread as worker 0 and returns
+// once a fiber calls `fiber.stop()`, so `fiber.spawn` and `fiber.Group`
+// must run inside a fiber. These two helpers run from a bootstrap fiber
+// (`cpuBootstrap`, `ioBootstrap`) and write their result into a slot the
+// caller owns, which `main` reads after `run()` returns.
 
 fn benchFiberCpu(allocator: std.mem.Allocator, num_workers: usize, ops_per_worker: usize, pinned: bool) !Stats {
     var group: fiber.Group(void) = .init(allocator);
@@ -241,10 +187,9 @@ fn benchFiberCpu(allocator: std.mem.Allocator, num_workers: usize, ops_per_worke
     try group.ensureTotalCapacity(num_workers);
 
     const t0 = nowNs();
-    // `pinned`: each fiber gets a distinct worker (high priority + worker_id)
-    // so the burst fans out one-per-core. Otherwise normal-priority spawns
-    // (`.{}`) all land on the spawner's own local ring (cap 16, no
-    // work-stealing) and serialize there.
+    // `pinned`: each fiber gets a worker of its own (high priority plus
+    // worker_id), one per core. Otherwise the spawns are plain (`.{}`)
+    // and the scheduler places them.
     for (0..num_workers) |wid| {
         const opts: fiber.SpawnOptions = if (pinned)
             .{ .worker_id = @intCast(wid), .priority = .high }
@@ -255,13 +200,13 @@ fn benchFiberCpu(allocator: std.mem.Allocator, num_workers: usize, ops_per_worke
     group.wait();
     const t1 = nowNs();
 
-    // Per-fiber and per-worker CPU accounting (TSC-measured running time the
-    // scheduler clocked, summed over dispatches). Every fiber runs the same
-    // 100k-CRC loop, so the f-totals are ~equal in BOTH modes — proving the
-    // work is balanced. The w-totals reveal placement: pinned → ~even across
-    // workers; unpinned → the spawner's worker hoards ~16 (cap of its ring)
-    // while most sit at 0. Read after wait() (fibers done, workers quiesced),
-    // so values are stable; handles outlive wait() (freed at Runtime.deinit).
+    // CPU time the scheduler clocked, per fiber and per worker. Every
+    // fiber runs the same loop, so the fiber totals match in both modes;
+    // the worker totals show placement. Pinned is even. Unpinned leaves
+    // some workers with two fibers and as many idle, and those two run
+    // one after the other, since a CPU loop never yields. Read after
+    // wait(), when the values are settled; the handles live until
+    // Runtime.deinit.
     std.debug.print("  per-fiber cpu_total (ms):\n", .{});
     for (group.handles.items, 0..) |h, i| {
         std.debug.print("    f{d:<2} {d:>8.2}\n", .{
@@ -357,6 +302,16 @@ fn fiberCpuPhase(allocator: std.mem.Allocator, num_workers: usize, ops: usize, p
     }
 }
 
+/// Runs `func` on a thread of its own and waits for it. A runtime pins
+/// the thread that runs it to one CPU, and that mask is what a later
+/// `getCpuCount` reads and what threads spawned afterwards inherit: on
+/// the main thread the next runtime would get one worker and the
+/// blocking readers one core. So main never runs a runtime.
+fn onOwnThread(comptime func: anytype, args: anytype) !void {
+    const thread = try std.Thread.spawn(.{}, func, args);
+    thread.join();
+}
+
 const IoBenchCtx = struct {
     allocator: std.mem.Allocator,
     fd: std.posix.fd_t,
@@ -374,6 +329,14 @@ fn ioBootstrap(ctx: *IoBenchCtx) void {
         ctx.out[i] = benchFiberIo(ctx.allocator, conc, ctx.total_ops, ctx.fd, ctx.offsets) catch
             Stats{ .total_ops = 0, .total_ns = 1, .latencies = null };
     }
+}
+
+fn fiberIoPhase(allocator: std.mem.Allocator, ctx: *IoBenchCtx) !void {
+    var frt: fiber.Runtime = undefined;
+    try frt.init(allocator, .{ .num_workers = 4 });
+    defer frt.deinit();
+    _ = try fiber.spawn(.{}, ioBootstrap, .{ctx});
+    frt.run();
 }
 
 // ── File setup ───────────────────────────────────────────────────────
@@ -428,10 +391,10 @@ fn generateOffsets(allocator: std.mem.Allocator, count: usize, file_size: usize)
 // ── Main ─────────────────────────────────────────────────────────────
 
 const usage =
-    \\Usage: bench-zio [cpu] [--help]
+    \\Usage: bench-threads [cpu] [--help]
     \\
-    \\Compares blocking std.Thread, zio fibers, and the in-tree fiber runtime
-    \\on a CPU workload (CRC32) and a random-read O_DIRECT I/O sweep.
+    \\Compares blocking std.Thread with zfiber on a CPU workload (CRC32)
+    \\and a random-read O_DIRECT I/O sweep.
     \\
     \\Arguments:
     \\  cpu, --cpu    Run only the CPU/scheduler benchmark. Skips the 1 GB
@@ -439,7 +402,7 @@ const usage =
     \\  -h, --help    Show this help and exit.
     \\
     \\With no arguments, runs both the CPU benchmark and the I/O sweep
-    \\(creates /data/zio_bench.dat, ~1 GB, removed on exit).
+    \\(creates /data/thread_bench.dat, ~1 GB, removed on exit).
     \\
 ;
 
@@ -474,19 +437,19 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const file_size: usize = 1024 * 1024 * 1024; // 1 GB — larger to avoid NVMe cache effects
-    const tmp_path = "/data/zio_bench.dat";
+    const tmp_path = "/data/thread_bench.dat";
 
-    std.debug.print("\nzio benchmark — {d} cores, block={d}B{s}\n", .{
-        num_cores,                                                             BLOCK_SIZE,
-        if (cpu_only) ", CPU-only (disk benchmark skipped)" else ", O_DIRECT",
+    std.debug.print("\nthreads vs fibers: {d} cores, block={d}B{s}\n", .{
+        num_cores,
+        BLOCK_SIZE,
+        if (cpu_only) ", CPU only" else ", O_DIRECT",
     });
 
     // ── CPU benchmark ──
     //
-    // All three at full core count: spawn `num_cores` workers, each doing the
-    // same CRC loop. Measures raw scheduling/dispatch overhead — there's no
-    // I/O to hide behind, so any gap is the runtime's cost of getting a
-    // CPU-bound closure onto a core and back.
+    // Both at full core count: `num_cores` workers, each running the same
+    // CRC loop. With no I/O to hide behind, any gap is what the runtime
+    // charges to get a CPU-bound closure onto a core and back.
     {
         const ops: usize = 100_000;
         std.debug.print("\n=== CPU: CRC32 {d}B, {d} workers x {d} ops ===\n", .{ BLOCK_SIZE, num_cores, ops });
@@ -494,18 +457,10 @@ pub fn main(init: std.process.Init) !void {
         const thread = benchThreadCpu(num_cores, ops);
         std.debug.print("  std.Thread     {d:>10.0} ops/sec\n", .{thread.opsPerSec()});
 
-        {
-            var zrt = try zio.Runtime.init(allocator, .{ .executors = .auto });
-            const z = try benchZioCpu(num_cores, ops);
-            zrt.deinit();
-            std.debug.print("  zio.Group      {d:>10.0} ops/sec\n", .{z.opsPerSec()});
-        }
-
-        // Run the fiber CPU bench twice — pinned vs unpinned — each in its own
-        // runtime, so the per-worker cpu_total dumps show the placement
-        // discrepancy: pinned spreads ~evenly, unpinned hoards on the spawner.
-        try fiberCpuPhase(allocator, num_cores, ops, true);
-        try fiberCpuPhase(allocator, num_cores, ops, false);
+        // Pinned, then unpinned, each in a runtime of its own so the
+        // per-worker totals belong to that run alone.
+        try onOwnThread(fiberCpuPhase, .{ allocator, num_cores, ops, true });
+        try onOwnThread(fiberCpuPhase, .{ allocator, num_cores, ops, false });
     }
 
     // CPU-only mode stops here — nothing below touches a disk file.
@@ -519,10 +474,9 @@ pub fn main(init: std.process.Init) !void {
     // For threads: spawning more threads than cores just adds context-switch
     // overhead — each thread blocks in the pread syscall. We cap at 4.
     //
-    // For fibers (zio and in-tree): a suspended fiber costs ~zero. We can have
-    // hundreds of concurrent io_uring submissions with only a handful of OS
-    // threads. This is where io_uring wins — and where the two fiber runtimes
-    // can be compared head-to-head at identical worker counts.
+    // For fibers: a suspended fiber costs next to nothing, so a handful of
+    // OS threads carry hundreds of io_uring submissions at once. This is
+    // where io_uring wins.
 
     // The 1 GB backing file + read fd are only needed for the disk sweep, so
     // they're created here (after CPU) and torn down at function exit.
@@ -540,12 +494,10 @@ pub fn main(init: std.process.Init) !void {
     const concurrency_levels = [_]usize{ 1, 2, 4, 8, 16, 32, 64, 128, 256, 512 };
     const n_levels = concurrency_levels.len;
 
-    // Collect each runtime's results across the whole sweep BEFORE printing,
-    // so the table can show thread / zio / fiber side-by-side per row. Each
-    // runtime lives in its own phase: threads run inline, zio under one
-    // zio.Runtime, fiber under one fiber.Runtime driven by a bootstrap fiber.
+    // Both sweeps finish before anything prints, so a row shows threads
+    // and fibers side by side. Threads run inline; fibers run under one
+    // fiber.Runtime driven by a bootstrap fiber.
     var thr_results: [n_levels]Stats = undefined;
-    var zio_results: [n_levels]Stats = undefined;
     var fib_results: [n_levels]Stats = undefined;
 
     // Threads: cap concurrency at 4 — simulates a real app with a small
@@ -554,72 +506,48 @@ pub fn main(init: std.process.Init) !void {
         thr_results[i] = benchThreadIo(allocator, @min(conc, 4), total_io_ops, fd, offsets);
     }
 
-    // zio fibers: full concurrency on a 4-executor runtime.
-    {
-        var zrt = try zio.Runtime.init(allocator, .{ .executors = .exact(4) });
-        for (concurrency_levels, 0..) |conc, i| {
-            zio_results[i] = benchZioIo(allocator, conc, total_io_ops, fd, offsets) catch
-                .{ .total_ops = 0, .total_ns = 1, .latencies = null };
-        }
-        zrt.deinit();
-    }
-
-    // In-tree fibers: full concurrency on a 4-worker runtime (matching zio's
-    // `.exact(4)` so the head-to-head is fair). All levels run inside one
-    // bootstrap fiber under a single `run()`.
-    {
-        var frt: fiber.Runtime = undefined;
-        try frt.init(allocator, .{ .num_workers = 4 });
-        var ctx = IoBenchCtx{
-            .allocator = allocator,
-            .fd = fd,
-            .offsets = offsets,
-            .total_ops = total_io_ops,
-            .levels = &concurrency_levels,
-            .out = &fib_results,
-        };
-        _ = try fiber.spawn(.{}, ioBootstrap, .{&ctx});
-        frt.run();
-        frt.deinit();
-    }
+    // Fibers: full concurrency on 4 workers, the thread pool's size. All
+    // levels run inside one bootstrap fiber under a single `run()`.
+    var io_ctx = IoBenchCtx{
+        .allocator = allocator,
+        .fd = fd,
+        .offsets = offsets,
+        .total_ops = total_io_ops,
+        .levels = &concurrency_levels,
+        .out = &fib_results,
+    };
+    try onOwnThread(fiberIoPhase, .{ allocator, &io_ctx });
 
     // ── Print the combined table ──
-    std.debug.print("\n=== I/O: random pread {d}B, O_DIRECT, {d} total ops (4 workers) ===\n", .{ BLOCK_SIZE, total_io_ops });
-    std.debug.print("  {s:>6} | {s:>11} {s:>8} {s:>8} | {s:>11} {s:>8} {s:>8} | {s:>11} {s:>8} {s:>8}\n", .{
-        "conc",
-        "thr ops/s",
-        "p50us",
-        "p99us",
-        "zio ops/s",
-        "p50us",
-        "p99us",
-        "fib ops/s",
-        "p50us",
-        "p99us",
-    });
+    std.debug.print(
+        "\n=== I/O: random pread {d}B, O_DIRECT, {d} total ops " ++
+            "(4 workers) ===\n",
+        .{ BLOCK_SIZE, total_io_ops },
+    );
+    std.debug.print(
+        "  {s:>6} | {s:>11} {s:>8} {s:>8} | {s:>11} {s:>8} {s:>8}\n",
+        .{
+            "conc",      "thr ops/s", "p50us", "p99us",
+            "fib ops/s", "p50us",     "p99us",
+        },
+    );
     for (concurrency_levels, 0..) |conc, i| {
         const thr = thr_results[i];
-        const z = zio_results[i];
         const fib = fib_results[i];
-        std.debug.print("  {d:>6} | {d:>11.0} {d:>8.0} {d:>8.0} | {d:>11.0} {d:>8.0} {d:>8.0} | {d:>11.0} {d:>8.0} {d:>8.0}\n", .{
-            conc,
-            thr.opsPerSec(),
-            thr.p50us(),
-            thr.p99us(),
-            z.opsPerSec(),
-            z.p50us(),
-            z.p99us(),
-            fib.opsPerSec(),
-            fib.p50us(),
-            fib.p99us(),
-        });
+        std.debug.print(
+            "  {d:>6} | {d:>11.0} {d:>8.0} {d:>8.0} | " ++
+                "{d:>11.0} {d:>8.0} {d:>8.0}\n",
+            .{
+                conc,            thr.opsPerSec(), thr.p50us(), thr.p99us(),
+                fib.opsPerSec(), fib.p50us(),     fib.p99us(),
+            },
+        );
     }
 
     // Free the per-op latency buffers each I/O Stats owns (CPU Stats carry
     // none). Failed levels left `latencies = null` — `if` guards those.
     for (0..n_levels) |i| {
         if (thr_results[i].latencies) |l| allocator.free(l);
-        if (zio_results[i].latencies) |l| allocator.free(l);
         if (fib_results[i].latencies) |l| allocator.free(l);
     }
     std.debug.print("\n", .{});

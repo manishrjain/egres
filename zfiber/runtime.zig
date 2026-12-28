@@ -605,7 +605,19 @@ pub const Worker = struct {
     /// in a ring, not parked, its joiner not yet released. The step's
     /// charge and bookkeeping read it in that state; `releaseFiber`
     /// then hands it back.
-    pub fn runFiber(self: *Worker, f: *Fiber) bool {
+    ///
+    /// Inline for speed: as a function, every dispatch cost two
+    /// mispredicted returns.
+    ///
+    /// A processor guesses where a return goes from the last call it
+    /// saw. Calling this function and then switching into the fiber
+    /// leaves that call as the last one. The fiber's next return is
+    /// then guessed to come back here, which is wrong, and so is this
+    /// function's own return once the fiber has switched back.
+    ///
+    /// A scheduled yield took 43 ns as a function and 30 ns inline
+    /// (`benchmarks/switch_bench.zig`).
+    pub inline fn runFiber(self: *Worker, f: *Fiber) bool {
         // Catch a clobbered/garbage dispatch BEFORE the step jumps in, on a
         // valid (the dispatching) stack rather than as a silent SIGSEGV. Always
         // on — one u64 compare per dispatch is negligible next to the switch.
@@ -768,10 +780,10 @@ pub const Worker = struct {
         // atomic load on every dispatch.
         tsc_factor_tls = tsc_ns_per_cycle_q32.load(.acquire);
 
-        // No `coro.setupStackGrowth`: fiber stacks are fully committed at
-        // alloc time and never grow (see `fiber.zig`), so we don't install
-        // the SIGSEGV growth handler. A body that overruns its `stack_size`
-        // hits the guard page → a normal segfault backtrace.
+        // Fiber stacks are writable in full from the start and never
+        // grow (see `coro.zig`), so no SIGSEGV handler is installed to
+        // extend them. A body that overruns its `stack_size` hits the
+        // guard page → a normal segfault backtrace.
 
         // Every worker advances the process-wide coarse clock from the top
         // of its loop (gated to ~once/ms below). Many drivers means the
@@ -1889,7 +1901,7 @@ pub fn currentFiberOrNull() ?*Fiber {
 /// request instead of running into the guard page.
 pub inline fn stackUsed() ?usize {
     const f = currentFiberOrNull() orelse return null;
-    return f.coro.context.stack_info.base - @frameAddress();
+    return f.coro.stack.base - @frameAddress();
 }
 
 /// Write a per-worker CPU-time distribution: each worker's `cpu_total_ns`
@@ -2218,8 +2230,8 @@ fn calibrateTsc() void {
 
 /// Reconstruct a parked fiber's call stack lazily — ZERO cost on the `park()`
 /// hot path (nothing is captured there). A parked (`.waiting`) fiber is
-/// SUSPENDED: its coro saved `rip`/`rbp`/`stack_info` at the `coro.yield()`
-/// `switchContext`, and that stack won't change until a `wake` resumes it. We
+/// SUSPENDED: its coro saved `rip`/`rbp` at the `coro.yield()`
+/// `switchTo`, and that stack won't change until a `wake` resumes it. We
 /// collect the saved `rip` (where it yielded), then walk the frame-pointer
 /// chain — each frame holds `[saved rbp | return address]` at `[rbp | rbp+8]`
 /// (System V x86_64 / AAPCS aarch64 with frame pointers). Every read is bounded
@@ -2242,8 +2254,8 @@ fn writeStackTrace(writer: *std.Io.Writer, f: *const Fiber) !void {
         .aarch64 => .{ ctx.pc, ctx.fp },
         else => return, // frame layout not implemented for this arch
     };
-    const lo = ctx.stack_info.limit; // committed low bound
-    const hi = ctx.stack_info.base; // stack top (high)
+    const lo = f.coro.stack.limit;
+    const hi = f.coro.stack.base;
 
     // Walk the frame chain into a fixed buffer. addrs[0] is the resume point;
     // the rest are return addresses climbing the call stack.

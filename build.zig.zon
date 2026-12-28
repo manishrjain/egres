@@ -10,10 +10,6 @@
     // Native deps (mimalloc/jemalloc) are bootstrapped by build.zig from
     // pinned tarballs, see scripts/bootstrap-*.sh.
     .dependencies = .{
-        .zio = .{
-            .url = "https://github.com/lalinsky/zio/archive/refs/tags/v0.20.1.tar.gz",
-            .hash = "zio-0.20.1-xHbVVI0wLwDgE2dXWDCWH0UfCQYEhnBYHs1Td12oAGeR",
-        },
         .metrics = .{
             .url = "https://github.com/karlseguin/metrics.zig/archive/3676413b54c8b36c3aca2c22500aaf065ff2b45d.tar.gz",
             .hash = "metrics-0.0.0-W7G4eIqtAQDVZUfnac9O7sSc12T4Mf4E0wVrbQMJzAPu",

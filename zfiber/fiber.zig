@@ -28,13 +28,12 @@
 const std = @import("std");
 const utils = @import("utils");
 const builtin = @import("builtin");
-const zio = @import("zio");
 const _spinlock = @import("spinlock.zig");
 const _rt = @import("runtime.zig");
+const _coro = @import("coro.zig");
 
-pub const coro = zio.coro;
-const Coroutine = coro.Coroutine;
-const Context = coro.Context;
+const Coroutine = _coro.Coroutine;
+const Context = _coro.Context;
 const Spinlock = _spinlock.Spinlock;
 const Ctx = @import("ctx.zig").Ctx;
 const String = utils.String;
@@ -281,7 +280,7 @@ pub const FiberFn = *const fn (*anyopaque) void;
 ///       ready-state assert (an atomic RMW per dispatch). (`Fiber.assertMagic`
 ///       is separate — it's a plain load, so it runs at EVERY level incl. 0.)
 ///   2 — + page-protect each fiber's `Coroutine` (saved register context +
-///       stack_info), kept mprotect'd READ-ONLY while the fiber is queued and
+///       stack bounds), kept mprotect'd READ-ONLY while the fiber is queued and
 ///       writable only across `coro.step()`, so a wild write into a *queued*
 ///       fiber's context faults at the exact culprit instruction. The Coroutine
 ///       becomes its OWN page-aligned allocation (a `*Coroutine` Fiber field) so
@@ -542,13 +541,11 @@ pub const Fiber = struct {
 
         // Fully committed, never grows; from the runtime's pool when
         // one is up (manual-mode tests have none).
-        const info = &self.coro.context.stack_info;
-        if (_rt.stackPool()) |pool| {
-            try pool.get(info, opts.stack_size);
-        } else {
-            try coro.stackAlloc(info, opts.stack_size, opts.stack_size);
-        }
-        errdefer freeStack(info.*);
+        self.coro.stack = if (_rt.stackPool()) |pool|
+            try pool.get(opts.stack_size)
+        else
+            try _coro.Stack.map(opts.stack_size);
+        errdefer freeStack(self.coro.stack);
 
         self.coro.setup(&fiberEntry, self);
         // Context fully initialized → lock its page read-only. From here it is
@@ -593,15 +590,16 @@ pub const Fiber = struct {
 
     pub fn deinit(self: *Fiber, allocator: std.mem.Allocator) void {
         self.body_destroy(self.body, allocator);
-        freeStack(self.coro.context.stack_info);
+        freeStack(self.coro.stack);
         if (comptime guard_level >= 2) freeCoro(self.coro);
         allocator.destroy(self);
     }
 
     /// Back to the pool when there is one, else unmapped.
-    fn freeStack(info: coro.Stack) void {
-        if (_rt.stackPool()) |pool| return pool.put(info);
-        coro.stackFree(info);
+    fn freeStack(stack: _coro.Stack) void {
+        if (_rt.stackPool()) |pool| return pool.put(stack);
+
+        stack.unmap();
     }
 
     /// Manual mode: caller -> fiber. Saves caller CPU state into
@@ -638,8 +636,8 @@ pub const Fiber = struct {
         return null;
     }
 
-    fn fiberEntry(_: *Coroutine, userdata: ?*anyopaque) void {
-        const self: *Fiber = @ptrCast(@alignCast(userdata.?));
+    fn fiberEntry(arg: *anyopaque) void {
+        const self: *Fiber = @ptrCast(@alignCast(arg));
         self.func(self.body);
         // Only the running fiber writes its own state to .finished, so
         // a plain store suffices. wake() on .finished is a no-op, so

@@ -12,7 +12,7 @@ pub const xev = @import("xev");
 // From fiber.zig — the Fiber primitive and its types.
 const _fb = @import("fiber.zig");
 
-pub const coro = _fb.coro;
+pub const coro = @import("coro.zig");
 pub const default_stack_size = _fb.default_stack_size;
 pub const Priority = _fb.Priority;
 pub const Lane = _fb.Lane;
