@@ -157,6 +157,9 @@ pub const Governor = struct {
     reclaim_passes: u64 = 0,
     reclaim_asked: u64 = 0,
     reclaim_bytes: u64 = 0,
+    /// Ticks that found the live bytes past the live target, for
+    /// `mem`: the cache could not give back in time what the rest took.
+    over_ticks: u64 = 0,
 
     pub const min_cap: u64 = 64 << 20;
     pub const min_margin: u64 = 256 << 20;
@@ -177,13 +180,11 @@ pub const Governor = struct {
         cache: *BlockCache,
         live: ?*flags.Live(Cfg),
     ) Governor {
-        const gov: Governor = .{
+        return .{
             .total = total,
             .live = live,
             .knob = Knob.init(cache),
         };
-        gov.storeLimit();
-        return gov;
     }
 
     /// Takes the `--memory` flags: the total, the statements' share
@@ -241,12 +242,6 @@ pub const Governor = struct {
         return @intFromFloat(live * self.query_share);
     }
 
-    /// Allocations past the live target are counted, for `mem`.
-    fn storeLimit(self: *const Governor) void {
-        const limit = &utils.context.counting().limit;
-        limit.store(self.liveTarget(), .monotonic);
-    }
-
     /// Moves the margin for `others` live bytes held outside the cache
     /// and returns the cap, the live target less the margin. The margin
     /// rises to `others` at once and falls toward it a step per tick.
@@ -271,14 +266,14 @@ pub const Governor = struct {
                 self.applied = version;
             }
         }
-        const live = utils.context.counting().live_bytes.load(.monotonic);
+        const live = utils.context.counting().liveBytes();
         // Resident bytes are the kernel's, not the schedule's: a replay
         // keeps the ratio's default so the pool is the same each run.
         if (!fiber.isSim() and self.ticks % ratio_every_ticks == 0)
             self.ratio.measure(live, self.total / 4);
         self.ticks +%= 1;
         self.ratio.update();
-        self.storeLimit();
+        if (live > self.liveTarget()) self.over_ticks += 1;
 
         // What the cap governs is the cache's block bytes. Blocks it
         // evicted that readers still hold come from its allocator too

@@ -1485,8 +1485,7 @@ pub const AdminServer = struct {
         var buf: [4096]u8 = undefined;
         var sw = stream.writer(&buf);
         const w = &sw.interface;
-        const counting = utils.context.counting();
-        const live = counting.live_bytes.load(.monotonic);
+        const live = utils.context.counting().liveBytes();
         const cache: u64 = if (self.engine.forest.store.blockCache()) |bc|
             bc.totalCost()
         else
@@ -1499,8 +1498,6 @@ pub const AdminServer = struct {
 
         try w.print("egres:\n", .{});
         try memLine(w, "live", live, "held by the program");
-        try w.print("  over_limit:   {d}   (allocations past the " ++
-            "total)\n", .{counting.over_limit.load(.monotonic)});
         try memLine(w, "block_cache", cache, "block bytes");
         try memLine(w, "tables", tables, "index, filters, egid bitmaps");
         try memLine(w, "memtables", memtables, "active + immutable");
@@ -1528,6 +1525,8 @@ pub const AdminServer = struct {
                 "(total - headroom) / ratio",
             );
             try memLine(w, "margin", gov.margin, "recent peak of the rest");
+            try w.print("  over_ticks:   {d}   (ticks with live past " ++
+                "the live target)\n", .{gov.over_ticks});
             try memLine(w, "cache_cap", gov.knob.now, "in force");
             try w.print("  reclaims:     {d}   (passes that returned " ++
                 "memory to the kernel)\n", .{gov.reclaim_passes});

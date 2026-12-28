@@ -33,22 +33,24 @@ test "counting allocator: live bytes follow alloc, resize and free" {
 }
 
 fn live(c: *CountingAlloc) u64 {
-    return c.live_bytes.load(.monotonic);
+    return c.liveBytes();
 }
 
-test "counting allocator: allocations past the limit are counted" {
+test "counting allocator: a free on another thread comes off the sum" {
     var counting = CountingAlloc.init(std.testing.allocator);
     const alloc = counting.allocator();
-    counting.limit.store(1500, .monotonic);
 
     const a = try alloc.alloc(u8, 1000);
-    defer alloc.free(a);
-    try std.testing.expectEqual(@as(u64, 0), over(&counting));
-    const b = try alloc.alloc(u8, 1000);
-    defer alloc.free(b);
-    try std.testing.expectEqual(@as(u64, 1), over(&counting));
+    const b = try alloc.alloc(u8, 500);
+    const freer = try std.Thread.spawn(.{}, freeOn, .{ alloc, a });
+    freer.join();
+    // The freeing thread's slot went 1000 under; only the sum counts.
+    try std.testing.expectEqual(@as(u64, 500), live(&counting));
+
+    alloc.free(b);
+    try std.testing.expectEqual(@as(u64, 0), live(&counting));
 }
 
-fn over(c: *CountingAlloc) u64 {
-    return c.over_limit.load(.monotonic);
+fn freeOn(alloc: std.mem.Allocator, memory: []u8) void {
+    alloc.free(memory);
 }
