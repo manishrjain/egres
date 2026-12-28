@@ -43,9 +43,9 @@ const Modules = struct {
     sql: *std.Build.Module, // sql.zig (row codec + catalog/registry + store)
 };
 
-const jemalloc_version = "5.3.1";
+const jemalloc_version = "5.4.0";
 const jemalloc_sha256 =
-    "3826bc80232f22ed5c4662f3034f799ca316e819103bdc7bb99018a421706f92";
+    "200776fac271093e7c2f21edd6d62657ecd2be578d9328633f2a86bfa6ef4f1d";
 
 const mimalloc_version = "3.4.5";
 const mimalloc_sha256 =
