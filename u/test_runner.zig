@@ -1229,10 +1229,10 @@ pub fn main(init: std.process.Init) !void {
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    // std.testing.io_instance is `undefined` by default — any test calling
-    // `std.testing.io` (via tmpDir, etc.) hangs/UBs until it's initialized.
-    // The stock Zig test_runner does this per-test; we use one shared
-    // instance for the whole run.
+    // std.testing's allocator and io are `undefined` until the runner
+    // sets them: the stock runner does it per test, this one shares one
+    // of each across the whole run.
+    std.testing.allocator_instance = .init(std.heap.page_allocator, .{});
     std.testing.io_instance = .init(std.heap.page_allocator, .{
         .argv0 = .init(init.minimal.args),
         .environ = init.minimal.environ,
@@ -1421,10 +1421,10 @@ pub fn main(init: std.process.Init) !void {
     // (and their defers) are done — anything still allocated was leaked by
     // some test. Attribution comes from the per-leak "allocated at:" trace
     // (recorded because `allow_stack_tracing` is on above), which
-    // detectLeaks prints via log.err straight to stderr — flush `out`
+    // deinit prints via log.err straight to stderr — flush `out`
     // first so traces don't interleave with the buffered summary.
     out.flush() catch {};
-    const leaked_allocs = std.testing.allocator_instance.detectLeaks();
+    const leaked_allocs = std.testing.allocator_instance.deinit();
     if (leaked_allocs > 0) {
         writeColored(out, tty, .bright_red, "\n{d} allocation(s) leaked", .{
             leaked_allocs,

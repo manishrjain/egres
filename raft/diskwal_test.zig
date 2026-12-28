@@ -279,7 +279,7 @@ test "diskwal entriesRange type filter reads only that type" {
 
     // Every 37th entry is a manifest; the rest are 4 KiB data entries.
     const n: u64 = 300;
-    const big = "d" ** 4096;
+    const big = utils.repeat("d", 4096);
     var idx: u64 = 1;
     while (idx <= n) : (idx += 1) {
         var name_buf: [16]u8 = undefined;
@@ -743,7 +743,7 @@ test "diskwal: the snapshot is its log entry, read back on open" {
             .data = lz4_bytes.items,
             .entry_type = zen.EntryTypeEnum.snapshot,
             .conf_change = zen.NullOffset,
-            .codec = @intFromEnum(utils.compression.Codec.lz4),
+            .codec = @backingInt(utils.compression.Codec.lz4),
         });
         var entry = try writer.finishWithTail();
         defer entry.deinit();
@@ -930,7 +930,7 @@ test "diskwal rotated file with a torn header is rebuilt from its records" {
     // outgoing file leaves its header unwritten: zero the first file's.
     const first_path = try std.fmt.allocPrint(alloc, "{s}/00001.wal", .{wal_dir});
     defer alloc.free(first_path);
-    try writeAt(first_path, 0, &([_]u8{0} ** 4096));
+    try writeAt(first_path, 0, &@as([4096]u8, @splat(0)));
 
     // Reopen: every entry is there, the first file's from a scan.
     {
@@ -999,7 +999,7 @@ test "diskwal rotated file left with its empty header is rebuilt too" {
         };
         const frame = try created.encodeHeader();
         defer alloc.free(frame);
-        var page = [_]u8{0} ** 4096;
+        var page: [4096]u8 = @splat(0);
         @memcpy(page[0..frame.len], frame);
 
         try writeAt(first_path, 0, &page);
@@ -1086,9 +1086,9 @@ test "diskwal rotated file with no record at all is dropped at open" {
         };
         const frame = try created.encodeHeader();
         defer alloc.free(frame);
-        var page = [_]u8{0} ** 4096;
+        var page: [4096]u8 = @splat(0);
         @memcpy(page[0..frame.len], frame);
-        const zeros = [_]u8{0} ** 4096;
+        const zeros: [4096]u8 = @splat(0);
 
         try writeAt(second_path, 0, &page);
         try writeAt(second_path, raft.diskwal.log_file_offset, &zeros);
@@ -1602,7 +1602,7 @@ test "log entry: data round-trips through its codec byte" {
         .min_saving = 1.0 / 8.0,
     };
     const cases = [_]struct { data: String, codec: compression.Codec }{
-        .{ .data = "the quick brown fox. " ** 200, .codec = .lz4 },
+        .{ .data = utils.repeat("the quick brown fox. ", 200), .codec = .lz4 },
         .{ .data = "small", .codec = .none },
         .{ .data = "", .codec = .none },
     };
@@ -1628,7 +1628,7 @@ test "log entry: data round-trips through its codec byte" {
             .data = stored.data,
             .entry_type = zen.EntryTypeEnum.data,
             .conf_change = zen.NullOffset,
-            .codec = @intFromEnum(stored.codec),
+            .codec = @backingInt(stored.codec),
         });
         var entry = try writer.finishWithTail();
         defer entry.deinit();
@@ -1809,7 +1809,7 @@ test "diskwal bytesBetween sums the entries in (lo, hi]" {
     try std.testing.expectEqual(@as(u64, 0), ds.bytesBetween(0, 10));
 
     // Entry i carries 100 * i bytes, so each range sums differently.
-    const payload = "x" ** 1000;
+    const payload = utils.repeat("x", 1000);
     for (1..11) |i| {
         var entry = try makeLogEntryWithTimestamp(
             alloc,

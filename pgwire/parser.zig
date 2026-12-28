@@ -20,14 +20,9 @@ const std = @import("std");
 const utils = @import("utils");
 const String = utils.String;
 
-pub const c = @cImport({
-    // `__thread` on extern globals does not translate; nothing here
-    // reads them, and the C side is compiled separately.
-    @cDefine("__thread", "");
-    @cInclude("pg_query.h");
-    @cInclude("pg_query_internal.h");
-    @cInclude("nodes/parsenodes.h");
-});
+/// libpg_query's and Postgres's parse-tree headers, translated by the
+/// build; the C side is compiled separately.
+pub const c = @import("pg_query_c");
 
 pub const ParseError = error{
     /// libpg_query reported a syntax error; `out_err` has the detail.

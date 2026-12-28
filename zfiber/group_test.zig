@@ -6,7 +6,7 @@ const fiber = @import("zfiber");
 
 test "Group(void): wait synchronizes all fibers" {
     const N = 8;
-    var counters = [_]u32{0} ** N;
+    var counters: [N]u32 = @splat(0);
 
     const Body = struct {
         fn run(c: *u32) void {
@@ -102,7 +102,7 @@ const Visits = struct {
 };
 
 test "forEachIndex: every index once, never more than the lanes" {
-    var seen = [_]std.atomic.Value(u32){.init(0)} ** 100;
+    var seen: [100]std.atomic.Value(u32) = @splat(.init(0));
     var visits: Visits = .{ .seen = &seen };
     const gpa = std.testing.allocator;
     try fiber.forEachIndex(gpa, 100, 8, &visits, Visits.visit);
@@ -111,7 +111,7 @@ test "forEachIndex: every index once, never more than the lanes" {
 }
 
 test "forEachIndex: fewer items than lanes, and none" {
-    var seen = [_]std.atomic.Value(u32){.init(0)} ** 3;
+    var seen: [3]std.atomic.Value(u32) = @splat(.init(0));
     var visits: Visits = .{ .seen = &seen };
     const gpa = std.testing.allocator;
     try fiber.forEachIndex(gpa, 3, 8, &visits, Visits.visit);
@@ -121,7 +121,7 @@ test "forEachIndex: fewer items than lanes, and none" {
 }
 
 test "forEachIndex: the first error stops the lanes and is returned" {
-    var seen = [_]std.atomic.Value(u32){.init(0)} ** 1000;
+    var seen: [1000]std.atomic.Value(u32) = @splat(.init(0));
     var visits: Visits = .{ .seen = &seen, .fail_at = 5 };
     try std.testing.expectError(error.Stop, fiber.forEachIndex(
         std.testing.allocator,

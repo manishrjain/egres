@@ -231,7 +231,7 @@ pub fn appendFrame(
     tag: _proto.FrontendTag,
     body: String,
 ) !void {
-    try out.append(alloc, @intFromEnum(tag));
+    try out.append(alloc, @backingInt(tag));
     try appendInt(out, alloc, @intCast(4 + body.len));
     try out.appendSlice(alloc, body);
 }
@@ -242,7 +242,7 @@ pub fn appendQuery(
     alloc: std.mem.Allocator,
     sql: String,
 ) !void {
-    try out.append(alloc, @intFromEnum(_proto.FrontendTag.query));
+    try out.append(alloc, @backingInt(_proto.FrontendTag.query));
     try appendInt(out, alloc, @intCast(4 + sql.len + 1));
     try out.appendSlice(alloc, sql);
     try out.append(alloc, 0);

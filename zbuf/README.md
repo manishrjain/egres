@@ -30,7 +30,7 @@ Generated code includes:
 Generate code for a schema file:
 
 ```
-zig build zbuf -- path/to/buffers.zig
+zig build zbuf -Dschema=path/to/buffers.zig
 ```
 
 This writes `path/to/buffers.gen.zig` and prints the generated path.

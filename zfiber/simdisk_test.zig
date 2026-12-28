@@ -611,7 +611,7 @@ test "simdisk: writing the bytes again after a failed sync lands them" {
 test "simdisk: a failed directory sync shuts the filesystem until a crash" {
     const expectError = std.testing.expectError;
     const Shut = fiber.simdisk.Shut;
-    var seen = std.EnumSet(Shut).initEmpty();
+    var seen = std.EnumSet(Shut).empty;
 
     // The seed decides which of the two filesystems it is.
     var seed: u64 = 1;

@@ -331,7 +331,7 @@ pub const Histogram = struct {
 fn keyNum(key: String, from: usize) u64 {
     const rest = if (from < key.len) key[from..] else "";
     const n = @min(rest.len, 8);
-    var buf: [8]u8 = .{0} ** 8;
+    var buf: [8]u8 = @splat(0);
     @memcpy(buf[0..n], rest[0..n]);
     return std.mem.readInt(u64, &buf, .big);
 }

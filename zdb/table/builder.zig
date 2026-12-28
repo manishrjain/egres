@@ -788,7 +788,7 @@ pub const Builder = struct {
         // stored bytes are copied once, into table_buf.
         const env = &self.entries_buf;
         var block = _buffers.BlockWriter.initWithBuf(self.allocator, env);
-        const codec_byte = [_]u8{@intFromEnum(stored.codec)};
+        const codec_byte = [_]u8{@backingInt(stored.codec)};
         try block.setCrc(zbuf.hashParts(&.{ &codec_byte, stored.data }));
         try block.setCodec(codec_byte[0]);
         block.finish();

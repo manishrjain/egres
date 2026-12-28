@@ -26,7 +26,7 @@ const yield_stride = 4096;
 const builtin = @import("builtin");
 const fiber = @import("zfiber");
 const utils = @import("utils");
-const is_debug = builtin.mode == .Debug;
+const is_debug = builtin.mode == .debug;
 
 /// BinaryFuse8 provides a binary fuse filter with 8-bit fingerprints.
 ///

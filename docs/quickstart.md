@@ -28,7 +28,7 @@ If you prefer not to pipe into `sh`, you can read the script first before execut
 
 ### Build from source
 
-Egres is one binary. Building it needs [Zig 0.16.0](https://ziglang.org/download/), plus `bash`, `make` and `curl`: the first build downloads jemalloc, the allocator Egres links, and compiles it with Zig's own C compiler. No gcc or clang is needed; the Postgres parser and the compression libraries are vendored and compiled by Zig too.
+Egres is one binary. Building it needs [Zig 0.17.1](https://ziglang.org/download/), plus `bash`, `make` and `curl`: the first build downloads jemalloc, the allocator Egres links, and compiles it with Zig's own C compiler. No gcc or clang is needed; the Postgres parser and the compression libraries are vendored and compiled by Zig too.
 
 ```sh
 $ git clone https://github.com/manishrjain/egres

@@ -286,7 +286,7 @@ pub const SkipList = struct {
     /// already holds replaces that one; any other goes into the chain at
     /// its timestamp, whatever order versions arrive in.
     pub fn putItem(self: *Self, item: ItemRef) Error!void {
-        var lefties = [_]?*Node{null} ** max_height;
+        var lefties: [max_height]?*Node = @splat(null);
         const found = self.findNode(item.key, &lefties);
         var vers = item.versions.slice();
         var node: *Node = undefined;
@@ -507,7 +507,8 @@ pub const Iterator = struct {
                 // An exact hit is `end` itself, excluded: its `prev` is
                 // the last key below. A miss leaves the level-0
                 // predecessor in `lefties`, the head when there is none.
-                var lefties = [_]?*SkipList.Node{null} ** SkipList.max_height;
+                var lefties: [SkipList.max_height]?*SkipList.Node =
+                    @splat(null);
                 const found = self.skiplist.findNode(end, &lefties);
                 self.node = if (found.exact)
                     found.node.?.prev.load(.acquire)

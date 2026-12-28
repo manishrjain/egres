@@ -206,12 +206,12 @@ test "enum unknown tag falls into catch-all" {
     defer buf.deinit(std.testing.allocator);
 
     var node = try gen.RowWriter.initWithBuf(std.testing.allocator, &buf);
-    try node.setLifecycle(@enumFromInt(99));
+    try node.setLifecycle(@fromBackingInt(@intCast(99)));
     const res = try node.finish();
 
     const reader = try gen.RowReader.init(buf.items, res.offset);
     const got = reader.lifecycle();
-    try std.testing.expectEqual(@as(u8, 99), @intFromEnum(got));
+    try std.testing.expectEqual(@as(u8, 99), @backingInt(got));
     // Switch on it: the catch-all `_` arm catches unknown tags safely.
     const named: bool = switch (got) {
         .active, .draining, .bootstrapping, .retiring => true,

@@ -691,7 +691,7 @@ const zbuf_load = load;
 /// A `[len][bytes]` field at `off`.
 pub fn packedBytes(buf: []const u8, off: u32, width: LenWidth) []const u8 {
     const len = width.load(buf, off);
-    const start = off + @intFromEnum(width);
+    const start = off + @backingInt(width);
     return buf[start .. start + len];
 }
 
@@ -704,7 +704,7 @@ pub fn packedArrayLen(buf: []const u8, off: u32, width: LenWidth) u32 {
 /// bytes.
 pub fn packedArray(buf: []const u8, off: u32, width: LenWidth, elem: u32) []const u8 {
     const count = packedArrayLen(buf, off, width);
-    const start = off + @intFromEnum(width);
+    const start = off + @backingInt(width);
     return buf[start .. start + count * elem];
 }
 
@@ -712,7 +712,7 @@ pub fn packedArray(buf: []const u8, off: u32, width: LenWidth, elem: u32) []cons
 /// the caller's, so it is checked.
 pub fn packedElem(buf: []const u8, off: u32, width: LenWidth, elem: u32, i: u32) Error![]const u8 {
     if (i >= packedArrayLen(buf, off, width)) return Error.OutOfBounds;
-    const start = off + @intFromEnum(width) + i * elem;
+    const start = off + @backingInt(width) + i * elem;
     return buf[start .. start + elem];
 }
 
@@ -729,7 +729,7 @@ pub fn packedRecordsLen(buf: []const u8, off: u32, width: LenWidth) u32 {
 /// The byte after the records region: the field's end.
 pub fn packedRecordsEnd(buf: []const u8, off: u32, width: LenWidth) u32 {
     const count = packedRecordsLen(buf, off, width);
-    const table = off + @intFromEnum(width);
+    const table = off + @backingInt(width);
     const region = table + count * 4;
     if (count == 0) return region;
     return region + load(u32, buf, table + (count - 1) * 4);
@@ -795,7 +795,7 @@ pub fn ArrayVar(comptime Reader: type) type {
 }
 
 pub fn packedArrayVar(comptime Reader: type, buf: []const u8, off: u32, width: LenWidth) ArrayVar(Reader) {
-    const table = off + @intFromEnum(width);
+    const table = off + @backingInt(width);
     return .{ .buf = buf[table..], .count = packedRecordsLen(buf, off, width) };
 }
 

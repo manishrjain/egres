@@ -213,7 +213,7 @@ fn isAllowedFieldType(comptime FT: type) bool {
         .pointer => |p| blk: {
             if (p.size != .slice) break :blk false;
             if (p.child != u8) break :blk false;
-            if (!p.is_const) break :blk false;
+            if (!p.attrs.@"const") break :blk false;
             break :blk true;
         },
         else => false,
@@ -227,13 +227,16 @@ fn validateShape(comptime T: type) void {
     if (info != .@"struct") {
         @compileError("flags.Live requires a struct type, got " ++ @typeName(T));
     }
-    inline for (info.@"struct".fields) |f| {
-        if (!isAllowedFieldType(f.type)) {
-            @compileError("flags.Live: field '" ++ f.name ++
-                "' has unsupported type " ++ @typeName(f.type) ++
+    inline for (
+        info.@"struct".field_names,
+        info.@"struct".field_types,
+    ) |field_name, FT| {
+        if (!isAllowedFieldType(FT)) {
+            @compileError("flags.Live: field '" ++ field_name ++
+                "' has unsupported type " ++ @typeName(FT) ++
                 " (allowed: bool, int <=64, f32/f64, []const u8)");
         }
-        if (std.mem.eql(u8, f.name, "self")) {
+        if (std.mem.eql(u8, field_name, "self")) {
             @compileError("flags.Live: field name 'self' conflicts with the " ++
                 "reserved 'docs.self' module-description key on " ++ @typeName(T));
         }
@@ -251,22 +254,24 @@ fn validateShape(comptime T: type) void {
     if (docs_info != .@"struct") {
         @compileError("flags.Live: '" ++ @typeName(T) ++ ".docs' must be a struct literal");
     }
-    inline for (info.@"struct".fields) |f| {
-        if (!@hasField(DocsT, f.name)) {
-            @compileError("flags.Live: '" ++ @typeName(T) ++ ".docs' is missing entry for field '" ++ f.name ++ "'");
+    inline for (info.@"struct".field_names) |field_name| {
+        if (!@hasField(DocsT, field_name)) {
+            @compileError("flags.Live: '" ++ @typeName(T) ++ ".docs' is missing entry for field '" ++ field_name ++ "'");
         }
         // writeHelp prints the default from the struct itself, so a doc
         // string that restates it can only drift from it. Any case: "0 =
         // the default" and "false (default)" both name one.
-        if (std.ascii.indexOfIgnoreCase(@field(T.docs, f.name), "default") != null) {
-            @compileError("flags.Live: '" ++ @typeName(T) ++ ".docs." ++ f.name ++
+        const doc = @field(T.docs, field_name);
+        if (std.ascii.findIgnoreCase(doc, "default") != null) {
+            @compileError("flags.Live: '" ++ @typeName(T) ++ ".docs." ++
+                field_name ++
                 "' states a default; help already prints the field's default");
         }
     }
-    inline for (docs_info.@"struct".fields) |df| {
-        if (std.mem.eql(u8, df.name, "self")) continue; // module-level doc; allowed
-        if (!@hasField(T, df.name)) {
-            @compileError("flags.Live: '" ++ @typeName(T) ++ ".docs." ++ df.name ++
+    inline for (docs_info.@"struct".field_names) |doc_name| {
+        if (std.mem.eql(u8, doc_name, "self")) continue; // module-level doc; allowed
+        if (!@hasField(T, doc_name)) {
+            @compileError("flags.Live: '" ++ @typeName(T) ++ ".docs." ++ doc_name ++
                 "' has no matching field on " ++ @typeName(T));
         }
     }
@@ -445,10 +450,9 @@ pub fn Live(comptime T: type) type {
         /// Whether `key` (canonical, as parsed) names a field in `T.fixed`.
         fn fixedByKey(key: String) bool {
             @setEvalBranchQuota(20_000);
-            const fields = @typeInfo(T).@"struct".fields;
-            inline for (fields) |f| {
-                if (comptime !isFixed(T, f.name)) continue;
-                const canonical = comptime comptimeCanonical(f.name);
+            inline for (@typeInfo(T).@"struct".field_names) |field_name| {
+                if (comptime !isFixed(T, field_name)) continue;
+                const canonical = comptime comptimeCanonical(field_name);
                 if (std.mem.eql(u8, &canonical, key)) return true;
             }
             return false;
@@ -474,11 +478,14 @@ pub fn Live(comptime T: type) type {
             // time: a struct with a few dozen fields passes the default
             // comptime branch budget.
             @setEvalBranchQuota(20_000);
-            const fields = @typeInfo(T).@"struct".fields;
-            inline for (fields) |f| {
-                const canonical = comptime comptimeCanonical(f.name);
+            const info = @typeInfo(T).@"struct";
+            inline for (
+                info.field_names,
+                info.field_types,
+            ) |field_name, FT| {
+                const canonical = comptime comptimeCanonical(field_name);
                 if (std.mem.eql(u8, &canonical, key)) {
-                    @field(target, f.name) = try parseField(f.type, f.name, value, arena);
+                    @field(target, field_name) = try parseField(FT, field_name, value, arena);
                     return;
                 }
             }
@@ -516,36 +523,36 @@ pub fn writeHelp(
     }
     try out.append(allocator, '\n');
 
-    const fields = @typeInfo(T).@"struct".fields;
+    const info = @typeInfo(T).@"struct";
     const default_t: T = .{};
     line.indent = 10;
-    inline for (fields) |f| {
-        const canonical = comptime comptimeCanonical(f.name);
+    inline for (info.field_names, info.field_types) |field_name, FT| {
+        const canonical = comptime comptimeCanonical(field_name);
         var head: std.ArrayList(u8) = .empty;
         defer head.deinit(allocator);
 
         try head.appendSlice(allocator, &canonical);
         try head.append(allocator, '=');
-        const default = @field(default_t, f.name);
-        if (comptime isByteField(f.type, f.name))
+        const default = @field(default_t, field_name);
+        if (comptime isByteField(FT, field_name))
             try writeByteDefault(default, &head, allocator)
         else
-            try writeDefault(f.type, default, &head, allocator);
+            try writeDefault(FT, default, &head, allocator);
         try line.start("      ");
         try line.word(head.items);
 
         utils.clearRetainCap(&head);
         try head.append(allocator, '(');
-        try head.appendSlice(allocator, comptime humanType(f.type, f.name));
-        try writeHumanDefault(f.type, f.name, default, &head, allocator);
+        try head.appendSlice(allocator, comptime humanType(FT, field_name));
+        try writeHumanDefault(FT, field_name, default, &head, allocator);
         try head.append(allocator, ')');
         try line.text(head.items);
         try out.append(allocator, '\n');
 
         // The doc on its own lines, indented under the flag.
         try line.start("          ");
-        try line.text(comptime docFor(T, f.name));
-        if (comptime isFixed(T, f.name)) try line.text("Fixed at startup.");
+        try line.text(comptime docFor(T, field_name));
+        if (comptime isFixed(T, field_name)) try line.text("Fixed at startup.");
         try out.append(allocator, '\n');
     }
 }
@@ -666,8 +673,8 @@ fn humanType(comptime FT: type, comptime field_name: String) String {
         .float => "float",
         .@"enum" => |e| comptime blk: {
             var names: String = "";
-            for (e.fields, 0..) |f, i| {
-                names = names ++ (if (i == 0) "" else "|") ++ f.name;
+            for (e.field_names, 0..) |tag_name, i| {
+                names = names ++ (if (i == 0) "" else "|") ++ tag_name;
             }
             break :blk names;
         },

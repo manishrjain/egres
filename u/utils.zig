@@ -21,6 +21,23 @@ pub const timestampNow = coarse_clock.timestampNow;
 /// A borrowed byte string: a name, row bytes, an encoded key. The
 /// same type as []const u8; it reads better in a slice of them.
 pub const String = []const u8;
+
+/// `s` back to back `n` times, at comptime: what `s ** n` was until
+/// Zig 0.17 took the operator away. `@splat` repeats one element only.
+pub inline fn repeat(
+    comptime s: String,
+    comptime n: usize,
+) *const [s.len * n:0]u8 {
+    return comptime &repeated(s, n);
+}
+
+fn repeated(comptime s: String, comptime n: usize) [s.len * n:0]u8 {
+    @setEvalBranchQuota(s.len * n + 1000);
+    var out: [s.len * n:0]u8 = undefined;
+    for (0..n) |idx| @memcpy(out[idx * s.len ..][0..s.len], s);
+    out[s.len * n] = 0;
+    return out;
+}
 pub const GuardAllocator = @import("guard_allocator.zig").GuardAllocator;
 
 /// `mprotect` through libc, which every binary links: std.posix has no

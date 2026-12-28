@@ -69,7 +69,7 @@ test "Fiber: many fibers allocate, run, free without leaks" {
     };
 
     const N = 100;
-    var counters = [_]u32{0} ** N;
+    var counters: [N]u32 = @splat(0);
     var fibers: [N]*fiber.Fiber = undefined;
 
     for (&fibers, &counters) |*f, *c| {

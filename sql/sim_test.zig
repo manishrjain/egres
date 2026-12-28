@@ -111,8 +111,8 @@ const Shape = struct {
 /// them together and the others not at all.
 fn drawFaults() Faults {
     var faults: Faults = .{};
-    inline for (std.meta.fields(Faults)) |field|
-        @field(faults, field.name) = drawRate();
+    inline for (@typeInfo(Faults).@"struct".field_names) |name|
+        @field(faults, name) = drawRate();
     return faults;
 }
 

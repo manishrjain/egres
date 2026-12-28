@@ -18,16 +18,16 @@ test "CommitTimeline: stages accumulate per index; a range covers every index in
     tl.recordRange(1, 4, .commit, 300);
 
     const s3 = tl.lookup(3).?;
-    try std.testing.expectEqual(@as(i64, 100), s3.at[@intFromEnum(CommitTimeline.Stage.proposed)]);
-    try std.testing.expectEqual(@as(i64, 120), s3.at[@intFromEnum(CommitTimeline.Stage.buffered)]);
-    try std.testing.expectEqual(@as(i64, 200), s3.at[@intFromEnum(CommitTimeline.Stage.write_start)]);
-    try std.testing.expectEqual(@as(i64, 300), s3.at[@intFromEnum(CommitTimeline.Stage.commit)]);
+    try std.testing.expectEqual(@as(i64, 100), s3.at[@backingInt(CommitTimeline.Stage.proposed)]);
+    try std.testing.expectEqual(@as(i64, 120), s3.at[@backingInt(CommitTimeline.Stage.buffered)]);
+    try std.testing.expectEqual(@as(i64, 200), s3.at[@backingInt(CommitTimeline.Stage.write_start)]);
+    try std.testing.expectEqual(@as(i64, 300), s3.at[@backingInt(CommitTimeline.Stage.commit)]);
     // A follower-style index: no proposed, the rest present.
     const s4 = tl.lookup(4).?;
-    try std.testing.expectEqual(@as(i64, 0), s4.at[@intFromEnum(CommitTimeline.Stage.proposed)]);
-    try std.testing.expectEqual(@as(i64, 220), s4.at[@intFromEnum(CommitTimeline.Stage.write_end)]);
+    try std.testing.expectEqual(@as(i64, 0), s4.at[@backingInt(CommitTimeline.Stage.proposed)]);
+    try std.testing.expectEqual(@as(i64, 220), s4.at[@backingInt(CommitTimeline.Stage.write_end)]);
     // The commit range reached indexes the slots knew nothing about.
-    try std.testing.expectEqual(@as(i64, 300), tl.lookup(1).?.at[@intFromEnum(CommitTimeline.Stage.commit)]);
+    try std.testing.expectEqual(@as(i64, 300), tl.lookup(1).?.at[@backingInt(CommitTimeline.Stage.commit)]);
     try std.testing.expect(tl.lookup(5) == null);
 }
 
@@ -41,9 +41,9 @@ test "CommitTimeline: the ring forgets old indexes, and a range fills only what 
     const far: u64 = 10 + 10 * ring;
     tl.recordRange(11, far, .commit, 3);
     try std.testing.expect(tl.lookup(10) == null);
-    try std.testing.expectEqual(@as(i64, 3), tl.lookup(far).?.at[@intFromEnum(CommitTimeline.Stage.commit)]);
+    try std.testing.expectEqual(@as(i64, 3), tl.lookup(far).?.at[@backingInt(CommitTimeline.Stage.commit)]);
     // The oldest index the fill kept is a ring's worth back from `far`.
-    try std.testing.expectEqual(@as(i64, 3), tl.lookup(far - (ring - 1)).?.at[@intFromEnum(CommitTimeline.Stage.commit)]);
+    try std.testing.expectEqual(@as(i64, 3), tl.lookup(far - (ring - 1)).?.at[@backingInt(CommitTimeline.Stage.commit)]);
     try std.testing.expect(tl.lookup(far - ring) == null);
 }
 
@@ -58,9 +58,9 @@ test "CommitTimeline: a stage recorded twice (re-appended after truncation) star
     // Truncated and re-appended: buffered again, the old marks go.
     tl.record(50, .buffered, 10);
     const s = tl.lookup(50).?;
-    try std.testing.expectEqual(@as(i64, 10), s.at[@intFromEnum(CommitTimeline.Stage.buffered)]);
-    try std.testing.expectEqual(@as(i64, 0), s.at[@intFromEnum(CommitTimeline.Stage.proposed)]);
-    try std.testing.expectEqual(@as(i64, 0), s.at[@intFromEnum(CommitTimeline.Stage.commit)]);
+    try std.testing.expectEqual(@as(i64, 10), s.at[@backingInt(CommitTimeline.Stage.buffered)]);
+    try std.testing.expectEqual(@as(i64, 0), s.at[@backingInt(CommitTimeline.Stage.proposed)]);
+    try std.testing.expectEqual(@as(i64, 0), s.at[@backingInt(CommitTimeline.Stage.commit)]);
 }
 
 test "CommitTimeline: a late record for an index the ring has lapped is dropped" {
@@ -71,7 +71,7 @@ test "CommitTimeline: a late record for an index the ring has lapped is dropped"
     tl.record(7 + ring, .commit, 5); // the slot for 7 now belongs to 7 + ring
     tl.record(7, .woken, 9); // a proposer of 7 running very late
     const s = tl.lookup(7 + ring).?;
-    try std.testing.expectEqual(@as(i64, 5), s.at[@intFromEnum(CommitTimeline.Stage.commit)]);
+    try std.testing.expectEqual(@as(i64, 5), s.at[@backingInt(CommitTimeline.Stage.commit)]);
     try std.testing.expect(tl.lookup(7) == null);
 }
 

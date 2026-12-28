@@ -71,9 +71,9 @@ pub const CompactCandidate = struct {
     /// destination; a split, every level. Two jobs of one tree run at
     /// once when these are disjoint (`Tree.busy_levels`).
     pub fn levelSet(self: CompactCandidate) LevelSet {
-        var set = LevelSet.initEmpty();
+        var set = LevelSet.empty;
         switch (self.job) {
-            .split => set = LevelSet.initFull(),
+            .split => set = LevelSet.full,
             .merge_l0 => set.set(0),
             .move_down, .merge_down => {
                 set.set(self.level);
@@ -555,14 +555,14 @@ pub fn releaseJob(self: *Tree, c: CompactCandidate) void {
 pub fn reserveAll(self: *Tree) !void {
     const held = self.mu.hold(.exclusive, @src());
     defer held.release();
-    self.busy_levels = LevelSet.initFull();
+    self.busy_levels = LevelSet.full;
     try self.updateCompactCandidate_(held);
 }
 
 pub fn releaseAll(self: *Tree) !void {
     const held = self.mu.hold(.exclusive, @src());
     defer held.release();
-    self.busy_levels = LevelSet.initEmpty();
+    self.busy_levels = LevelSet.empty;
     try self.updateCompactCandidate_(held);
 }
 

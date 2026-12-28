@@ -214,7 +214,7 @@ Egres against PostgreSQL 18, 600M rows, both servers capped at 64 GiB.
 
 Machine: Linux with systemd, 16 or more cores, at least 1 TB free on an NVMe for
 the data directories and ideally a separate SSD for the write-ahead logs. Zig
-0.16, PostgreSQL 18 binaries (initdb, postgres, psql, pgbench) and, for the
+0.17, PostgreSQL 18 binaries (initdb, postgres, psql, pgbench) and, for the
 dashboards, docker compose. Run each server with the disks mostly empty, and
 fstrim them before each run.
 

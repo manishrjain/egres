@@ -62,6 +62,12 @@ const Fixture = struct {
             .ty = .int4,
             .pkey_position = null,
         };
+        // Before `arena` is copied into the fixture: a block the arena
+        // takes after that is one the copy never frees.
+        const logical_columns = try arloc.dupe(
+            sql.schema.LogicalColumn,
+            &logical,
+        );
         const indexes = try arloc.alloc(sql.table.Index, 1);
         indexes[0] = .{
             .index_table_id = index_tid,
@@ -110,10 +116,7 @@ const Fixture = struct {
                 .ps = ps,
                 .version = 1,
                 .logical = .{
-                    .columns = try arloc.dupe(
-                        sql.schema.LogicalColumn,
-                        &logical,
-                    ),
+                    .columns = logical_columns,
                     .current_version = 1,
                 },
                 .arena = std.heap.ArenaAllocator.init(testing.allocator),

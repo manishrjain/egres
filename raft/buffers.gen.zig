@@ -107,7 +107,7 @@ pub const MessageReader = union(enum) {
 
 pub const ConfChangeStruct = struct {
     pub const TABLE_ID: u16 = 42241;
-    change_type: ChangeTypeEnum = @enumFromInt(0),
+    change_type: ChangeTypeEnum = @fromBackingInt(0),
     node_id: u64 = 0,
     addr: []const u8 = &.{},
     pub fn deinit(self: *ConfChangeStruct, alloc: std.mem.Allocator) void {
@@ -163,7 +163,7 @@ pub const ConfChangeReader = struct {
     }
 
     pub fn changeType(self: Self) ChangeTypeEnum {
-        return @enumFromInt(self.t.scalar(u8, 2));
+        return @fromBackingInt(self.t.scalar(u8, 2));
     }
 
     pub fn nodeId(self: Self) u64 {
@@ -224,7 +224,7 @@ pub const ConfChangeWriter = struct {
     }
 
     pub fn setChangeType(self: *Self, v: ChangeTypeEnum) Error!void {
-        return self.w.setScalar(u8, 2, @intFromEnum(v));
+        return self.w.setScalar(u8, 2, @backingInt(v));
     }
 
     pub fn setNodeId(self: *Self, v: u64) Error!void {
@@ -266,7 +266,7 @@ pub const LogEntryStruct = struct {
     term: u64 = 0,
     timestamp: u64 = 0,
     data: []const u8 = &.{},
-    entry_type: EntryTypeEnum = @enumFromInt(0),
+    entry_type: EntryTypeEnum = @fromBackingInt(0),
     conf_change: ?ConfChangeStruct = null,
     codec: u8 = 0,
     pub fn deinit(self: *LogEntryStruct, alloc: std.mem.Allocator) void {
@@ -353,7 +353,7 @@ pub const LogEntryReader = struct {
     }
 
     pub fn entryType(self: Self) EntryTypeEnum {
-        return @enumFromInt(self.t.scalar(u8, 34));
+        return @fromBackingInt(self.t.scalar(u8, 34));
     }
 
     pub fn confChange(self: Self) ?ConfChangeReader {
@@ -445,7 +445,7 @@ pub const LogEntryWriter = struct {
     }
 
     pub fn setEntryType(self: *Self, v: EntryTypeEnum) Error!void {
-        return self.w.setScalar(u8, 34, @intFromEnum(v));
+        return self.w.setScalar(u8, 34, @backingInt(v));
     }
 
     pub fn setConfChange(self: *Self, child_off: u32) Error!void {
@@ -1869,7 +1869,7 @@ pub const ConfStatePeerStruct = struct {
     pub const TABLE_ID: u16 = 42250;
     id: u64 = 0,
     addr: []const u8 = &.{},
-    role: RoleEnum = @enumFromInt(0),
+    role: RoleEnum = @fromBackingInt(0),
     pub fn deinit(self: *ConfStatePeerStruct, alloc: std.mem.Allocator) void {
         alloc.free(self.addr);
         self.addr = &.{};
@@ -1931,7 +1931,7 @@ pub const ConfStatePeerReader = struct {
     }
 
     pub fn role(self: Self) RoleEnum {
-        return @enumFromInt(self.t.scalar(u8, 18));
+        return @fromBackingInt(self.t.scalar(u8, 18));
     }
 
     pub fn cloneInto(self: Self, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) Error!u32 {
@@ -1992,7 +1992,7 @@ pub const ConfStatePeerWriter = struct {
     }
 
     pub fn setRole(self: *Self, v: RoleEnum) Error!void {
-        return self.w.setScalar(u8, 18, @intFromEnum(v));
+        return self.w.setScalar(u8, 18, @backingInt(v));
     }
 
     pub fn set(self: *Self, values: anytype) Error!void {
@@ -2599,7 +2599,7 @@ pub const WalSlotStruct = struct {
     data_offset: u32 = 0,
     data_len: u32 = 0,
     flags: u16 = 0,
-    entry_type: EntryTypeEnum = @enumFromInt(0),
+    entry_type: EntryTypeEnum = @fromBackingInt(0),
     pub fn deinit(self: *WalSlotStruct, alloc: std.mem.Allocator) void {
         _ = self;
         _ = alloc;
@@ -2685,7 +2685,7 @@ pub const WalSlotReader = struct {
     }
 
     pub fn entryType(self: Self) EntryTypeEnum {
-        return @enumFromInt(self.t.scalar(u8, 36));
+        return @fromBackingInt(self.t.scalar(u8, 36));
     }
 
     pub fn cloneInto(self: Self, alloc: std.mem.Allocator, out: *std.ArrayList(u8)) Error!u32 {
@@ -2769,7 +2769,7 @@ pub const WalSlotWriter = struct {
     }
 
     pub fn setEntryType(self: *Self, v: EntryTypeEnum) Error!void {
-        return self.w.setScalar(u8, 36, @intFromEnum(v));
+        return self.w.setScalar(u8, 36, @backingInt(v));
     }
 
     pub fn set(self: *Self, values: anytype) Error!void {
@@ -3163,7 +3163,7 @@ pub const AnnounceFilesRespStruct = struct {
     pub const TABLE_ID: u16 = 42257;
     announce_id: u64 = 0,
     node_id: u64 = 0,
-    status: AnnounceStatusEnum = @enumFromInt(0),
+    status: AnnounceStatusEnum = @fromBackingInt(0),
     fail_error: []const u8 = &.{},
     pub fn deinit(self: *AnnounceFilesRespStruct, alloc: std.mem.Allocator) void {
         alloc.free(self.fail_error);
@@ -3228,7 +3228,7 @@ pub const AnnounceFilesRespReader = struct {
     }
 
     pub fn status(self: Self) AnnounceStatusEnum {
-        return @enumFromInt(self.t.scalar(u8, 18));
+        return @fromBackingInt(self.t.scalar(u8, 18));
     }
 
     pub fn failError(self: Self) []const u8 {
@@ -3295,7 +3295,7 @@ pub const AnnounceFilesRespWriter = struct {
     }
 
     pub fn setStatus(self: *Self, v: AnnounceStatusEnum) Error!void {
-        return self.w.setScalar(u8, 18, @intFromEnum(v));
+        return self.w.setScalar(u8, 18, @backingInt(v));
     }
 
     pub fn setFailError(self: *Self, data: []const u8) Error!void {

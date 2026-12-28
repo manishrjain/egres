@@ -49,7 +49,7 @@ pub const Transport = struct {
 
     const PeerSlot = struct {
         addr: ?String, // "ip:port" string, null for inbound-only peers
-        conn: [2]?*Serial, // indexed by @intFromEnum(Priority)
+        conn: [2]?*Serial, // indexed by @backingInt(Priority)
         dial_loops: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
 
         fn deinit(self: *PeerSlot, allocator: Allocator) void {
@@ -224,7 +224,7 @@ pub const Transport = struct {
         self.mu.lock(@src());
         defer self.mu.unlock();
         const slot = self.peers.get(peer_id) orelse return null;
-        return slot.conn[@intFromEnum(priority)];
+        return slot.conn[@backingInt(priority)];
     }
 
     /// Set drop_messages on all connections for a specific peer.
@@ -365,7 +365,7 @@ pub const Transport = struct {
     }
 
     fn dialLoop(self: *Transport, peer_id: u64, priority: Priority) void {
-        const pri_idx = @intFromEnum(priority);
+        const pri_idx = @backingInt(priority);
 
         {
             self.mu.lock(@src());
@@ -530,7 +530,7 @@ pub const Transport = struct {
     }
 
     fn installConn(self: *Transport, peer_id: u64, priority: Priority, s: *Serial) *Serial {
-        const pri_idx = @intFromEnum(priority);
+        const pri_idx = @backingInt(priority);
 
         self.mu.lock(@src());
         defer self.mu.unlock();
@@ -553,7 +553,7 @@ pub const Transport = struct {
     }
 
     fn removeConn(self: *Transport, peer_id: u64, priority: Priority, s: *Serial) void {
-        const pri_idx = @intFromEnum(priority);
+        const pri_idx = @backingInt(priority);
 
         self.mu.lock(@src());
         defer self.mu.unlock();
@@ -582,8 +582,8 @@ pub const Transport = struct {
         var buf: [handshake_size]u8 = undefined;
         std.mem.writeInt(u64, buf[0..8], cluster_id, .little);
         std.mem.writeInt(u64, buf[8..16], node_id, .little);
-        buf[16] = @intFromEnum(priority);
-        buf[17] = @intFromEnum(purpose);
+        buf[16] = @backingInt(priority);
+        buf[17] = @backingInt(purpose);
         conn.writeAll(&buf) catch return error.HandshakeFailed;
     }
 

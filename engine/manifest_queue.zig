@@ -155,7 +155,7 @@ pub const ManifestQueue = struct {
             if (self.closed) return error.Shutdown;
 
             if (req.started_ms == 0) req.started_ms = utils.coarseMs();
-            try self.waiting[@intFromEnum(req.class)].append(
+            try self.waiting[@backingInt(req.class)].append(
                 self.allocator,
                 req,
             );
@@ -173,10 +173,10 @@ pub const ManifestQueue = struct {
         defer self.mu.unlock();
 
         while (!self.closed) {
-            const fg = &self.waiting[@intFromEnum(Class.fg)];
+            const fg = &self.waiting[@backingInt(Class.fg)];
             if (fg.items.len > 0) return fg.orderedRemove(0);
 
-            const bg = &self.waiting[@intFromEnum(Class.bg)];
+            const bg = &self.waiting[@backingInt(Class.bg)];
             for (bg.items, 0..) |req, i| {
                 if (self.flush_building and req.kind == .split) continue;
                 return bg.orderedRemove(i);
@@ -204,7 +204,7 @@ pub const ManifestQueue = struct {
         self.mu.lock(@src());
         defer self.mu.unlock();
 
-        const bg = &self.waiting[@intFromEnum(Class.bg)];
+        const bg = &self.waiting[@backingInt(Class.bg)];
         try out.ensureUnusedCapacity(
             self.allocator,
             @min(bg.items.len, moves_per_entry),

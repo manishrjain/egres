@@ -36,7 +36,7 @@ psql -h localhost -p 3210 -d egres
 
 ## Build from source
 
-[Zig 0.16.0](https://ziglang.org/download/), plus `bash`, `make` and
+[Zig 0.17.1](https://ziglang.org/download/), plus `bash`, `make` and
 `curl`: the first build downloads jemalloc and compiles it with Zig's own
 C compiler. No gcc or clang is needed; the Postgres parser and the
 compression libraries are vendored and compiled by Zig too.

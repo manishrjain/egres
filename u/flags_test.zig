@@ -454,8 +454,11 @@ test "enum field: parsed by tag name, rejects anything else" {
 
 /// Prose long enough to cross `help_width` however wide that is, and one
 /// word wider than it: the fixture tracks the width instead of assuming it.
-const long_prose = "wrapped text " ** (flags.help_width / "wrapped text ".len + 2);
-const long_word = "https://" ++ ("x" ** flags.help_width);
+const long_prose = utils.repeat(
+    "wrapped text ",
+    flags.help_width / "wrapped text ".len + 2,
+);
+const long_word = "https://" ++ utils.repeat("x", flags.help_width);
 
 const WrapCfg = struct {
     cache_bytes: u64 = 1 << 30,

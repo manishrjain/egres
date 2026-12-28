@@ -21,15 +21,8 @@ pub const Error = std.mem.Allocator.Error || error{
     CorruptFrame,
 };
 
-const zstd = @cImport({
-    @cInclude("zstd.h");
-});
-const lz4 = @cImport({
-    @cInclude("lz4.h");
-});
-const shim = @cImport({
-    @cInclude("u/compress_shim.h");
-});
+/// zstd.h, lz4.h and u/compress_shim.h, translated by the build.
+const c = @import("compress_c");
 
 /// How `maybePack` compresses: under `codec`, an input of at least
 /// `min_bytes`, and only if that saves at least `min_saving` of the
@@ -94,7 +87,7 @@ pub fn maybePack(
 }
 
 /// The bytes `maybePack` was given, from what it returned. `codec_tag`
-/// is the codec as a stored byte (`@intFromEnum`), which is how a
+/// is the codec as a stored byte (`@backingInt`), which is how a
 /// record on disk carries it. Stored under `.none`, the result is
 /// `data` itself, with no copy; compressed, it is decoded into
 /// `scratch` (emptied first) and valid until `scratch` is next used.
@@ -159,11 +152,11 @@ pub fn decodedLen(codec: Codec, input: String) Error!usize {
 pub fn bound(codec: Codec, len: usize) usize {
     return switch (codec) {
         .none => len,
-        .zstd => zstd.ZSTD_compressBound(len),
+        .zstd => c.ZSTD_compressBound(len),
         .lz4 => if (len > std.math.maxInt(i32))
             0
         else
-            4 + @as(usize, @intCast(lz4.LZ4_compressBound(@intCast(len)))),
+            4 + @as(usize, @intCast(c.LZ4_compressBound(@intCast(len)))),
     };
 }
 
@@ -219,8 +212,8 @@ fn compressZstdInto(
 }
 
 fn compressZstdTo(input: String, dst: []u8) Error!usize {
-    const written = zstd.ZSTD_compress(dst.ptr, dst.len, input.ptr, input.len, 1);
-    if (zstd.ZSTD_isError(written) != 0) return error.CompressionFailed;
+    const written = c.ZSTD_compress(dst.ptr, dst.len, input.ptr, input.len, 1);
+    if (c.ZSTD_isError(written) != 0) return error.CompressionFailed;
     return written;
 }
 
@@ -239,10 +232,10 @@ fn decompressZstdInto(
 
 /// The decoded length a zstd frame declares in its header.
 fn zstdFrameLen(input: String) Error!usize {
-    const frame_size = zstd.ZSTD_getFrameContentSize(input.ptr, input.len);
-    if (frame_size == shim.egres_zstd_contentsize_error())
+    const frame_size = c.ZSTD_getFrameContentSize(input.ptr, input.len);
+    if (frame_size == c.egres_zstd_contentsize_error())
         return error.DecompressionFailed;
-    if (frame_size == shim.egres_zstd_contentsize_unknown())
+    if (frame_size == c.egres_zstd_contentsize_unknown())
         return error.UnknownFrameSize;
     if (frame_size > std.math.maxInt(usize))
         return error.DecompressionFailed;
@@ -250,8 +243,8 @@ fn zstdFrameLen(input: String) Error!usize {
 }
 
 fn decompressZstdTo(input: String, dst: []u8) Error!usize {
-    const written = zstd.ZSTD_decompress(dst.ptr, dst.len, input.ptr, input.len);
-    if (zstd.ZSTD_isError(written) != 0) return error.DecompressionFailed;
+    const written = c.ZSTD_decompress(dst.ptr, dst.len, input.ptr, input.len);
+    if (c.ZSTD_isError(written) != 0) return error.DecompressionFailed;
     return written;
 }
 
@@ -273,7 +266,7 @@ fn compressLz4To(input: String, dst: []u8) Error!usize {
     if (dst.len < 4) return error.CompressionFailed;
     writeU32LE(dst[0..4], @intCast(input.len));
     const room: usize = @min(dst.len - 4, std.math.maxInt(i32));
-    const written_i32 = lz4.LZ4_compress_default(
+    const written_i32 = c.LZ4_compress_default(
         input.ptr,
         dst[4..].ptr,
         @intCast(input.len),
@@ -300,7 +293,7 @@ fn decompressLz4To(input: String, dst: []u8) Error!usize {
     if (raw_len > dst.len) return error.DecompressionFailed;
     const compressed = input[4..];
     if (compressed.len > std.math.maxInt(i32)) return error.DecompressionFailed;
-    const written_i32 = lz4.LZ4_decompress_safe(
+    const written_i32 = c.LZ4_decompress_safe(
         compressed.ptr,
         dst.ptr,
         @intCast(compressed.len),

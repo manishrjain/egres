@@ -30,7 +30,7 @@ fn queue(
 ) !void {
     const before = q.status().waiting;
     try g.spawn(.{}, submitter, .{ q, req });
-    const class = @intFromEnum(req.class);
+    const class = @backingInt(req.class);
     while (q.status().waiting[class] == before[class]) fiber.sleepMs(1);
 }
 

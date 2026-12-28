@@ -126,7 +126,7 @@ pub const Batch = struct {
     /// Items per row, set by `reset`: a source's rows are one table's,
     /// a join's as many as it has joined.
     width: u8 = 1,
-    sel: Selection = Selection.initEmpty(),
+    sel: Selection = Selection.empty,
     bytes: std.ArrayList(u8),
     /// How many rows a fill may place. The plan root (Materialize)
     /// sets it before every fill: the cap, or what a LIMIT has left.
@@ -164,7 +164,7 @@ pub const Batch = struct {
     pub fn reset(self: *Batch, width: u8) !void {
         utils.clearRetainCap(&self.items);
         utils.clearRetainCap(&self.bytes);
-        self.sel = Selection.initEmpty();
+        self.sel = Selection.empty;
         self.no_space = false;
         self.borrowed = 0;
         self.counted = 0;

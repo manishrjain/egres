@@ -2,30 +2,38 @@
     .name = .egres,
     .version = "0.0.0",
     .fingerprint = 0xb7f2c3c0a4a0fbdc,
+    .minimum_zig_version = "0.17.0",
     .paths = .{""},
     // Zig-package deps are pinned to upstream commits so a fresh clone
-    // builds with only `zig build` (they land in the global zig cache).
+    // builds with only `zig build` (they land in zig-pkg/).
     // To bump one: `zig fetch --save=<name> <github-archive-tarball-url>`.
     // Native deps (mimalloc/jemalloc) are bootstrapped by build.zig from
     // pinned tarballs, see scripts/bootstrap-*.sh.
     .dependencies = .{
         .zio = .{
-            .url = "https://github.com/manishrjain/zio/archive/faf34a89913e45c7ca66587e940b6a56faf32fe2.tar.gz",
-            .hash = "zio-0.12.1-xHbVVPJmHAAM5Emlg-r8aS9tBp1vXFc0CpVQEuSaZVlY",
+            .url = "https://github.com/lalinsky/zio/archive/refs/tags/v0.20.1.tar.gz",
+            .hash = "zio-0.20.1-xHbVVI0wLwDgE2dXWDCWH0UfCQYEhnBYHs1Td12oAGeR",
         },
         .metrics = .{
-            .url = "https://github.com/karlseguin/metrics.zig/archive/1621f82e7ecf2b3dddf5730bf52761af354a7080.tar.gz",
-            .hash = "metrics-0.0.0-W7G4eJOgAQDBacPAeqGCaY8gV7zuddUQyikGNq7nDPds",
+            .url = "https://github.com/karlseguin/metrics.zig/archive/3676413b54c8b36c3aca2c22500aaf065ff2b45d.tar.gz",
+            .hash = "metrics-0.0.0-W7G4eIqtAQDVZUfnac9O7sSc12T4Mf4E0wVrbQMJzAPu",
         },
-        // Our fork's egres branch: upstream 9ce8e8e plus three kqueue
-        // fixes the macOS build needs (the commit messages have the why).
+        // Our fork's egres-0.17 branch: upstream 451a2bc plus three
+        // kqueue fixes the macOS build needs (the commit messages have
+        // the why).
         .xev = .{
-            .url = "https://github.com/manishrjain/libxev/archive/ca88a68bbc46433c52c61cc3d662a8accd83629b.tar.gz",
-            .hash = "libxev-0.0.0-86vtc6AUFACrj-acGvCQvT4Ww5_AvJ4rU4HRMCbf-DhY",
+            .url = "https://github.com/manishrjain/libxev/archive/9ad34a24e2c1ab84c39875fb669b95aeba651f85.tar.gz",
+            .hash = "libxev-0.0.0-86vtc2IUFABGzvnDh_4Tn4j5yqQNtfwVFeAfs0gr8LNn",
         },
         .zroar = .{
-            .url = "https://github.com/manishrjain/zroar/archive/refs/tags/0.2608.1.tar.gz",
-            .hash = "zroar-0.2608.1-RSTcJaHKBQAweqlkbh8mJyJyOCocWn7bxX7vtFahnVSA",
+            .url = "https://github.com/manishrjain/zroar/archive/23b4f1f497704858531bb902f650bd871f260c1d.tar.gz",
+            .hash = "zroar-0.2608.1-RSTcJZHLBQD7lRUJAj70Mvw2IrXgiHp6MRV2q2ckZa6L",
+        },
+        // Translates the C headers Egres binds: Zig 0.17 has no
+        // `@cImport`. The branch that tracks that Zig release.
+        .translate_c = .{
+            .url = "git+https://codeberg.org/ziglang/translate-c?ref=zig-0.17.x#cfac21f3199b2b02ce3fd7db652aa456421fe4ab",
+            .hash = "translate_c-2.0.2-Q_BUWvBNBwDnyehSiuAJmdFcMYHYGA-Jc3KiYdrV2Dqx",
         },
     },
 }

@@ -69,7 +69,7 @@ fn nestedHelper() void {
 
 fn noteClass(out: *std.atomic.Value(u8)) void {
     fiber.ctx().record("detached", .{});
-    out.store(@intFromEnum(fiber.ctx().class), .release);
+    out.store(@backingInt(fiber.ctx().class), .release);
 }
 
 test "ctx: helpers record into the statement, a detached fiber does not" {
@@ -93,7 +93,7 @@ test "ctx: helpers record into the statement, a detached fiber does not" {
     try fiber.spawnDetached(.{}, noteClass, .{&seen});
     while (seen.load(.acquire) == 255) fiber.sleepMs(1);
     try std.testing.expectEqual(
-        @intFromEnum(fiber.IoClass.bg),
+        @backingInt(fiber.IoClass.bg),
         seen.load(.acquire),
     );
     try std.testing.expectEqual(2, qctx.records.items.len);

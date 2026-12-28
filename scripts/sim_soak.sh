@@ -49,10 +49,10 @@ esac
 limit_s=${6:-$limit_s}
 read -ra more <<<"${SIM_SOAK_FLAGS:-}"
 
-bin="$dir/test-ReleaseSafe"
+bin="$dir/test-safe"
 if [ ! -x "$bin" ]; then
     zig build test-bin -Doptimize=ReleaseSafe || exit 1
-    cp zig-out/bin/test-ReleaseSafe "$bin"
+    cp zig-out/bin/test-safe "$bin"
 fi
 rm -f "$dir/stop"
 deadline=$(($(date +%s) + hours * 3600))

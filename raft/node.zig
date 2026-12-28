@@ -343,7 +343,7 @@ pub const Node = struct {
     /// the same time with no lock, and none allocates once its buffer
     /// has grown to the largest payload it has seen.
     pack_scratch: [max_workers]std.ArrayList(u8) =
-        [_]std.ArrayList(u8){.empty} ** max_workers,
+        @splat(.empty),
     config: Config,
 
     allocator: std.mem.Allocator,
@@ -1815,7 +1815,7 @@ pub const Node = struct {
                 .data = if (is_conf) &.{} else req.data,
                 .entry_type = req.proposal_type,
                 .conf_change = conf,
-                .codec = @intFromEnum(req.codec),
+                .codec = @backingInt(req.codec),
             });
             entries.appendAssumeCapacity(zen.LogEntryBuffer.initWithTail(
                 self.allocator,

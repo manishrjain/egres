@@ -56,7 +56,7 @@ const stop_target: u64 = 2;
 pub const Shutdown = struct {
     /// See the module doc. Only ever rises; read by `Ctx.maybeYield` on
     /// every statement's yield points, so it is an atomic, not a lock.
-    stage: std.atomic.Value(u8) = .init(@intFromEnum(Stage.running)),
+    stage: std.atomic.Value(u8) = .init(@backingInt(Stage.running)),
     /// Contexts attached and not yet detached (`enterCtx`/`leaveCtx`,
     /// called by `Ctx.attach`/`detach` on the installed instance): the
     /// statements in flight, what the drain waits on. The only record
@@ -92,7 +92,7 @@ pub const Shutdown = struct {
     /// Stopping implies draining, so a drain waiter wakes too. seq_cst:
     /// `Ctx.attach` pairs its counter with this stage.
     pub fn startShutdown(self: *Shutdown) void {
-        self.stage.store(@intFromEnum(Stage.stopping), .seq_cst);
+        self.stage.store(@backingInt(Stage.stopping), .seq_cst);
         self.wm.close();
     }
 
@@ -111,8 +111,8 @@ pub const Shutdown = struct {
     /// a no-op once stopping, which never goes back.
     pub fn startDrain(self: *Shutdown) void {
         _ = self.stage.cmpxchgStrong(
-            @intFromEnum(Stage.running),
-            @intFromEnum(Stage.draining),
+            @backingInt(Stage.running),
+            @backingInt(Stage.draining),
             .seq_cst,
             .seq_cst,
         ) orelse self.wm.advance(drain_target);
@@ -128,7 +128,7 @@ pub const Shutdown = struct {
     }
 
     pub fn currentStage(self: *const Shutdown) Stage {
-        return @enumFromInt(self.stage.load(.seq_cst));
+        return @fromBackingInt(@intCast(self.stage.load(.seq_cst)));
     }
 
     /// Count a context in: true = counted, the statement may run;

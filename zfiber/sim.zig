@@ -141,9 +141,9 @@ pub const Sim = struct {
     /// when all are empty. One worker, so a ring only grows under the
     /// pick and a drawn slot is always there.
     pub fn pick(self: *Sim, w: *_rt.Worker) ?*Fiber {
-        const high = &w.ready[@intFromEnum(Priority.high)];
-        const normal = &w.ready[@intFromEnum(Priority.normal)];
-        const low = &w.ready[@intFromEnum(Priority.low)];
+        const high = &w.ready[@backingInt(Priority.high)];
+        const normal = &w.ready[@backingInt(Priority.normal)];
+        const low = &w.ready[@backingInt(Priority.low)];
         switch (self.opts.sched) {
             .priority_fifo => {
                 if (high.pop()) |f| return f;
@@ -219,7 +219,7 @@ pub const Sim = struct {
                 self.trace.update(std.mem.asBytes(&wide));
             },
             .bool => self.recordValue(@intFromBool(v)),
-            .@"enum" => self.recordValue(@intFromEnum(v)),
+            .@"enum" => self.recordValue(@backingInt(v)),
             .pointer => |ptr| {
                 if (ptr.size != .slice)
                     @compileError("recordOp: an address: " ++ @typeName(T));
@@ -227,15 +227,15 @@ pub const Sim = struct {
                 self.recordValue(v.len);
                 if (ptr.child != u8) {
                     for (v) |item| self.recordValue(item);
-                } else if (ptr.is_const) {
+                } else if (ptr.attrs.@"const") {
                     self.trace.update(v);
                 }
             },
             .@"struct" => |info| {
                 if (info.backing_integer) |Int|
                     return self.recordValue(@as(Int, @bitCast(v)));
-                inline for (info.fields) |field|
-                    self.recordValue(@field(v, field.name));
+                inline for (info.field_names) |name|
+                    self.recordValue(@field(v, name));
             },
             // A slot for the op's result: nothing in it yet.
             .error_union => {},

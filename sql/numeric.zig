@@ -67,7 +67,7 @@ pub const Numeric = struct {
     pub const Special = enum(i2) { neg_inf = -1, nan = 0, inf = 1 };
 
     fn ofSpecial(s: Special) Numeric {
-        return .{ .coef = @intFromEnum(s), .scale = special_scale };
+        return .{ .coef = @backingInt(s), .scale = special_scale };
     }
 
     pub fn fromInt(n: i128) Numeric {
@@ -82,7 +82,7 @@ pub const Numeric = struct {
     pub fn special(self: Numeric) ?Special {
         if (!self.isSpecial()) return null;
 
-        return @enumFromInt(@as(i2, @intCast(self.coef)));
+        return @fromBackingInt(@intCast(@as(i2, @intCast(self.coef))));
     }
 
     pub fn isNaN(self: Numeric) bool {

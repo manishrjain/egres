@@ -153,15 +153,15 @@ pub const Field = enum(u32) {
 pub const logical_schema: LogicalSchema = .{
     .current_version = 1,
     .columns = &.{
-        .{ .column_id = @intFromEnum(Field.table_id), .name = "table_id", .ty = .uint4 },
-        .{ .column_id = @intFromEnum(Field.column_id), .name = "column_id", .ty = .uint4 },
-        .{ .column_id = @intFromEnum(Field.name), .name = "name", .ty = .text },
-        .{ .column_id = @intFromEnum(Field.column_type), .name = "type", .ty = .uint2 },
-        .{ .column_id = @intFromEnum(Field.added_in_version), .name = "added_in_version", .ty = .uint2 },
-        .{ .column_id = @intFromEnum(Field.dropped_in_version), .name = "dropped_in_version", .ty = .uint2 },
-        .{ .column_id = @intFromEnum(Field.pkey_position), .name = "pkey_position", .ty = .uint2 },
-        .{ .column_id = @intFromEnum(Field.type_mod), .name = "type_mod", .ty = .uint4 },
-        .{ .column_id = @intFromEnum(Field.not_null), .name = "not_null", .ty = .bool_ },
+        .{ .column_id = @backingInt(Field.table_id), .name = "table_id", .ty = .uint4 },
+        .{ .column_id = @backingInt(Field.column_id), .name = "column_id", .ty = .uint4 },
+        .{ .column_id = @backingInt(Field.name), .name = "name", .ty = .text },
+        .{ .column_id = @backingInt(Field.column_type), .name = "type", .ty = .uint2 },
+        .{ .column_id = @backingInt(Field.added_in_version), .name = "added_in_version", .ty = .uint2 },
+        .{ .column_id = @backingInt(Field.dropped_in_version), .name = "dropped_in_version", .ty = .uint2 },
+        .{ .column_id = @backingInt(Field.pkey_position), .name = "pkey_position", .ty = .uint2 },
+        .{ .column_id = @backingInt(Field.type_mod), .name = "type_mod", .ty = .uint4 },
+        .{ .column_id = @backingInt(Field.not_null), .name = "not_null", .ty = .bool_ },
     },
 };
 
@@ -188,7 +188,7 @@ pub fn encodeColumn(owner_table_id: u32, column: LogicalColumn) [9]Value {
         .{ .uint4 = owner_table_id },
         .{ .uint4 = column.column_id },
         .{ .text = column.name },
-        .{ .uint2 = @intFromEnum(column.ty) },
+        .{ .uint2 = @backingInt(column.ty) },
         .{ .uint2 = column.added_in_version },
         if (column.dropped_in_version) |d| .{ .uint2 = d } else .null_value,
         if (column.pkey_position) |p| .{ .uint2 = p } else .null_value,
@@ -293,12 +293,12 @@ pub const IndexField = enum(u32) {
 pub const index_logical_schema: LogicalSchema = .{
     .current_version = 1,
     .columns = &.{
-        .{ .column_id = @intFromEnum(IndexField.base_table_id), .name = "base_table_id", .ty = .uint4 },
-        .{ .column_id = @intFromEnum(IndexField.index_table_id), .name = "index_table_id", .ty = .uint4 },
-        .{ .column_id = @intFromEnum(IndexField.column_id), .name = "column_id", .ty = .uint4 },
-        .{ .column_id = @intFromEnum(IndexField.unique), .name = "unique", .ty = .bool_ },
+        .{ .column_id = @backingInt(IndexField.base_table_id), .name = "base_table_id", .ty = .uint4 },
+        .{ .column_id = @backingInt(IndexField.index_table_id), .name = "index_table_id", .ty = .uint4 },
+        .{ .column_id = @backingInt(IndexField.column_id), .name = "column_id", .ty = .uint4 },
+        .{ .column_id = @backingInt(IndexField.unique), .name = "unique", .ty = .bool_ },
         .{
-            .column_id = @intFromEnum(IndexField.valid_ts),
+            .column_id = @backingInt(IndexField.valid_ts),
             .name = "valid_ts",
             .ty = .uint8,
         },

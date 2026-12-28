@@ -35,6 +35,7 @@ const _queue = @import("queue.zig");
 const _fsops = @import("fsops.zig");
 const _stacks = @import("stacks.zig");
 const _context = @import("utils").context;
+const repeat = @import("utils").repeat;
 const _sim = @import("sim.zig");
 const _simdisk = @import("simdisk.zig");
 const _simnet = @import("simnet.zig");
@@ -246,7 +247,7 @@ pub const Worker = struct {
     /// demand, so a push can only fail on allocator OOM (fatal) — there is no
     /// overflow/spill path anymore.
     pub fn scheduleLocal(self: *Worker, f: *Fiber) void {
-        self.ready[@intFromEnum(f.priority)].push(f) catch
+        self.ready[@backingInt(f.priority)].push(f) catch
             @panic("out of memory growing local ready ring");
         // Pushed locally. When normal work piles up (>1 queued) wake one idle
         // lane peer to come steal a share: a peer that already parked won't
@@ -266,7 +267,7 @@ pub const Worker = struct {
         // (`exitThiefAndNotify`) once we dispatch the loot, not here.
         const rt = runtime();
         if (f.priority != .high and rt.steal_enabled and !self.is_thief and
-            self.ready[@intFromEnum(f.priority)].len() >= 2)
+            self.ready[@backingInt(f.priority)].len() >= 2)
         {
             self.wake_stats.notify_tries += 1;
             rt.notifyIdlePeer(self);
@@ -314,13 +315,13 @@ pub const Worker = struct {
     /// on every fourth pick when it is not, so a tenant whose share
     /// refilled still moves on a worker that is never idle.
     fn nextFiber(self: *Worker) ?*Fiber {
-        if (self.ready[@intFromEnum(Priority.high)].pop()) |f| return f;
+        if (self.ready[@backingInt(Priority.high)].pop()) |f| return f;
         self.picks +%= 1;
         if (self.picks % 4 == 0) {
-            if (self.ready[@intFromEnum(Priority.low)].pop()) |f| return f;
+            if (self.ready[@backingInt(Priority.low)].pop()) |f| return f;
         }
-        if (self.ready[@intFromEnum(Priority.normal)].pop()) |f| return f;
-        return self.ready[@intFromEnum(Priority.low)].pop();
+        if (self.ready[@backingInt(Priority.normal)].pop()) |f| return f;
+        return self.ready[@backingInt(Priority.low)].pop();
     }
 
     /// Pre-park recheck of our own rings, BOTH under their locks so a
@@ -374,7 +375,7 @@ pub const Worker = struct {
 
     fn stealRing(self: *Worker, range: LaneRange, prio: Priority) bool {
         const rt = runtime();
-        const sq = &self.ready[@intFromEnum(prio)];
+        const sq = &self.ready[@backingInt(prio)];
         const me = self.laneOffset();
         const r: usize = @intCast(self.nextRand() % range.len);
         var k: usize = 0;
@@ -382,7 +383,7 @@ pub const Worker = struct {
             const off: u8 = @intCast((r + k) % range.len);
             if (off == me) continue;
             const victim = &rt.workers[@as(usize, range.start) + off];
-            const vq = &victim.ready[@intFromEnum(prio)];
+            const vq = &victim.ready[@backingInt(prio)];
 
             // Lock-free pre-check: only a victim with a surplus over us is
             // worth locking (this is `stealInto`'s `size <= dest_sz` guard,
@@ -1325,9 +1326,9 @@ pub const Runtime = struct {
             const id: u8 = @intCast(i);
             try Worker.init(w, id, allocator, io_pool, prngSeed(id, sim));
             w.lane_idx = if (i < raft_count)
-                @intFromEnum(Lane.raft)
+                @backingInt(Lane.raft)
             else
-                @intFromEnum(Lane.default);
+                @backingInt(Lane.default);
             initialized += 1;
         }
         // Seed the process-wide coarse clock so `coarseMs` is valid the
@@ -1417,8 +1418,8 @@ pub const Runtime = struct {
     /// Effective lane index for `lane`: itself when it owns workers, else
     /// `.default` (the never-empty fallback lane).
     fn effectiveLaneIdx(self: *Runtime, lane: Lane) u8 {
-        const idx: u8 = @intFromEnum(lane);
-        if (self.lane_ranges[idx].len == 0) return @intFromEnum(Lane.default);
+        const idx: u8 = @backingInt(lane);
+        if (self.lane_ranges[idx].len == 0) return @backingInt(Lane.default);
         return idx;
     }
 
@@ -1498,7 +1499,7 @@ pub const Runtime = struct {
     /// normal-priority `worker_id`).
     fn injectTo(self: *Runtime, idx: usize, f: *Fiber) void {
         const peer = &self.workers[idx];
-        peer.ready[@intFromEnum(f.priority)].push(f) catch
+        peer.ready[@backingInt(f.priority)].push(f) catch
             @panic("out of memory injecting fiber into a worker ring");
         peer.notifyIfParked();
     }
@@ -1578,7 +1579,7 @@ fn routeReady(rt: *Runtime, f: *Fiber, placed: ?usize) void {
                 // so the cross-thread push is safe), then wake only if `home`
                 // is parked — order matters for the wakeup race (see
                 // `notifyIfParked`).
-                home.ready[@intFromEnum(Priority.high)].push(f) catch
+                home.ready[@backingInt(Priority.high)].push(f) catch
                     @panic("out of memory pushing high-priority fiber to home ring");
                 home.notifyIfParked();
             }
@@ -1904,9 +1905,9 @@ pub inline fn stackUsed() ?usize {
 /// read racily; fine for a coarse gauge.
 pub fn dumpWorkerCpu(writer: *std.Io.Writer) !void {
     const workers = runtime().workers;
-    const hi = @intFromEnum(Priority.high);
-    const nm = @intFromEnum(Priority.normal);
-    const lo = @intFromEnum(Priority.low);
+    const hi = @backingInt(Priority.high);
+    const nm = @backingInt(Priority.normal);
+    const lo = @backingInt(Priority.low);
     var total_ns: u64 = 0;
     var max_ns: u64 = 0;
     var min_ns: u64 = std.math.maxInt(u64);
@@ -1963,7 +1964,7 @@ pub fn dumpWorkerCpu(writer: *std.Io.Writer) !void {
     // passed eight digits inside half an hour and ran into its
     // neighbour, which lost the dump's reader the boundary.
     const col = "{s:>12}";
-    try writer.print("        " ++ col ** 6 ++ "\n", .{
+    try writer.print("        " ++ repeat(col, 6) ++ "\n", .{
         "woke", "skipped", "stole", "parked", "polled", "sliced",
     });
     var total: [6]u64 = @splat(0);
@@ -1974,12 +1975,12 @@ pub fn dumpWorkerCpu(writer: *std.Io.Writer) !void {
             s.stolen,      s.parks,
             s.poll_hits,   s.sliced,
         };
-        try writer.print("  W{d:0>2}   " ++ "{d:>12}" ** 6 ++ "\n", .{
+        try writer.print("  W{d:0>2}   " ++ repeat("{d:>12}", 6) ++ "\n", .{
             w.id, row[0], row[1], row[2], row[3], row[4], row[5],
         });
         for (&total, row) |*t, v| t.* += v;
     }
-    try writer.print("  total " ++ "{d:>12}" ** 6 ++ "\n", .{
+    try writer.print("  total " ++ repeat("{d:>12}", 6) ++ "\n", .{
         total[0], total[1], total[2], total[3], total[4], total[5],
     });
 }

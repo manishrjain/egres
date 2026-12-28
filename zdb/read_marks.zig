@@ -25,7 +25,7 @@ pub const ReadMarks = struct {
     pub const max_lookback_secs: u64 = (num_slots / 2) * std.time.s_per_min;
 
     counts: [num_slots]std.atomic.Value(u32) =
-        [_]std.atomic.Value(u32){.init(0)} ** num_slots,
+        @splat(.init(0)),
 
     /// The minute `ts` is in, counted from the epoch.
     fn minuteOf(ts: u64) u64 {

@@ -531,7 +531,7 @@ pub const Tree = struct {
     /// Levels with a job running on them (`reserveJob`): the candidate
     /// never names one, so two jobs of this tree run at once only on
     /// disjoint levels.
-    busy_levels: _compaction.LevelSet = _compaction.LevelSet.initEmpty(),
+    busy_levels: _compaction.LevelSet = _compaction.LevelSet.empty,
     key_range: KeyRange,
     /// What this tree holds (`buffers.TreeKind`): read off the manifest
     /// record at open, fixed for the tree's life. Picks the SST filter

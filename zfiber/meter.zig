@@ -78,8 +78,8 @@ pub const IoClass = enum(u1) { fg, bg };
 /// The two resources a tenant is metered on.
 pub const Kind = enum { cpu, io };
 
-const classes = @typeInfo(IoClass).@"enum".fields.len;
-const kinds = @typeInfo(Kind).@"enum".fields.len;
+const classes = @typeInfo(IoClass).@"enum".field_names.len;
+const kinds = @typeInfo(Kind).@"enum".field_names.len;
 
 /// One balance: filled by its resource, taken by the policy.
 pub const Bucket = struct {
@@ -167,7 +167,7 @@ pub const Resource = struct {
     }
 
     pub fn bucket(self: *Resource, class: IoClass) *Bucket {
-        return &self.buckets[@intFromEnum(class)];
+        return &self.buckets[@backingInt(class)];
     }
 
     /// Adds what the rate earned since the last refill to the buckets
@@ -225,7 +225,7 @@ pub const Resource = struct {
 
         const cap = self.burst.load(.monotonic);
         var need: i128 = -own;
-        for (self.buckets[0..@intFromEnum(class)]) |*ahead| {
+        for (self.buckets[0..@backingInt(class)]) |*ahead| {
             need += @max(cap - ahead.tokens.load(.monotonic), 0);
         }
         // `need` units at `rate` per second, in whole ms, rounded up.
@@ -471,10 +471,10 @@ pub const Tenant = struct {
     /// where the units came from, not a discount on them.
     fn borrow(self: *Tenant, kind: Kind, debt: i64) bool {
         const set = self.tenants orelse return false;
-        if (!set.slack[@intFromEnum(kind)].tryTake(debt)) return false;
+        if (!set.slack[@backingInt(kind)].tryTake(debt)) return false;
 
         self.resource(kind).bucket(.fg).credit(debt);
-        _ = self.totals.borrowed[@intFromEnum(kind)].fetchAdd(debt, .monotonic);
+        _ = self.totals.borrowed[@backingInt(kind)].fetchAdd(debt, .monotonic);
         return true;
     }
 
@@ -533,7 +533,7 @@ pub const Stats = struct {
 pub var stats: [kinds][classes]Stats = @splat(@splat(.{}));
 
 pub fn statsFor(kind: Kind, class: IoClass) *Stats {
-    return &stats[@intFromEnum(kind)][@intFromEnum(class)];
+    return &stats[@backingInt(kind)][@backingInt(class)];
 }
 
 /// The shared tenant, id 0: the default on every Ctx, and what the
@@ -811,7 +811,7 @@ pub const Tenants = struct {
 /// shared tenant's is the set's, so a test's set has its own window.
 fn settle(t: *Tenant, at: *[kinds]i64, used: *[kinds]i64) void {
     for (std.enums.values(Kind)) |kind| {
-        const k = @intFromEnum(kind);
+        const k = @backingInt(kind);
         const total = t.total(kind).load(.monotonic);
         used[k] += total - at[k];
         at[k] = total;

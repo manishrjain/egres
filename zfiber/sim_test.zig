@@ -27,9 +27,9 @@ fn loadWorker(
     for (fs, 0..) |*f, i| {
         const ring = &w.ready[
             if (i % 2 == 0)
-                @intFromEnum(fiber.Priority.high)
+                @backingInt(fiber.Priority.high)
             else
-                @intFromEnum(fiber.Priority.normal)
+                @backingInt(fiber.Priority.normal)
         ];
         try ring.push(f);
     }

@@ -378,7 +378,7 @@ test "sql.exec: Batch row cap, byte cap, growth only when empty" {
     // first row that does not fit is refused and the capacity is untouched.
     try b.reset(1);
     try testing.expectEqual(@as(usize, 0), b.sel.count());
-    const big = [_]u8{0xAB} ** 1024;
+    const big: [1024]u8 = @splat(0xAB);
     n = 0;
     try testing.expect(!b.full());
     while (try b.append(&tinyItem(&keys[n], &big), .copy, 0)) n += 1;

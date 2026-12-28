@@ -102,13 +102,13 @@ const Pool = struct {
     stopping: bool = false,
 
     fn push(self: *Pool, job: *Job, lane: Lane) void {
-        self.queues[@intFromEnum(lane)].push(job);
+        self.queues[@backingInt(lane)].push(job);
     }
 
     /// The raft lane's first, then the default lane's.
     fn pop(self: *Pool) ?*Job {
-        if (self.queues[@intFromEnum(Lane.raft)].pop()) |j| return j;
-        return self.queues[@intFromEnum(Lane.default)].pop();
+        if (self.queues[@backingInt(Lane.raft)].pop()) |j| return j;
+        return self.queues[@backingInt(Lane.default)].pop();
     }
 };
 

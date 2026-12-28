@@ -22,7 +22,7 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: 0.17.1
 
       # The same key as ci.yml, so the allocator archive is a cache hit.
       - uses: actions/cache@v6

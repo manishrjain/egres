@@ -1020,8 +1020,8 @@ test "levels: compact L1 L2" {
     // dampened by the fullness of the level below, and under the
     // one-byte target that is the ratio of their sizes. Files are 4 KiB
     // multiples, so the padding has to carry L1 past one.
-    const vaa = "vaa" ++ "." ** 3072;
-    const vbb = "vbb" ++ "." ** 3072;
+    const vaa = "vaa" ++ utils.repeat(".", 3072);
+    const vbb = "vbb" ++ utils.repeat(".", 3072);
     const test_tree_id: u64 = 1;
     var ground = Ground.init(alloc, &live, &store);
     defer ground.deinit();

@@ -806,12 +806,12 @@ pub const BinaryFuseFilterWriter = struct {
 
 pub const TreeChangeStruct = struct {
     pub const TABLE_ID: u16 = 46596;
-    op: OpEnum = @enumFromInt(0),
+    op: OpEnum = @fromBackingInt(0),
     namespace_id: u64 = 0,
     tree_id: u64 = 0,
     left_key: []const u8 = &.{},
     right_key: []const u8 = &.{},
-    kind: TreeKindEnum = @enumFromInt(0),
+    kind: TreeKindEnum = @fromBackingInt(0),
     from_table_id: u32 = 0,
     pub fn deinit(self: *TreeChangeStruct, alloc: std.mem.Allocator) void {
         alloc.free(self.left_key);
@@ -876,7 +876,7 @@ pub const TreeChangeReader = struct {
     }
 
     pub fn op(self: Self) OpEnum {
-        return @enumFromInt(self.t.scalar(u8, 2));
+        return @fromBackingInt(self.t.scalar(u8, 2));
     }
 
     pub fn namespaceId(self: Self) u64 {
@@ -896,7 +896,7 @@ pub const TreeChangeReader = struct {
     }
 
     pub fn kind(self: Self) TreeKindEnum {
-        return @enumFromInt(self.t.scalar(u8, 35));
+        return @fromBackingInt(self.t.scalar(u8, 35));
     }
 
     pub fn fromTableId(self: Self) u32 {
@@ -962,7 +962,7 @@ pub const TreeChangeWriter = struct {
     }
 
     pub fn setOp(self: *Self, v: OpEnum) Error!void {
-        return self.w.setScalar(u8, 2, @intFromEnum(v));
+        return self.w.setScalar(u8, 2, @backingInt(v));
     }
 
     pub fn setNamespaceId(self: *Self, v: u64) Error!void {
@@ -982,7 +982,7 @@ pub const TreeChangeWriter = struct {
     }
 
     pub fn setKind(self: *Self, v: TreeKindEnum) Error!void {
-        return self.w.setScalar(u8, 35, @intFromEnum(v));
+        return self.w.setScalar(u8, 35, @backingInt(v));
     }
 
     pub fn setFromTableId(self: *Self, v: u32) Error!void {
@@ -1020,7 +1020,7 @@ pub const TreeChangeWriter = struct {
 
 pub const SSTableChangeStruct = struct {
     pub const TABLE_ID: u16 = 46597;
-    op: OpEnum = @enumFromInt(0),
+    op: OpEnum = @fromBackingInt(0),
     level: u32 = 0,
     sst_id: u64 = 0,
     tree_id: u64 = 0,
@@ -1097,7 +1097,7 @@ pub const SSTableChangeReader = struct {
     }
 
     pub fn op(self: Self) OpEnum {
-        return @enumFromInt(self.t.scalar(u8, 2));
+        return @fromBackingInt(self.t.scalar(u8, 2));
     }
 
     pub fn level(self: Self) u32 {
@@ -1199,7 +1199,7 @@ pub const SSTableChangeWriter = struct {
     }
 
     pub fn setOp(self: *Self, v: OpEnum) Error!void {
-        return self.w.setScalar(u8, 2, @intFromEnum(v));
+        return self.w.setScalar(u8, 2, @backingInt(v));
     }
 
     pub fn setLevel(self: *Self, v: u32) Error!void {
@@ -1274,7 +1274,7 @@ pub const ManifestChangeStruct = struct {
     pub const TABLE_ID: u16 = 46598;
     tree_changes: []TreeChangeStruct = &.{},
     sstable_changes: []SSTableChangeStruct = &.{},
-    cmd: CommandEnum = @enumFromInt(0),
+    cmd: CommandEnum = @fromBackingInt(0),
     memtable_id: u64 = 0,
     namespaces: []NamespaceStruct = &.{},
     next_ns_id: u64 = 0,
@@ -1431,7 +1431,7 @@ pub const ManifestChangeReader = struct {
     }
 
     pub fn cmd(self: Self) CommandEnum {
-        return @enumFromInt(self.t.scalar(u8, 18));
+        return @fromBackingInt(self.t.scalar(u8, 18));
     }
 
     pub fn memtableId(self: Self) u64 {
@@ -1630,7 +1630,7 @@ pub const ManifestChangeWriter = struct {
     }
 
     pub fn setCmd(self: *Self, v: CommandEnum) Error!void {
-        return self.w.setScalar(u8, 18, @intFromEnum(v));
+        return self.w.setScalar(u8, 18, @backingInt(v));
     }
 
     pub fn setMemtableId(self: *Self, v: u64) Error!void {
@@ -2345,7 +2345,7 @@ pub const RoaringDeltaWriter = struct {
 
 pub const TableChangeStruct = struct {
     pub const TABLE_ID: u16 = 46603;
-    op: OpEnum = @enumFromInt(0),
+    op: OpEnum = @fromBackingInt(0),
     namespace_id: u64 = 0,
     table_id: u32 = 0,
     name: []const u8 = &.{},
@@ -2404,7 +2404,7 @@ pub const TableChangeReader = struct {
     }
 
     pub fn op(self: Self) OpEnum {
-        return @enumFromInt(self.t.scalar(u8, 2));
+        return @fromBackingInt(self.t.scalar(u8, 2));
     }
 
     pub fn namespaceId(self: Self) u64 {
@@ -2471,7 +2471,7 @@ pub const TableChangeWriter = struct {
     }
 
     pub fn setOp(self: *Self, v: OpEnum) Error!void {
-        return self.w.setScalar(u8, 2, @intFromEnum(v));
+        return self.w.setScalar(u8, 2, @backingInt(v));
     }
 
     pub fn setNamespaceId(self: *Self, v: u64) Error!void {

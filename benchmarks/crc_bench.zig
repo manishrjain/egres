@@ -3,7 +3,7 @@
 
 // Hash throughput benchmarks. Three implementations are compared:
 //
-//   1. `std.hash.crc.Crc32Iscsi.hash` — table-based software CRC.
+//   1. `std.hash.crc.@"CRC-32/ISCSI".hash` — table-based software CRC.
 //   2. `crc32cHw` (this file)         — inline SSE4.2 `crc32q` for 8-byte
 //                                       chunks + std software CRC for the
 //                                       0–7 byte tail. Bit-compatible with
@@ -49,7 +49,7 @@ fn crc32cHw(payload: String) u32 {
         const v = std.mem.readInt(u64, payload[i..][0..8], .little);
         crc = crc32qStep(crc, v);
     }
-    var sw = std.hash.crc.Crc32Iscsi{ .crc = @truncate(crc) };
+    var sw = std.hash.crc.@"CRC-32/ISCSI"{ .crc = @truncate(crc) };
     sw.update(payload[i..]);
     return sw.final();
 }
@@ -76,7 +76,7 @@ fn benchSw(b: *Bench, size: usize) !void {
     var i: u64 = 0;
     while (i < b.n) : (i += 1) {
         buf[0] = @truncate(i);
-        sink ^= std.hash.crc.Crc32Iscsi.hash(buf);
+        sink ^= std.hash.crc.@"CRC-32/ISCSI".hash(buf);
         b.addBytes(buf.len);
     }
     std.mem.doNotOptimizeAway(sink);

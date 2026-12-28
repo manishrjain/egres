@@ -1417,7 +1417,7 @@ test "sql.parse: Params bind $n text and binary values to a column" {
             &.{ 0, 0, 0, 42 }, &.{1}, &minus_two, &f8_bytes, "hi", &.{ 0, 42 },
             &big,              "12",
         },
-        .wirefmts = &([_]pgwire.WireFormat{.binary} ** 8),
+        .wirefmts = &@as([8]pgwire.WireFormat, @splat(.binary)),
         .oids = &.{
             oid.int4, oid.bool_,   oid.int8, oid.float8, oid.text, oid.int2,
             oid.int8, oid.varchar,

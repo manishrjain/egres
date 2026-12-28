@@ -30,7 +30,7 @@ fn body(acc: *u64) void {
 
 test "stack: large frames grow correctly across migration + concurrent faults" {
     const N = 64;
-    var accs = [_]u64{0} ** N;
+    var accs: [N]u64 = @splat(0);
     var g: fiber.Group(void) = .init(std.testing.allocator);
     defer g.deinit();
     try g.ensureTotalCapacity(N);

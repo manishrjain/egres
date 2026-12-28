@@ -83,13 +83,13 @@ test "l0MergeRun: the run stops once it holds twice the L0 file size" {
     const opts: Config = .{ .l0_merge_min_tables = 4 };
     // Eight 20 MiB tables: the seventh brings the run to 140 MiB, past
     // 128 MiB, and ends it; the eighth waits for the next merge.
-    const bulk = tablesOf(&(.{20 * mib} ** 8));
+    const bulk = tablesOf(&@as([8]u64, @splat(20 * mib)));
     const run = l0MergeRun(opts, &bulk) orelse return error.TestExpectedRun;
     try expectIds(run, &.{ 100, 101, 102, 103, 104, 105, 106 });
 
     // Six 30 MiB tables: the fifth brings the run to 150 MiB and ends
     // it. A run is picked the same whether or not L0 is due a push.
-    const six = tablesOf(&(.{30 * mib} ** 6));
+    const six = tablesOf(&@as([6]u64, @splat(30 * mib)));
     const five = l0MergeRun(opts, &six) orelse return error.TestExpectedRun;
     try expectIds(five, &.{ 100, 101, 102, 103, 104 });
 }

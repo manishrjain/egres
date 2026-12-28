@@ -143,7 +143,7 @@ pub const StatsBuilder = struct {
     /// and the heaviest keys.
     posting_card: i64 = 0,
     egid_span: u64 = 0,
-    fan_out: [16]u32 = .{0} ** 16,
+    fan_out: [16]u32 = @splat(0),
     key_card_hist: _sketch.Histogram,
     heavy: std.ArrayList(_sketch.Point) = .empty,
     /// Where `finish` serializes the sketch; `index.key_hll` points in.
@@ -190,7 +190,7 @@ pub const StatsBuilder = struct {
         self.out = .{};
         self.posting_card = 0;
         self.egid_span = 0;
-        self.fan_out = .{0} ** 16;
+        self.fan_out = @splat(0);
         // A bitmap cannot be emptied in place; the next tombstone
         // makes a new one.
         if (self.tombstoned_bm) |*bm| bm.deinit();
@@ -557,7 +557,7 @@ const IndexMerge = struct {
     hll: _sketch.Hll,
     posting_card: i64 = 0,
     egid_span: u64 = 0,
-    fan_out: [16]u32 = .{0} ** 16,
+    fan_out: [16]u32 = @splat(0),
     key_hists: std.ArrayList([]const _sketch.Point) = .empty,
     card_hists: std.ArrayList([]const _sketch.Point) = .empty,
     heavy: std.ArrayList([]const _sketch.Point) = .empty,

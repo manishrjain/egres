@@ -1240,7 +1240,7 @@ pub const AdminServer = struct {
         }
         try writeLimiter(w, "global", vfs.g().bw);
         try w.print("vfs grants (all devices):\n", .{});
-        for (&fiber.meter.stats[@intFromEnum(fiber.Kind.io)], 0..) |*wt, i| {
+        for (&fiber.meter.stats[@backingInt(fiber.Kind.io)], 0..) |*wt, i| {
             const grants = wt.grants.load(.monotonic);
             const wait_ms = wt.wait_ms.load(.monotonic);
             try w.print("  {s}: grants={d} wait_ms={d} mean_wait_us={d}\n", .{
@@ -1288,7 +1288,7 @@ pub const AdminServer = struct {
             "vfs_bandwidth_wait_us_total",
         };
         for (names) |n| try w.print("# TYPE {s} counter\n", .{n});
-        for (&fiber.meter.stats[@intFromEnum(fiber.Kind.io)], 0..) |*wt, i| {
+        for (&fiber.meter.stats[@backingInt(fiber.Kind.io)], 0..) |*wt, i| {
             const vals = [_]u64{
                 wt.grants.load(.monotonic),
                 wt.wait_ms.load(.monotonic) * 1000,
@@ -1436,7 +1436,7 @@ pub const AdminServer = struct {
         // The balances by class, negative in debt: cpu in ms of a core,
         // io in pages.
         for (class_names, 0..) |cls, i| {
-            const class: fiber.IoClass = @enumFromInt(i);
+            const class: fiber.IoClass = @fromBackingInt(@intCast(i));
             try w.print("egres_tenant_cpu_balance_ms{{tenant=\"{s}\"," ++
                 "class=\"{s}\"}} {d}\n", .{ id, cls, t.cpuBalanceMs(class) });
             try w.print("egres_tenant_io_balance_pages{{tenant=\"{s}\"," ++
@@ -1536,8 +1536,8 @@ pub const AdminServer = struct {
         }
         try w.print("{s}:\n", .{galloc.kind});
         const snap = galloc.snapshot();
-        inline for (std.meta.fields(@TypeOf(snap))) |f| {
-            if (@field(snap, f.name)) |v| try memLine(w, f.name, v, "");
+        inline for (@typeInfo(@TypeOf(snap)).@"struct".field_names) |name| {
+            if (@field(snap, name)) |v| try memLine(w, name, v, "");
         }
         // Clients read to the blank line.
         try w.writeByte('\n');

@@ -234,7 +234,7 @@ const LinuxTimer = struct {
         const clk: c_int = @bitCast((@as(u32, @bitCast(~tid)) << 3) | 4);
         var ev: sigevent = .{
             .value = 0,
-            .signo = @intFromEnum(std.posix.SIG.PROF),
+            .signo = @backingInt(std.posix.SIG.PROF),
             .notify = SIGEV_THREAD_ID,
             .tid = tid,
         };

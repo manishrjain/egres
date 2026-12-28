@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 const std = @import("std");
+const Translator = @import("translate_c").Translator;
 
 /// Central registry of every singleton module in this build. Constructed
 /// once in `makeModules` and threaded into every `addX` function. The
@@ -65,6 +66,11 @@ const AllocatorDep = struct {
 const AllocatorBackend = enum { mimalloc, jemalloc };
 
 pub fn build(b: *std.Build) void {
+    // The graph below is read off the tree, test files, schemas and C
+    // sources, and writes .test_root.zig. Zig's configure cache sees
+    // none of that, so every `zig build` configures afresh.
+    b.graph.poisonCache();
+
     const target = b.standardTargetOptions(.{});
     // `-Drelease` is a shortcut for `-Doptimize=ReleaseFast`. Tests + the
     // default build still go through `standardOptimizeOption` (i.e. Debug
@@ -80,8 +86,8 @@ pub fn build(b: *std.Build) void {
         "allocator",
         "Allocator backing the process gpa (default: jemalloc)",
     ) orelse .jemalloc;
-    const optimize: std.builtin.OptimizeMode = if (release_mode)
-        .ReleaseFast
+    const optimize: std.lang.Optimize = if (release_mode)
+        .fast
     else
         b.standardOptimizeOption(.{});
     // The release tag, baked in by the release workflow: what the SQL
@@ -197,7 +203,7 @@ pub fn build(b: *std.Build) void {
 fn makeModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     root_source_file: []const u8,
 ) *std.Build.Module {
     return b.createModule(.{
@@ -207,10 +213,52 @@ fn makeModule(
     });
 }
 
+/// Gives `mod` Zig bindings for C headers as its import `name`: what
+/// `@cImport` did until Zig 0.17 moved C translation into a package.
+/// `stub` is the C that names the headers, `include_dirs` where they
+/// are found.
+fn addCHeaders(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    mod: *std.Build.Module,
+    name: []const u8,
+    stub: []const u8,
+    include_dirs: []const []const u8,
+) void {
+    const translator: Translator = .init(b.dependency("translate_c", .{}), .{
+        .name = name,
+        .c_source_file = b.addWriteFiles().add(
+            b.fmt("{s}.h", .{name}),
+            stub,
+        ),
+        .target = target,
+        .optimize = optimize,
+    });
+    for (include_dirs) |dir| translator.addIncludePath(b.path(dir));
+    mod.addImport(name, translator.mod);
+}
+
+/// u/compress.zig calls lz4 and zstd through these bindings; every
+/// utils module needs them.
+fn addCompressHeaders(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    utils: *std.Build.Module,
+) void {
+    addCHeaders(b, target, optimize, utils, "compress_c",
+        \\#include "zstd.h"
+        \\#include "lz4.h"
+        \\#include "u/compress_shim.h"
+        \\
+    , &.{ ".", "third_party/lz4/lib", "third_party/zstd/lib" });
+}
+
 fn makeModules(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) Modules {
     // External deps — fetched once, shared across every consumer. b.dependency
     // memoizes per (name, args), so even repeated calls would resolve to the
@@ -229,12 +277,7 @@ fn makeModules(
     // Infra. Only `fiber` imports zio now (for its coroutine engine,
     // `zio.coro`); every other module is zio-free post-migration.
     const utils = makeModule(b, target, optimize, "u/utils.zig");
-    // utils/compress.zig does @cImport for lz4/zstd. Bake the include paths
-    // onto the module so every consumer gets them automatically — no more
-    // "remember to call addIncludePath" footgun across multiple addX functions.
-    utils.addIncludePath(b.path("."));
-    utils.addIncludePath(b.path("third_party/lz4/lib"));
-    utils.addIncludePath(b.path("third_party/zstd/lib"));
+    addCompressHeaders(b, target, optimize, utils);
     // The coarse clock keeps its gap histogram as a metric.
     utils.addImport("metrics", metrics);
 
@@ -303,17 +346,24 @@ fn makeModules(
     const pgwire = makeModule(b, target, optimize, "pgwire.zig");
     pgwire.addImport("zfiber", fiber);
     pgwire.addImport("utils", utils);
-    // pgwire.parser @cImports pg_query.h, libpg_query's internal header
-    // (the raw parse entry) and Postgres's node headers, so it reads
-    // the parse tree in place. The paths live on the module; the C
-    // archive itself is linked per-executable via addLibpgQuerySources.
-    pgwire.addIncludePath(b.path("third_party/libpg_query"));
-    pgwire.addIncludePath(b.path("third_party/libpg_query/src"));
-    pgwire.addIncludePath(b.path("third_party/libpg_query/vendor"));
-    pgwire.addIncludePath(b.path("third_party/libpg_query/src/include"));
-    pgwire.addIncludePath(
-        b.path("third_party/libpg_query/src/postgres/include"),
-    );
+    // pgwire.parser reads the parse tree in place, so it binds
+    // pg_query.h, libpg_query's internal header (the raw parse entry)
+    // and Postgres's node headers. The C archive itself is linked
+    // per-executable via addLibpgQuerySources. `__thread` on extern
+    // globals does not translate; nothing reads them through this.
+    addCHeaders(b, target, optimize, pgwire, "pg_query_c",
+        \\#define __thread
+        \\#include "pg_query.h"
+        \\#include "pg_query_internal.h"
+        \\#include "nodes/parsenodes.h"
+        \\
+    , &.{
+        "third_party/libpg_query",
+        "third_party/libpg_query/src",
+        "third_party/libpg_query/vendor",
+        "third_party/libpg_query/src/include",
+        "third_party/libpg_query/src/postgres/include",
+    });
 
     // The engine: zdb (storage) + raft (consensus) fused behind one API.
     // Front-ends (egres exe, the sql store) sit on top; it never imports sql.
@@ -331,9 +381,18 @@ fn makeModules(
     // engine never imports sql. sql also references zdb key types directly
     // (Key/KeyRange/Item) to build catalog + data scans against the forest.
     const sql = makeModule(b, target, optimize, "sql.zig");
-    // sql/unicode.zig @cImports Postgres's case-mapping header, which
-    // reaches into libpg_query's copy of the Postgres headers.
-    addPgUnicodeIncludePaths(b, sql);
+    // sql/unicode.zig binds Postgres's case-mapping header, which
+    // reaches into libpg_query's copy of the Postgres headers and
+    // assumes postgres.h is already in scope.
+    addCHeaders(b, target, optimize, sql, "pg_unicode_c",
+        \\#define __thread
+        \\#include "postgres.h"
+        \\#include "common/unicode_case.h"
+        \\
+    , &.{
+        "third_party/pg_unicode",
+        "third_party/libpg_query/src/postgres/include",
+    });
     sql.addImport("pgwire", pgwire);
     sql.addImport("engine", engine);
     sql.addImport("zdb", zdb);
@@ -382,7 +441,7 @@ fn generatedPathForSchema(b: *std.Build, schema_path: []const u8) []const u8 {
 
 fn addZbufGenRun(
     b: *std.Build,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     buffers_path: []const u8,
     out_path: []const u8,
     exe_name: []const u8,
@@ -405,7 +464,7 @@ fn addZbufGenRun(
     run_gen.addArg(out_path);
 
     const fmt_gen = b.addFmt(.{
-        .paths = &.{out_path},
+        .paths = b.pathList(&.{out_path}),
     });
     fmt_gen.step.dependOn(&run_gen.step);
     return &fmt_gen.step;
@@ -413,7 +472,7 @@ fn addZbufGenRun(
 
 fn addRegenAllBuffers(
     b: *std.Build,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) *std.Build.Step {
     const step = b.step("buffers", "Regenerate all discovered */buffers.gen.zig files");
     const schema_paths = collectBufferSchemas(b);
@@ -543,7 +602,7 @@ fn collectTestFiles(b: *std.Build) [][]const u8 {
 fn addAllTests(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     mods: Modules,
     regen_buffers_step: *std.Build.Step,
     galloc: *std.Build.Module,
@@ -618,7 +677,6 @@ fn addAllTests(
         .root_module = check_mod,
         .test_runner = .{ .path = b.path("u/test_runner.zig"), .mode = .simple },
     });
-    addCheckIncludePaths(b, check_tests);
     check_step.dependOn(&check_tests.step);
 
     // ZLS discovery only — nothing here is meant to be built. ZLS's build
@@ -635,13 +693,12 @@ fn addAllTests(
         m.addImport("galloc", galloc);
         m.link_libc = true;
         const t = b.addTest(.{ .name = stepSafeName(b, "zls-root-", path), .root_module = m });
-        addCheckIncludePaths(b, t);
         roots_step.dependOn(&t.step);
     }
 
     // Name the binary by optimize mode so the Debug and ReleaseFast test
-    // binaries install SIDE BY SIDE (zig-out/bin/test-Debug vs
-    // zig-out/bin/test-ReleaseFast) instead of clobbering each other — handy
+    // binaries install SIDE BY SIDE (zig-out/bin/test-debug vs
+    // zig-out/bin/test-fast) instead of clobbering each other — handy
     // for the compile-once / run-the-binary-many-times loop used to hunt
     // intermittent races.
     const test_bin_name = b.fmt("test-{s}", .{@tagName(optimize)});
@@ -664,7 +721,7 @@ fn addAllTests(
 
     const run = b.addRunArtifact(all_tests);
     run.step.dependOn(regen_buffers_step);
-    if (b.args) |args| run.addArgs(args);
+    run.addPassthruArgs();
 
     // `zig build test` builds + installs the binary, THEN runs it.
     const test_step = b.step("test", "Run every test in one binary (auto-discovered)");
@@ -687,7 +744,7 @@ fn addAllTests(
     const bench_root_mod = b.createModule(.{
         .root_source_file = b.path(root_path),
         .target = target,
-        .optimize = .ReleaseFast,
+        .optimize = .fast,
     });
     addImports(bench_root_mod, mods, test_imports);
     bench_root_mod.addImport("galloc", galloc);
@@ -707,7 +764,7 @@ fn addAllTests(
     const run_bench = b.addRunArtifact(all_bench);
     run_bench.step.dependOn(regen_buffers_step);
     run_bench.addArg("--only-bench");
-    if (b.args) |args| run_bench.addArgs(args);
+    run_bench.addPassthruArgs();
 
     const bench_step = b.step("bench", "Run BENCH:-prefixed benchmarks (always built ReleaseFast)");
     bench_step.dependOn(&run_bench.step);
@@ -716,14 +773,16 @@ fn addAllTests(
 
 fn addZbufCli(
     b: *std.Build,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) void {
-    // Zbuf CLI: zig build zbuf -- path/to/buffers.zig
-    // Defaults to zbuf/buffers.zig (the test/example schema) if no args.
-    const buffers_path = if (b.args) |args| blk: {
-        if (args.len > 0) break :blk args[0];
-        break :blk "zbuf/buffers.zig";
-    } else "zbuf/buffers.zig";
+    // Zbuf CLI: zig build zbuf -Dschema=path/to/buffers.zig
+    // An option and not an argument after `--`: those reach the steps
+    // that run, never the configuration that names the output file.
+    const buffers_path = b.option(
+        []const u8,
+        "schema",
+        "Schema for `zig build zbuf` (zbuf/buffers.zig, the example)",
+    ) orelse "zbuf/buffers.zig";
 
     const out_path = generatedPathForSchema(b, buffers_path);
     const run_gen_step = addZbufGenRun(
@@ -745,7 +804,7 @@ fn addZbufCli(
 fn addEgres(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     mods: Modules,
     regen_buffers_step: *std.Build.Step,
     galloc: *std.Build.Module,
@@ -779,7 +838,6 @@ fn addEgres(
         .name = "check-egres",
         .root_module = makeModule(b, target, optimize, "egres/main.zig"),
     });
-    addCheckIncludePaths(b, check_exe);
     addImports(check_exe.root_module, mods, .{
         "raft",   "zdb",    "zfiber", "metrics", "flags", "utils",
         "pgwire", "engine", "sql",
@@ -791,7 +849,7 @@ fn addEgres(
 fn addZdbBench(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     mods: Modules,
 ) void {
     const exe = b.addExecutable(.{
@@ -822,10 +880,10 @@ fn addZdbBench(
 fn addZioBench(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    _: std.builtin.OptimizeMode, // ignored — always ReleaseFast (see above)
+    _: std.lang.Optimize, // ignored — always ReleaseFast (see above)
     _: Modules, // ignored — deps rebuilt at ReleaseFast below
 ) void {
-    const opt: std.builtin.OptimizeMode = .ReleaseFast;
+    const opt: std.lang.Optimize = .fast;
 
     const zio = b.dependency("zio", .{ .target = target, .optimize = opt }).module("zio");
     const xev = b.dependency("xev", .{ .target = target, .optimize = opt }).module("xev");
@@ -833,12 +891,9 @@ fn addZioBench(
     fiber.addImport("zio", zio);
     fiber.addImport("xev", xev);
     // zfiber reads the process context and drives the coarse clock in
-    // utils; a ReleaseFast utils to match (its C includes are unused
-    // here, but the module declares them).
+    // utils; a ReleaseFast utils to match.
     const utils = makeModule(b, target, opt, "u/utils.zig");
-    utils.addIncludePath(b.path("."));
-    utils.addIncludePath(b.path("third_party/lz4/lib"));
-    utils.addIncludePath(b.path("third_party/zstd/lib"));
+    addCompressHeaders(b, target, opt, utils);
     const metrics = b.dependency("metrics", .{
         .target = target,
         .optimize = opt,
@@ -866,7 +921,7 @@ fn addZioBench(
 fn addStress(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     mods: Modules,
 ) void {
     const exe = b.addExecutable(.{
@@ -882,7 +937,7 @@ fn addStress(
 fn addSstVerify(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     mods: Modules,
 ) void {
     const exe = b.addExecutable(.{
@@ -903,24 +958,9 @@ fn addSstVerify(
 /// only the JSON output path: protobuf encode/decode, the deparser,
 /// and the standalone `pg_query_scan` are dropped — see
 /// pgwire/README.md for what was excised and why.
-/// The include paths addLibpgQuerySources and addVendoredCompressionSources put
-/// on a compile, minus the C sources: enough for every @cImport to resolve in a
-/// type-check-only build (`zig build check`) without compiling a line of C.
-fn addCheckIncludePaths(b: *std.Build, compile: *std.Build.Step.Compile) void {
-    const m = compile.root_module;
-    m.link_libc = true;
-    m.addIncludePath(b.path("."));
-    m.addIncludePath(b.path("third_party/lz4/lib"));
-    m.addIncludePath(b.path("third_party/zstd/lib"));
-    m.addIncludePath(b.path("third_party/libpg_query"));
-    m.addIncludePath(b.path("third_party/libpg_query/vendor"));
-    m.addIncludePath(b.path("third_party/libpg_query/src/include"));
-    m.addIncludePath(b.path("third_party/libpg_query/src/postgres/include"));
-    m.addIncludePath(b.path("third_party/pg_unicode"));
-}
-
-/// What sql/unicode.zig's @cImport and third_party/pg_unicode's C need:
-/// the pg_unicode headers and the Postgres headers they include.
+///
+/// What third_party/pg_unicode's C needs: its own headers and the
+/// Postgres headers they include.
 fn addPgUnicodeIncludePaths(b: *std.Build, m: *std.Build.Module) void {
     m.addIncludePath(b.path("third_party/pg_unicode"));
     m.addIncludePath(b.path("third_party/libpg_query/src/postgres/include"));

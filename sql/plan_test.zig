@@ -99,6 +99,12 @@ const Fixture = struct {
             .valid_ts = built_ts,
             .column = &columns[3],
         };
+        // Before `arena` is copied into the fixture: a block the arena
+        // takes after that is one the copy never frees.
+        const logical_columns = try a.dupe(
+            sql.schema.LogicalColumn,
+            &logical,
+        );
         return .{ .arena = arena, .tbl = .{
             .name = "t",
             .key = .{ .namespace = 1, .table_id = 7 },
@@ -107,7 +113,7 @@ const Fixture = struct {
             .ps = ps,
             .version = 1,
             .logical = .{
-                .columns = try a.dupe(sql.schema.LogicalColumn, &logical),
+                .columns = logical_columns,
                 .current_version = 1,
             },
             .arena = std.heap.ArenaAllocator.init(testing.allocator),

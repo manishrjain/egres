@@ -12,7 +12,7 @@ every key; what differs from a run against PostgreSQL is in
 
 ## Requirements
 
-- Zig 0.16.0 and Egres's build dependencies.
+- Zig 0.17.1 and Egres's build dependencies.
 - Java (tested with OpenJDK 25) and [Leiningen](https://leiningen.org/).
 - Graphviz (`dot`), which Elle uses to render dependency graphs.
 - Three free local TCP ports: SQL at 13210, Raft at 13211, admin at

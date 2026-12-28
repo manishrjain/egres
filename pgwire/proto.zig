@@ -388,14 +388,14 @@ pub const DescribeMsg = struct {
 pub fn parseDescribe(body: String) DecodeError!DescribeMsg {
     var r = std.Io.Reader.fixed(body);
     const kind = try r.takeByte();
-    if (kind != @intFromEnum(DescribeKind.statement) and
-        kind != @intFromEnum(DescribeKind.portal))
+    if (kind != @backingInt(DescribeKind.statement) and
+        kind != @backingInt(DescribeKind.portal))
     {
         return error.UnexpectedCode;
     }
     const name = try readCString(&r);
     return .{
-        .kind = @enumFromInt(kind),
+        .kind = @fromBackingInt(@intCast(kind)),
         .name = name,
     };
 }
@@ -427,7 +427,7 @@ pub const parseClose = parseDescribe;
 /// Write `[tag][length=4+body.len][body]` to `out`. The length field
 /// includes itself but not the tag, per protocol.
 pub fn writeFrame(out: *std.Io.Writer, tag: BackendTag, body: String) std.Io.Writer.Error!void {
-    try out.writeByte(@intFromEnum(tag));
+    try out.writeByte(@backingInt(tag));
     try out.writeInt(u32, @intCast(4 + body.len), .big);
     try out.writeAll(body);
 }
@@ -435,7 +435,7 @@ pub fn writeFrame(out: *std.Io.Writer, tag: BackendTag, body: String) std.Io.Wri
 /// `[tag][length=4]` — empty-bodied frames (ParseComplete, BindComplete,
 /// CloseComplete, NoData, PortalSuspended).
 pub fn writeFrameEmpty(out: *std.Io.Writer, tag: BackendTag) std.Io.Writer.Error!void {
-    try out.writeByte(@intFromEnum(tag));
+    try out.writeByte(@backingInt(tag));
     try out.writeInt(u32, 4, .big);
 }
 
@@ -461,9 +461,9 @@ fn resetScratch(scratch: *std.Io.Writer.Allocating) void {
 /// because it's currently the only authentication response we send.
 /// TODO: support real auth methods (md5, scram-sha-256).
 pub fn encodeAuthenticationOk(out: *std.Io.Writer) std.Io.Writer.Error!void {
-    try out.writeByte(@intFromEnum(BackendTag.authentication));
+    try out.writeByte(@backingInt(BackendTag.authentication));
     try out.writeInt(u32, 8, .big); // length: 4 (self) + 4 (auth code)
-    try out.writeInt(u32, @intFromEnum(AuthRequest.ok), .big);
+    try out.writeInt(u32, @backingInt(AuthRequest.ok), .big);
 }
 
 /// ParameterStatus body (tag 'S'): two C strings (name, value).
@@ -492,7 +492,7 @@ pub fn encodeBackendKeyData(
     pid: u32,
     secret: u32,
 ) std.Io.Writer.Error!void {
-    try out.writeByte(@intFromEnum(BackendTag.backend_key_data));
+    try out.writeByte(@backingInt(BackendTag.backend_key_data));
     try out.writeInt(u32, 12, .big); // 4 (self) + 4 (pid) + 4 (secret)
     try out.writeInt(u32, pid, .big);
     try out.writeInt(u32, secret, .big);
@@ -503,9 +503,9 @@ pub fn encodeReadyForQuery(
     out: *std.Io.Writer,
     status: _types.TxStatus,
 ) std.Io.Writer.Error!void {
-    try out.writeByte(@intFromEnum(BackendTag.ready_for_query));
+    try out.writeByte(@backingInt(BackendTag.ready_for_query));
     try out.writeInt(u32, 5, .big); // 4 (self) + 1 (status byte)
-    try out.writeByte(@intFromEnum(status));
+    try out.writeByte(@backingInt(status));
 }
 
 /// RowDescription body (tag 'T'): int16(field_count) + per-field
@@ -525,7 +525,7 @@ pub fn encodeRowDescription(
         try w.writeInt(u32, f.type_oid, .big);
         try w.writeInt(i16, f.type_size, .big);
         try w.writeInt(i32, f.type_modifier, .big);
-        try w.writeInt(i16, @intFromEnum(f.wirefmt), .big);
+        try w.writeInt(i16, @backingInt(f.wirefmt), .big);
     }
 }
 

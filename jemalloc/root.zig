@@ -105,7 +105,7 @@ pub fn allocator() Allocator {
 
 fn flags(alignment: Alignment) c_int {
     // MALLOCX_LG_ALIGN is a base-two logarithm, like Alignment's tag.
-    return @intCast(@intFromEnum(alignment));
+    return @intCast(@backingInt(alignment));
 }
 
 fn alloc(
@@ -263,10 +263,11 @@ const all_arenas = 4096;
 /// thread has allocated from yet: it has no stats.
 fn dirtyPages(arena: usize) ?u64 {
     var name: [40]u8 = undefined;
-    return readStat(std.fmt.bufPrintZ(
+    return readStat(std.mem.printSentinel(
         &name,
         "stats.arenas.{d}.pdirty",
         .{arena},
+        0,
     ) catch unreachable);
 }
 
@@ -373,10 +374,11 @@ fn fullest(arenas: usize) ?Kept {
 /// Returns every freed page `arena` keeps to the kernel.
 fn purge(arena: usize) ReclaimError!void {
     var name: [40]u8 = undefined;
-    const ctl = std.fmt.bufPrintZ(
+    const ctl = std.mem.printSentinel(
         &name,
         "arena.{d}.purge",
         .{arena},
+        0,
     ) catch unreachable;
     if (mallctl(ctl, null, null, null, 0) != 0)
         return error.ReclaimFailed;

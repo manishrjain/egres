@@ -12,14 +12,8 @@ const std = @import("std");
 const utils = @import("utils");
 const String = utils.String;
 
-const c = @cImport({
-    // `__thread` on extern globals does not translate; nothing here
-    // reads them.
-    @cDefine("__thread", "");
-    // pg_wchar.h assumes Postgres's own types are already in scope.
-    @cInclude("postgres.h");
-    @cInclude("common/unicode_case.h");
-});
+/// Postgres's case-mapping header, translated by the build.
+const c = @import("pg_unicode_c");
 
 pub const Error = error{ InvalidUtf8, OutOfMemory };
 

@@ -123,7 +123,7 @@ test "histogram: equi-depth boundaries from one pass, by key and by rows" {
     // Keys longer than the cut are cut; the order survives.
     var long = Histogram.init(alloc);
     defer long.deinit();
-    const key = "k" ** 40;
+    const key = @import("utils").repeat("k", 40);
     try long.add(key, 1);
     try long.finish(key);
     const cut_len = long.points.items[0].key.len;

@@ -35,11 +35,11 @@ const enums: []const schema.Named = collectEnums();
 fn collectEnums() []const schema.Named {
     comptime {
         var out: []const schema.Named = &.{};
-        for (@typeInfo(defs).@"struct".decls) |d| {
-            const v = @field(defs, d.name);
+        for (@typeInfo(defs).@"struct".decl_names) |decl_name| {
+            const v = @field(defs, decl_name);
             if (@TypeOf(v) != schema.Type) continue;
             if (v.kind != .enum_) continue;
-            out = out ++ &[_]schema.Named{.{ .name = d.name, .ty = v }};
+            out = out ++ &[_]schema.Named{.{ .name = decl_name, .ty = v }};
         }
         return out;
     }
@@ -88,9 +88,9 @@ fn isIdent(c: u8) bool {
 }
 
 fn writeArg(w: anytype, name: []const u8, args: anytype) !void {
-    inline for (@typeInfo(@TypeOf(args)).@"struct".fields) |f| {
-        if (std.mem.eql(u8, f.name, name)) {
-            const v = @field(args, f.name);
+    inline for (@typeInfo(@TypeOf(args)).@"struct".field_names) |arg_name| {
+        if (std.mem.eql(u8, arg_name, name)) {
+            const v = @field(args, arg_name);
             switch (@typeInfo(@TypeOf(v))) {
                 .int, .comptime_int => try w.print("{d}", .{v}),
                 else => try w.writeAll(v),
@@ -516,7 +516,7 @@ fn emitTableReader(alloc: std.mem.Allocator, table_name: []const u8, table_id: u
             },
             .enum_ => try emit(w,
                 \\    pub fn $getter(self: Self) ${enum}Enum {
-                \\        return @enumFromInt(self.t.scalar(u8, $offset));
+                \\        return @fromBackingInt(self.t.scalar(u8, $offset));
                 \\    }
                 \\
                 \\
@@ -725,7 +725,7 @@ fn emitTableWriter(alloc: std.mem.Allocator, table_name: []const u8, table_id: u
             },
             .enum_ => try emit(w,
                 \\    pub fn set$setter(self: *Self, v: ${enum}Enum) Error!void {
-                \\        return self.w.setScalar(u8, $offset, @intFromEnum(v));
+                \\        return self.w.setScalar(u8, $offset, @backingInt(v));
                 \\    }
                 \\
                 \\
@@ -803,7 +803,7 @@ fn structFieldDefault(ty: schema.Type) []const u8 {
     return switch (ty.kind) {
         .u8, .u16, .u32, .u64, .i64 => "0",
         .bool => "false",
-        .enum_ => "@enumFromInt(0)",
+        .enum_ => "@fromBackingInt(0)",
         .bytes, .array => "&.{}",
         .table => "null",
         .packed_ => ".{}",
@@ -1260,7 +1260,7 @@ fn emitPackedReader(alloc: std.mem.Allocator, name: []const u8, ty: schema.Type,
             , .{ .getter = getter, .ty = scalar(info.ty.kind).ty, .off = off }),
             .enum_ => try emit(w,
                 \\    pub fn $getter(self: Self) ${enum}Enum {
-                \\        return @enumFromInt(self.buf[$off]);
+                \\        return @fromBackingInt(self.buf[$off]);
                 \\    }
                 \\
                 \\
@@ -1379,7 +1379,7 @@ fn emitPackedWriter(alloc: std.mem.Allocator, name: []const u8, ty: schema.Type,
             .enum_ => try emit(w,
                 \\    pub fn set$setter(self: *Self, v: ${enum}Enum) Error!void {
                 \\        self.cursor.field($idx);
-                \\        try self.w.int(u8, @intFromEnum(v));
+                \\        try self.w.int(u8, @backingInt(v));
                 \\    }
                 \\
                 \\

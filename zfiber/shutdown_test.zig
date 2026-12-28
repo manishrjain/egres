@@ -45,7 +45,7 @@ test "Shutdown: start wakes every parked waiter" {
     defer sd.deinit();
 
     const N = 4;
-    var woke = [_]std.atomic.Value(bool){.init(false)} ** N;
+    var woke: [N]std.atomic.Value(bool) = @splat(.init(false));
     const Waiter = struct {
         fn run(s: *fiber.Shutdown, flag: *std.atomic.Value(bool)) void {
             _ = s.waitForStart(.shutdown, null);

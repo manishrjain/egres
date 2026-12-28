@@ -162,7 +162,7 @@ test "net.tcp: echo server with multiple concurrent clients" {
     var echo_ctxs: [N]EchoCtx = undefined;
 
     const ClientCtx = struct { addr: fiber.net.IpAddress, id: u8, ok: *u32 };
-    var oks: [N]u32 = .{0} ** N;
+    var oks: [N]u32 = @splat(0);
     var client_ctxs: [N]ClientCtx = undefined;
 
     const Echo = struct {
@@ -177,7 +177,7 @@ test "net.tcp: echo server with multiple concurrent clients" {
         fn run(c: *ClientCtx) void {
             const stream = c.addr.connect(.{}) catch return;
             defer stream.close();
-            var sent: [16]u8 = .{0} ** 16;
+            var sent: [16]u8 = @splat(0);
             const msg = std.fmt.bufPrint(&sent, "hello-{d:0>3}", .{c.id}) catch unreachable;
             stream.writeAll(msg) catch return;
             var recv: [16]u8 = undefined;

@@ -389,7 +389,7 @@ pub const StorageImpl = struct {
                 ts,
                 mcs.*,
             ),
-            else => log.err("unknown ManifestChange cmd={d}", .{@intFromEnum(mcs.cmd)}),
+            else => log.err("unknown ManifestChange cmd={d}", .{@backingInt(mcs.cmd)}),
         }
         // Whatever this change unlisted has no level pointing at it;
         // drop its blocks and its table cache entry now rather than

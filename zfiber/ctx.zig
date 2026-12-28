@@ -355,7 +355,7 @@ pub const Trace = struct {
 
 /// A ring of the newest traces at or above one threshold.
 const Bucket = struct {
-    traces: [per_bucket]?Trace = .{null} ** per_bucket,
+    traces: [per_bucket]?Trace = @splat(null),
     /// The slot the next trace overwrites: the oldest once full.
     next: usize = 0,
 };

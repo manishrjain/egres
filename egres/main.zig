@@ -20,7 +20,7 @@ const galloc = @import("galloc");
 pub const std_options = std.Options{
     // Debug lines (raft prints three per apply batch) are compiled out
     // of release builds: std.log filters at comptime.
-    .log_level = if (builtin.mode == .Debug) .debug else .info,
+    .log_level = if (builtin.mode == .debug) .debug else .info,
     // `2026-10-22T14:05:31.123456Z INFO  raft: ...`; see u/log.zig.
     .logFn = utils.log.logFn,
 };

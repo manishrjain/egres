@@ -403,7 +403,7 @@ test "Cache remove frees the entry and eviction skips its dead slot" {
     // alone.
     var c = try Cache(u64).init(std.testing.allocator, 1000);
     defer c.deinit();
-    const body = "x" ** 20;
+    const body = utils.repeat("x", 20);
     try budgetFor(u64, &c, 999, body, 3, 1);
     try fillMain(u64, &c, 1000);
     const putOne = struct {
@@ -481,7 +481,7 @@ test "Cache remove of a String key: its dead slot frees it when reclaimed" {
 test "Cache remove then re-put of the same key leaves a stale slot that eviction skips" {
     var c = try Cache(u64).init(std.testing.allocator, 1000);
     defer c.deinit();
-    const body = "y" ** 20;
+    const body = utils.repeat("y", 20);
     try budgetFor(u64, &c, 999, body, 3, 1);
     // M full: S's evictions leave the cache; count adds M's filler.
     try fillMain(u64, &c, 1000);

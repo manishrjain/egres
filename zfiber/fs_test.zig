@@ -317,7 +317,7 @@ test "fs: many fibers run full file lifecycles concurrently" {
         }
     };
 
-    var oks = [_]bool{false} ** N;
+    var oks: [N]bool = @splat(false);
     var g: fiber.Group(void) = .init(std.testing.allocator);
     defer g.deinit();
     try g.ensureTotalCapacity(N);

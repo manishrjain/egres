@@ -253,7 +253,7 @@ pub const RowStruct = struct {
     cells: []CellStruct = &.{},
     row_cell: ?CellStruct = null,
     flags: u64 = 0,
-    lifecycle: LifecycleEnum = @enumFromInt(0),
+    lifecycle: LifecycleEnum = @fromBackingInt(0),
     u32_values: []u32 = &.{},
     u64_values: []u64 = &.{},
     pub fn deinit(self: *RowStruct, alloc: std.mem.Allocator) void {
@@ -387,7 +387,7 @@ pub const RowReader = struct {
     }
 
     pub fn lifecycle(self: Self) LifecycleEnum {
-        return @enumFromInt(self.t.scalar(u8, 38));
+        return @fromBackingInt(self.t.scalar(u8, 38));
     }
 
     pub fn u32ValuesLen(self: Self) u32 {
@@ -552,7 +552,7 @@ pub const RowWriter = struct {
     }
 
     pub fn setLifecycle(self: *Self, v: LifecycleEnum) Error!void {
-        return self.w.setScalar(u8, 38, @intFromEnum(v));
+        return self.w.setScalar(u8, 38, @backingInt(v));
     }
 
     pub fn setU32Values(self: *Self, values: []const u32) Error!void {
@@ -2131,7 +2131,7 @@ pub const PointWriter = struct {
 };
 
 pub const ShapeStruct = struct {
-    lifecycle: LifecycleEnum = @enumFromInt(0),
+    lifecycle: LifecycleEnum = @fromBackingInt(0),
     origin: PointStruct = .{},
     name: []const u8 = &.{},
     corners: []PointStruct = &.{},
@@ -2224,7 +2224,7 @@ pub const ShapeReader = struct {
     }
 
     pub fn lifecycle(self: Self) LifecycleEnum {
-        return @enumFromInt(self.buf[lifecycle_off]);
+        return @fromBackingInt(self.buf[lifecycle_off]);
     }
 
     pub fn origin(self: Self) PointReader {
@@ -2295,7 +2295,7 @@ pub const ShapeWriter = struct {
 
     pub fn setLifecycle(self: *Self, v: LifecycleEnum) Error!void {
         self.cursor.field(0);
-        try self.w.int(u8, @intFromEnum(v));
+        try self.w.int(u8, @backingInt(v));
     }
 
     pub fn setOrigin(self: *Self, values: anytype) Error!void {

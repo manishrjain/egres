@@ -66,7 +66,7 @@ pub const StackPool = struct {
     /// it. The wipe runs outside the spinlock, and only once there is
     /// room: a stack the pool will not keep is unmapped as it is.
     pub fn put(self: *StackPool, info: StackInfo) void {
-        if (info.base - info.limit == _fb.default_stack_size and
+        if (askedSize(info) == _fb.default_stack_size and
             self.hasRoom())
         {
             wipe(info);
@@ -87,9 +87,19 @@ pub const StackPool = struct {
     }
 };
 
+/// The size `info` was asked for. zio keeps a few bytes above `base`
+/// for itself, so `base - limit` is that much short of whole pages.
+fn askedSize(info: StackInfo) usize {
+    return std.mem.alignForward(
+        usize,
+        info.base - info.limit,
+        std.heap.pageSize(),
+    );
+}
+
 /// What a fresh `undefined` reads as: the compiler's fill in Debug, so
 /// a stale read trips the same checks, zero as a new mapping elsewhere.
-const fill_byte: u8 = if (builtin.mode == .Debug) 0xAA else 0;
+const fill_byte: u8 = if (builtin.mode == .debug) 0xAA else 0;
 
 /// Overwrites what the fiber wrote. A stack grows down from `base`, so
 /// the touched pages run from the deepest one up to it, and the deepest
@@ -106,7 +116,7 @@ fn wipe(info: StackInfo) void {
         utils.fill(stack[0..len], fill_byte);
         return;
     };
-    const pages = len / page;
+    const pages = askedSize(info) / page;
     for (vec[0..pages], 0..) |resident, idx| {
         if (resident & 1 == 0) continue;
         utils.fill(stack[idx * page .. len], fill_byte);

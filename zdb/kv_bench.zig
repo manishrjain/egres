@@ -89,7 +89,7 @@ fn benchPreParsed(b: *Bench, primary_len: usize) !void {
     while (i < b.n) : (i += 1) {
         const x = i % num_keys;
         const y = (i + 1) % num_keys;
-        sink +%= @intFromEnum(keys[x].order(keys[y]));
+        sink +%= @backingInt(keys[x].order(keys[y]));
     }
     std.mem.doNotOptimizeAway(sink);
 }
@@ -105,7 +105,7 @@ fn benchParseEach(b: *Bench, primary_len: usize) !void {
     while (i < b.n) : (i += 1) {
         const x = Key.init(raws[i % num_keys]);
         const y = Key.init(raws[(i + 1) % num_keys]);
-        sink +%= @intFromEnum(x.order(y));
+        sink +%= @backingInt(x.order(y));
     }
     std.mem.doNotOptimizeAway(sink);
 }
@@ -121,7 +121,7 @@ fn benchSerial(b: *Bench, primary_len: usize) !void {
     while (i < b.n) : (i += 1) {
         const x = SerialKey{ .raw = raws[i % num_keys] };
         const y = SerialKey{ .raw = raws[(i + 1) % num_keys] };
-        sink +%= @intFromEnum(x.order(y));
+        sink +%= @backingInt(x.order(y));
     }
     std.mem.doNotOptimizeAway(sink);
 }

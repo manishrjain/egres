@@ -166,7 +166,7 @@ pub const CommitTimeline = struct {
         apply,
         woken,
     };
-    const stage_count = @typeInfo(Stage).@"enum".fields.len;
+    const stage_count = @typeInfo(Stage).@"enum".field_names.len;
 
     pub const Slot = struct {
         index: u64 = 0,
@@ -181,7 +181,7 @@ pub const CommitTimeline = struct {
                 if (at == 0) continue;
                 const b = base orelse at;
                 base = b;
-                const stage: Stage = @enumFromInt(i);
+                const stage: Stage = @fromBackingInt(@intCast(i));
                 try w.print("{s}{s}+{d}us", .{ if (b == at) "" else " ", @tagName(stage), at - b });
             }
         }
@@ -190,15 +190,15 @@ pub const CommitTimeline = struct {
     /// apply that follows its commit within milliseconds.
     pub const ring_len = 16 * 1024;
     sl: fiber.Spinlock = .{},
-    slots: [ring_len]Slot = [_]Slot{.{}} ** ring_len,
+    slots: [ring_len]Slot = @splat(.{}),
 
     /// "<stage>_to_<next>" for each consecutive pair: stages are
     /// reached in order, so a sample is the step from the one before.
     const step_names: [stage_count - 1]String = blk: {
-        const fields = @typeInfo(Stage).@"enum".fields;
+        const stages = @typeInfo(Stage).@"enum".field_names;
         var names: [stage_count - 1]String = undefined;
         for (0..stage_count - 1) |i| {
-            names[i] = fields[i].name ++ "_to_" ++ fields[i + 1].name;
+            names[i] = stages[i] ++ "_to_" ++ stages[i + 1];
         }
         break :blk names;
     };
@@ -238,7 +238,7 @@ pub const CommitTimeline = struct {
 
     fn recordLocked(self: *CommitTimeline, index: u64, stage: Stage, at_us: i64) void {
         const slot = &self.slots[index % ring_len];
-        const s = @intFromEnum(stage);
+        const s = @backingInt(stage);
         if (slot.index > index) return;
         if (slot.index != index or slot.at[s] != 0) slot.* = .{ .index = index };
 
@@ -249,7 +249,7 @@ pub const CommitTimeline = struct {
             return;
         }
         if (stage == .woken) {
-            const c = @intFromEnum(Stage.commit);
+            const c = @backingInt(Stage.commit);
             if (slot.at[c] != 0) g().observeStage(commit_to_woken, at_us - slot.at[c]);
         }
     }

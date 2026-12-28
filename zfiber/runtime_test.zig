@@ -6,7 +6,7 @@ const fiber = @import("zfiber");
 
 test "Runtime: 100 fibers each yielding 10 times all finish" {
     const N = 100;
-    var counters = [_]u32{0} ** N;
+    var counters: [N]u32 = @splat(0);
 
     const Body = struct {
         fn run(c: *u32) void {

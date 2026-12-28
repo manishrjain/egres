@@ -10,7 +10,7 @@ driver. The protocol layer (`proto.zig` / `conn_state.zig` / `parser.zig` /
 |------|------|
 | `proto.zig` | Frame encode/decode + body parsers |
 | `conn_state.zig` | `ConnState` state machine |
-| `parser.zig` | libpg_query bridge (`@cImport`) |
+| `parser.zig` | libpg_query bridge (headers translated by the build) |
 | `binary.zig` | Encoders/decoders for the 6 primitive binary types |
 | `driver.zig` | `Session` — a `zio.net.Stream`'s buffers, reader/writer and `ConnState` |
 | `client.zig` | `Client` — the other end, for tests: startup, one simple query at a time, rows as text |

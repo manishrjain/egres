@@ -123,7 +123,7 @@ fn packRoundTrip(input: String, rule: compress.PackRule) !compress.Codec {
     defer scratch.deinit(alloc);
     const got = try compress.maybeUnpack(
         alloc,
-        @intFromEnum(stored.codec),
+        @backingInt(stored.codec),
         stored.data,
         &scratch,
     );
@@ -151,7 +151,8 @@ const pack_rule: compress.PackRule = .{
 };
 
 test "maybePack: a large input that compresses is kept compressed" {
-    const input = "the quick brown fox jumps over the lazy dog. " ** 200;
+    const input =
+        utils.repeat("the quick brown fox jumps over the lazy dog. ", 200);
     try std.testing.expectEqual(
         compress.Codec.lz4,
         try packRoundTrip(input, pack_rule),
@@ -160,7 +161,7 @@ test "maybePack: a large input that compresses is kept compressed" {
 
 test "maybePack: an input below min_bytes is not tried" {
     // It would compress, and is returned as it came.
-    const small = "a" ** (pack_rule.min_bytes - 1);
+    const small = utils.repeat("a", pack_rule.min_bytes - 1);
     try std.testing.expectEqual(
         compress.Codec.none,
         try packRoundTrip(small, pack_rule),
@@ -170,7 +171,7 @@ test "maybePack: an input below min_bytes is not tried" {
         try packRoundTrip("", pack_rule),
     );
     // At min_bytes it is tried.
-    const at = "a" ** pack_rule.min_bytes;
+    const at = utils.repeat("a", pack_rule.min_bytes);
     try std.testing.expectEqual(
         compress.Codec.lz4,
         try packRoundTrip(at, pack_rule),
@@ -205,7 +206,7 @@ test "maybePack: codec none returns the input, and scratch is reused" {
     const alloc = std.testing.allocator;
     var scratch: std.ArrayList(u8) = .empty;
     defer scratch.deinit(alloc);
-    const input = "a" ** 4096;
+    const input = utils.repeat("a", 4096);
     var no_codec = pack_rule;
     no_codec.codec = .none;
     const plain = try compress.maybePack(alloc, input, no_codec, &scratch);

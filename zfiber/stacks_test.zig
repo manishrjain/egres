@@ -5,7 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const fiber = @import("zfiber");
 
-const fill: u8 = if (builtin.mode == .Debug) 0xAA else 0;
+const fill: u8 = if (builtin.mode == .debug) 0xAA else 0;
 
 test "stacks: a stack comes back from the pool wiped" {
     var pool = try fiber.StackPool.init(std.testing.allocator);

@@ -293,8 +293,8 @@ test "tenants: the slack is what the box had and nobody spent" {
     defer ts.deinit();
     const a = try ts.get(1, t0);
     const b = try ts.get(2, t0);
-    const io = @intFromEnum(fiber.meter.Kind.io);
-    const cpu = @intFromEnum(fiber.meter.Kind.cpu);
+    const io = @backingInt(fiber.meter.Kind.io);
+    const cpu = @backingInt(fiber.meter.Kind.cpu);
 
     // The first tick has no window behind it.
     ts.tick(t0);
@@ -330,7 +330,7 @@ test "pay: a fg debt is settled from the slack, bg waits on its share" {
     var ts = Tenants.init(std.testing.allocator, plan(1));
     defer ts.deinit();
     const t = try ts.get(1, utils.coarseMs());
-    const io = @intFromEnum(fiber.meter.Kind.io);
+    const io = @backingInt(fiber.meter.Kind.io);
     ts.slack[io].tokens.store(10_000, .monotonic);
 
     // 3000 pages on a 1000-page burst: 2000 owed. The next request
@@ -530,7 +530,7 @@ test "slack: a fiber that borrowed runs low until it is within share" {
     // Ten seconds of a core owed, less the tick's burst the bucket
     // started with, and slack to cover it: the yield borrows instead
     // of parking and the fiber goes low.
-    const cpu = @intFromEnum(fiber.meter.Kind.cpu);
+    const cpu = @backingInt(fiber.meter.Kind.cpu);
     ts.slack[cpu].tokens.store(100 * hz(), .monotonic);
     t.cpu.take(.fg, 10 * hz(), utils.coarseMs());
     const start = utils.coarseMs();

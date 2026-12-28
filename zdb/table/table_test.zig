@@ -183,7 +183,7 @@ test "table elects no codec when its sample does not compress" {
     var prng = std.Random.DefaultPrng.init(7);
     var random: [4096]u8 = undefined;
     prng.random().bytes(&random);
-    const same = [_]u8{'x'} ** 4096;
+    const same: [4096]u8 = @splat('x');
 
     for ([_]struct { val: []const u8, want: compress.Codec }{
         .{ .val = &random, .want = .none },
@@ -289,7 +289,7 @@ test "table election over many blocks, blocks stored per their own codec" {
 /// Block `i`'s codec byte, read from its envelope in the table bytes.
 fn blockCodec(bytes: []const u8, r: *Table, i: usize) compress.Codec {
     const off: usize = r.index.blocks[i].offset;
-    return @enumFromInt(bytes[off + 8]);
+    return @fromBackingInt(@intCast(bytes[off + 8]));
 }
 
 /// The i-th value of an election test table: random bytes, one

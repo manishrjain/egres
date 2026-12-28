@@ -20,9 +20,9 @@ fn runGenExpectFail(alloc: std.mem.Allocator, schema_path: String, expect_substr
         "zig",
         "build",
         "zbuf",
-        "--",
-        schema_path,
+        try std.fmt.allocPrint(alloc, "-Dschema={s}", .{schema_path}),
     };
+    defer alloc.free(argv[3]);
 
     const res = try fiber.fsops.run(runCompiler, .{ alloc, &argv });
     defer alloc.free(res.stdout);

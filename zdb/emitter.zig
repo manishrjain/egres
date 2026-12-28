@@ -329,8 +329,8 @@ pub const Metrics = struct {
     /// Add `other`'s counts to this one's: every field is a sum, so a
     /// job's stats are its partitions' merged.
     pub fn merge(self: *Metrics, other: Metrics) void {
-        inline for (@typeInfo(Metrics).@"struct".fields) |f| {
-            @field(self, f.name) += @field(other, f.name);
+        inline for (@typeInfo(Metrics).@"struct".field_names) |name| {
+            @field(self, name) += @field(other, name);
         }
     }
 };

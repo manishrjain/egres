@@ -549,9 +549,11 @@ pub const ConnState = struct {
             };
 
             const tag: _proto.FrontendTag = blk: {
-                inline for (std.meta.fields(_proto.FrontendTag)) |f| {
-                    if (f.value == tag_byte) {
-                        break :blk @enumFromInt(f.value);
+                inline for (
+                    @typeInfo(_proto.FrontendTag).@"enum".field_values,
+                ) |value| {
+                    if (value == tag_byte) {
+                        break :blk @fromBackingInt(@intCast(value));
                     }
                 }
                 try self.emitFatal(
@@ -757,10 +759,11 @@ pub const ConnState = struct {
         if (b.param_formats.len == 0) {
             for (pwirefmts) |*slot| slot.* = .text;
         } else if (b.param_formats.len == 1) {
-            for (pwirefmts) |*slot| slot.* = @enumFromInt(b.param_formats[0]);
+            for (pwirefmts) |*slot|
+                slot.* = @fromBackingInt(b.param_formats[0]);
         } else if (b.param_formats.len == b.params.len) {
             for (pwirefmts, b.param_formats) |*slot, f|
-                slot.* = @enumFromInt(f);
+                slot.* = @fromBackingInt(f);
         } else {
             try self.extError(
                 "Bind: param_formats count must be 0, 1, or n_params",
@@ -774,7 +777,8 @@ pub const ConnState = struct {
             b.result_formats.len,
         ) catch return error.OutOfMemory;
         errdefer self.alloc.free(rwirefmts);
-        for (rwirefmts, b.result_formats) |*slot, f| slot.* = @enumFromInt(f);
+        for (rwirefmts, b.result_formats) |*slot, f|
+            slot.* = @fromBackingInt(f);
 
         const portal_name_dup = self.alloc.dupe(u8, b.portal_name) catch
             return error.OutOfMemory;
