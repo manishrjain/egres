@@ -62,15 +62,8 @@ const darwin = struct {
 pub const default_configuration =
     "abort_conf:true," ++
     "tcache:true," ++
-    // Linux-only knobs. percpu arenas need sched_getcpu, which only
-    // Linux has. Background threads are the production reclaim path
-    // (purging runs off the worker threads, on jemalloc's own adaptive
-    // schedule); jemalloc does not build them on macOS, whose mutexes
-    // are os_unfair_lock (no condition variable) and whose Mach-O
-    // linking defeats the pthread_create interposition they rely on.
-    // There the maintenance tick in main.zig stands in (`decay`,
-    // gated on `has_background_reclaim`). Elsewhere jemalloc would
-    // silently drop the first option and warn about the second.
+    // percpu arenas need sched_getcpu, which only Linux has; elsewhere
+    // jemalloc would silently drop the option.
     (if (builtin.os.tag == .linux)
         "percpu_arena:percpu," ++
             // Any count: with percpu arenas jemalloc raises it to the
@@ -78,15 +71,15 @@ pub const default_configuration =
             // (taskset, numactl) it keeps the per-CPU arenas, which it
             // otherwise drops as the CPU count reads as not
             // deterministic, and abort_conf then ends the process.
-            "narenas:1," ++
-            "background_thread:true," ++
-            "max_background_threads:2,"
+            "narenas:1,"
     else
         "") ++
-    // Freed pages return to the kernel within ~2 s: long enough that
-    // a page freed and wanted again soon is reused, short enough that
-    // the block cache's churn does not pile up resident.
-    "dirty_decay_ms:2000," ++
+    // Freed pages are never returned on a timer: inside the memory
+    // budget a page costs nothing to keep and a fault to get back.
+    // `reclaim` returns what is past the budget, so jemalloc's
+    // background threads have nothing to do and are off. A page it
+    // returns goes at once (no muzzy stage), so resident falls by it.
+    "dirty_decay_ms:-1," ++
     "muzzy_decay_ms:0," ++
     // No spare page per large allocation for cache-line randomization:
     // a 16 KiB block cost 20 KiB with it, and the cache governor counts
@@ -184,6 +177,17 @@ pub const Snapshot = struct {
     mapped: ?u64 = null,
     resident: ?u64 = null,
     retained: ?u64 = null,
+    /// Freed pages kept for the next allocation: resident, backing
+    /// nothing.
+    dirty: ?u64 = null,
+
+    /// What the live bytes cost: resident less the freed pages, so the
+    /// allocator's rounding and metadata are in it.
+    pub fn held(self: Snapshot) ?u64 {
+        const resident = self.resident orelse return null;
+        const dirty = self.dirty orelse return null;
+        return resident -| dirty;
+    }
 };
 
 pub const ThreadActivity = struct {
@@ -191,7 +195,7 @@ pub const ThreadActivity = struct {
     deallocated: u64,
 };
 
-fn readStat(comptime name: [:0]const u8) ?u64 {
+fn readStat(name: [:0]const u8) ?u64 {
     var value: usize = 0;
     var len: usize = @sizeOf(usize);
     if (mallctl(name, &value, &len, null, 0) != 0) return null;
@@ -237,9 +241,9 @@ pub fn threadActivity() ?ThreadActivity {
     };
 }
 
-/// Refresh and read allocator-owned counters. Process RSS is separate. The cost
-/// of calling this is ~60us, as per benchmark with no memory allocated.
-pub fn snapshot() Snapshot {
+/// jemalloc answers every `stats.` read from a copy it takes here.
+/// ~60us, as per benchmark with no memory allocated.
+fn refresh() void {
     var epoch: u64 = 1;
     var epoch_len: usize = @sizeOf(u64);
     _ = mallctl(
@@ -249,12 +253,39 @@ pub fn snapshot() Snapshot {
         &epoch,
         @sizeOf(u64),
     );
+}
+
+/// MALLCTL_ARENAS_ALL in the pinned jemalloc headers: in a `stats.`
+/// name, the sum over every arena.
+const all_arenas = 4096;
+
+/// The freed pages `arena` keeps, in pages. Null for an arena no
+/// thread has allocated from yet: it has no stats.
+fn dirtyPages(arena: usize) ?u64 {
+    var name: [40]u8 = undefined;
+    return readStat(std.fmt.bufPrintZ(
+        &name,
+        "stats.arenas.{d}.pdirty",
+        .{arena},
+    ) catch unreachable);
+}
+
+/// The freed pages every arena keeps, in bytes.
+fn dirtyBytes() ?u64 {
+    const pages = dirtyPages(all_arenas) orelse return null;
+    return pages * (readStat("arenas.page") orelse return null);
+}
+
+/// Refresh and read allocator-owned counters. Process RSS is separate.
+pub fn snapshot() Snapshot {
+    refresh();
     return .{
         .allocated = readStat("stats.allocated"),
         .active = readStat("stats.active"),
         .mapped = readStat("stats.mapped"),
         .resident = readStat("stats.resident"),
         .retained = readStat("stats.retained"),
+        .dirty = dirtyBytes(),
     };
 }
 
@@ -325,23 +356,52 @@ pub fn verifyInUse(gpa: Allocator) VerifyError!void {
     }
 }
 
-pub const DecayError = error{DecayFailed};
+pub const ReclaimError = error{ReclaimFailed};
 
-/// Whether this build reclaims on its own: true where jemalloc's
-/// background threads are on (`default_configuration`). Where false,
-/// main.zig runs the maintenance tick that calls `decay`.
-pub const has_background_reclaim = builtin.os.tag == .linux;
+const Kept = struct { arena: usize, pages: u64 };
 
-/// The periodic reclaim step for builds without background threads
-/// (`has_background_reclaim`): purge only the dirty pages whose decay
-/// deadline has passed, in every arena, which is the work those threads
-/// would do. The allocation path already runs decay on an arena it
-/// touches, so a busy arena has nothing left here; the call exists for
-/// arenas that went quiet with dirty pages, which nothing else would
-/// ever return to the OS. Harmless where the threads are on.
-pub fn decay() DecayError!void {
-    // MALLCTL_ARENAS_ALL is 4096 in the pinned jemalloc headers.
-    if (mallctl("arena.4096.decay", null, null, null, 0) != 0) {
-        return error.DecayFailed;
+/// The arena keeping the most freed pages, null when none keeps any.
+fn fullest(arenas: usize) ?Kept {
+    var most: Kept = .{ .arena = 0, .pages = 0 };
+    for (0..arenas) |arena| {
+        const pages = dirtyPages(arena) orelse continue;
+        if (pages > most.pages) most = .{ .arena = arena, .pages = pages };
     }
+    return if (most.pages == 0) null else most;
+}
+
+/// Returns every freed page `arena` keeps to the kernel.
+fn purge(arena: usize) ReclaimError!void {
+    var name: [40]u8 = undefined;
+    const ctl = std.fmt.bufPrintZ(
+        &name,
+        "arena.{d}.purge",
+        .{arena},
+    ) catch unreachable;
+    if (mallctl(ctl, null, null, null, 0) != 0)
+        return error.ReclaimFailed;
+}
+
+/// Returns freed pages to the kernel until `over` bytes have gone or
+/// none are left. jemalloc gives back an arena's freed pages whole,
+/// never a part, so each round takes the arena keeping the most: the
+/// fewest arenas are left with no page to hand out. Says how many
+/// bytes went. An madvise over every page returned, so this is for a
+/// pool thread, never a fiber's worker.
+pub fn reclaim(over: u64) ReclaimError!u64 {
+    const page = readStat("arenas.page") orelse return error.ReclaimFailed;
+    var arenas: c_uint = 0;
+    var len: usize = @sizeOf(c_uint);
+    if (mallctl("arenas.narenas", &arenas, &len, null, 0) != 0)
+        return error.ReclaimFailed;
+
+    var returned: u64 = 0;
+    while (returned < over) {
+        // Without a refresh the arena just purged still reads as full.
+        refresh();
+        const most = fullest(arenas) orelse break;
+        try purge(most.arena);
+        returned += most.pages * page;
+    }
+    return returned;
 }

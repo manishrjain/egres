@@ -8,7 +8,7 @@
 //! `zig build test -Dallocator=jemalloc` exercises jemalloc — same
 //! tests, no backend-specific C APIs. Everything here goes through the
 //! std.mem.Allocator interface plus the small API both adapters share
-//! (kind, allocator, verifyInUse, snapshot, decay).
+//! (kind, allocator, verifyInUse, snapshot, reclaim).
 
 const std = @import("std");
 const fiber = @import("zfiber");
@@ -132,15 +132,43 @@ test "galloc: blocks allocated here can be freed on another fiber" {
     handle.join();
 }
 
-test "galloc: decay and snapshot are callable, with and without dirty pages" {
-    // The maintenance tick calls decay once a second whatever the
-    // allocator has been doing, so both the "something to purge" and
-    // the "nothing to do" paths must be fine, repeatedly.
-    _ = galloc.snapshot();
-    try galloc.decay();
-    const burst = try galloc.allocator().alloc(u8, 8 * 1024 * 1024);
-    galloc.allocator().free(burst);
-    try galloc.decay();
-    try galloc.decay();
-    _ = galloc.snapshot();
+test "galloc: reclaim returns freed memory, and is fine with none" {
+    // The reclaim loop calls it on every pass that finds resident past
+    // the budget, whatever the allocator has been doing: with nothing
+    // freed too. Nothing over returns nothing.
+    const all = std.math.maxInt(u64);
+    try std.testing.expectEqual(0, try galloc.reclaim(0));
+    _ = try galloc.reclaim(all);
+    _ = try galloc.reclaim(all);
+
+    // jemalloc serves a request this large from an arena of its own
+    // and the smaller ones from the thread's: a pile in each.
+    const mib = 1 << 20;
+    const gpa = galloc.allocator();
+    const large = try gpa.alloc(u8, 64 * mib);
+    var blocks: [64][]u8 = undefined;
+    for (&blocks) |*block| block.* = try gpa.alloc(u8, mib);
+    gpa.free(large);
+    for (blocks) |block| gpa.free(block);
+
+    // Only jemalloc says what it keeps. Freed, both piles stay with
+    // it. A byte over the budget returns one arena's, the fullest, so
+    // one of the two is still kept; all of it over returns both. Other
+    // tests free meanwhile, so the bounds are a pile's size, not zero.
+    const jemalloc = comptime std.mem.eql(u8, galloc.kind, "jemalloc");
+    if (jemalloc) {
+        const kept = galloc.snapshot();
+        try std.testing.expect(kept.dirty.? >= 128 * mib);
+        try std.testing.expect(kept.held().? <= kept.resident.? - 128 * mib);
+    }
+    const some = try galloc.reclaim(1);
+    if (jemalloc) {
+        try std.testing.expect(some > 0);
+        try std.testing.expect(galloc.snapshot().dirty.? >= 64 * mib);
+    }
+    const rest = try galloc.reclaim(all);
+    if (jemalloc) {
+        try std.testing.expect(rest >= 64 * mib);
+        try std.testing.expect(galloc.snapshot().dirty.? < 64 * mib);
+    }
 }

@@ -9,9 +9,9 @@
 //! pages the next request faulted back in). What mimalloc does need is a
 //! caller: it has no background threads, so freed memory returns to the
 //! OS only when something enters the allocator after the 1 s purge
-//! deadline. A maintenance fiber calling `decay()` about once a second
-//! is that something — main.zig spawns it whenever this backend is
-//! selected.
+//! deadline. The engine's reclaim loop calling `reclaim` is that
+//! something while resident is past the memory total; within it, freed
+//! memory waits for the next allocation after its deadline.
 //!
 //! The library is built with MI_OVERRIDE=ON (see
 //! scripts/bootstrap-mimalloc.sh): its archive defines libc malloc/free
@@ -30,7 +30,7 @@ const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 
 /// Which backend this module is, for the build-selected "galloc" module:
-/// main logs it and comptime-gates the maintenance fiber on it.
+/// main logs it.
 pub const kind = "mimalloc";
 
 extern fn mi_malloc(size: usize) ?*anyopaque;
@@ -141,6 +141,13 @@ pub const Snapshot = struct {
     peak_resident: ?u64 = null,
     committed: ?u64 = null,
     peak_committed: ?u64 = null,
+
+    /// What the live bytes cost. mimalloc does not say how much of
+    /// resident is freed memory it has yet to return, so that counts
+    /// too until its purge deadline passes.
+    pub fn held(self: Snapshot) ?u64 {
+        return self.resident;
+    }
 };
 
 pub fn snapshot() Snapshot {
@@ -209,23 +216,24 @@ pub fn verifyInUse(gpa: Allocator) VerifyError!void {
     }
 }
 
-pub const DecayError = error{DecayFailed};
+pub const ReclaimError = error{ReclaimFailed};
 
-/// mimalloc has no background threads on any platform, so main.zig's
-/// maintenance tick always runs for it.
-pub const has_background_reclaim = false;
-
-/// The periodic reclaim step the maintenance tick calls (see
-/// jemalloc.decay). Gentle by design (`mi_collect(false)`): it honors
-/// the 1 s purge deadlines and rotates through the arenas, so a freed
-/// burst returns to the OS within a couple of ticks while memory freed
-/// and reused inside the window stays warm. The forced variant madvised
-/// reused pools away every tick, 80x slower on a burst-reuse cycle in
-/// the zmem study, and no collect can release pages pinned by live
-/// objects, so there is no stronger lever worth exposing.
+/// The step the engine's reclaim loop calls while resident is past the
+/// memory budget. `over`, how far past, is not used: mimalloc returns
+/// freed memory on its own 1 s deadlines, and has no call that returns
+/// a given amount. Gentle by design
+/// (`mi_collect(false)`): it honors those deadlines and rotates
+/// through the arenas, so a freed burst returns to the OS within a
+/// couple of seconds while memory freed and reused inside the window
+/// stays warm. The forced variant madvised reused pools away every
+/// tick, 80x slower on a burst-reuse cycle in the zmem study, and no
+/// collect can release pages pinned by live objects, so there is no
+/// stronger lever worth exposing.
 ///
-/// Never fails here; the error union exists so both backends share one
-/// decay() signature.
-pub fn decay() DecayError!void {
+/// Never fails here, and says 0 bytes went, as mimalloc does not say
+/// how many did; the return type exists so both backends share one
+/// reclaim() signature.
+pub fn reclaim(_: u64) ReclaimError!u64 {
     mi_collect(false);
+    return 0;
 }

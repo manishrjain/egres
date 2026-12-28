@@ -7,6 +7,7 @@ const zdb = @import("zdb");
 const _governor = @import("governor.zig");
 const _manifest_queue = @import("manifest_queue.zig");
 const fiber = @import("zfiber");
+const galloc = @import("galloc");
 const m = @import("metrics");
 const flags = @import("flags");
 const utils = @import("raft").utils;
@@ -618,14 +619,43 @@ pub const Engine = struct {
             .{self},
         );
         try self.bg.spawn(.{ .name = "snapshot-loop" }, runSnapshotLoop, .{self});
-        // High priority, so a shrink for a burst does not wait behind
-        // a busy worker's queue; high fibers are pinned, to worker 0.
-        if (_governor.g() != null)
+        if (_governor.g() != null) {
+            // High priority, so a shrink for a burst does not wait
+            // behind a busy worker's queue; high fibers are pinned, to
+            // worker 0.
             try self.bg.spawn(
                 .{ .priority = .high, .worker_id = 0, .name = "governor" },
                 runGovernor,
                 .{self},
             );
+            try self.bg.spawn(.{ .name = "reclaim" }, runReclaim, .{self});
+        }
+    }
+
+    /// Has the allocator return memory once resident passes the memory
+    /// total (`Governor.excess`). Within the total a freed page stays
+    /// with the allocator, which hands it out again without a page
+    /// fault. Looks ten times a second: a freed page serves its own
+    /// arena alone, so resident passes the total by what the other
+    /// arenas allocate between two looks. A load and scan of 2 MiB
+    /// rows under a 2 GiB total peaked at 2.9 GiB with a look a second,
+    /// 2.1 GiB with ten. On a pool thread: returning pages is an
+    /// madvise over each of them, and would hold a worker for all of
+    /// it.
+    fn runReclaim(self: *Engine) void {
+        const gov = _governor.g().?;
+        while (!self.node.isShuttingDown()) {
+            const excess = gov.excess();
+            if (excess > 0) {
+                if (fiber.fsops.run(galloc.reclaim, .{excess})) |bytes|
+                    gov.reclaimed(excess, bytes)
+                else |err|
+                    utils.logEvery(.warn, 60, "reclaim: {s}", .{
+                        @errorName(err),
+                    });
+            }
+            if (self.node.shutdown.waitForStart(.shutdown, 100)) return;
+        }
     }
 
     /// Sizes the block cache from the rest of the process's memory

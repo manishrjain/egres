@@ -1479,7 +1479,8 @@ pub const AdminServer = struct {
     /// holds through `CountingAlloc`, and what holds them; `other
     /// live` is live minus the three accounted owners), then as the
     /// allocator sees it (`galloc.snapshot`: resident, retained, and so
-    /// on). Resident minus live is the allocator's own.
+    /// on). Resident minus live is the allocator's own, the freed pages
+    /// it keeps (`dirty`) included.
     fn handleMem(self: *AdminServer, stream: fiber.net.Stream) !void {
         var buf: [4096]u8 = undefined;
         var sw = stream.writer(&buf);
@@ -1510,13 +1511,29 @@ pub const AdminServer = struct {
         if (_governor.g()) |gov| {
             try w.print("governor:\n", .{});
             try memLine(w, "total", gov.total, "--memory total_bytes, resident");
-            try w.print("  ratio:        {d:.3}   (resident per live " ++
-                "byte, recent peak; last {d:.3})\n", .{
+            try w.print("  ratio:        {d:.3}   (allocator bytes per " ++
+                "live byte, recent peak; last {d:.3})\n", .{
                 gov.ratio.cur, gov.ratio.measured,
             });
-            try memLine(w, "live_target", gov.liveTarget(), "total / ratio");
+            try memLine(
+                w,
+                "headroom",
+                _governor.headroom(gov.total),
+                "of the total, for freed memory kept",
+            );
+            try memLine(
+                w,
+                "live_target",
+                gov.liveTarget(),
+                "(total - headroom) / ratio",
+            );
             try memLine(w, "margin", gov.margin, "recent peak of the rest");
             try memLine(w, "cache_cap", gov.knob.now, "in force");
+            try w.print("  reclaims:     {d}   (passes that returned " ++
+                "memory to the kernel)\n", .{gov.reclaim_passes});
+            try memLine(w, "asked", gov.reclaim_asked, "what those " ++
+                "passes asked for, summed");
+            try memLine(w, "reclaimed", gov.reclaim_bytes, "returned in all");
         }
         try w.print("{s}:\n", .{galloc.kind});
         const snap = galloc.snapshot();

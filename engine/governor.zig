@@ -8,13 +8,18 @@
 //! `total` (`--memory total_bytes`) is the memory the process may hold as
 //! the allocator holds it: resident, what the cgroup charges. The
 //! program counts its own live bytes (the counting allocator); the
-//! allocator holds more on top (size-class rounding, freed pages not
-//! yet returned), measured as `ratio`, resident bytes per live byte. The
-//! live bytes allowed are `total / ratio`, and the cache gets those less
-//! a margin kept for everything else. Ratio and margin both rise at once
-//! and fall back within a minute, so the cache shrinks for a burst at once
-//! and regrows slowly, and recurring bursts (a compaction's buffers) do
-//! not swing it.
+//! allocator holds more on top (size-class rounding, its own metadata),
+//! measured as `ratio`, the bytes it holds per live byte. The
+//! live bytes allowed are `(total - headroom) / ratio`, and the cache
+//! gets those less a margin kept for everything else. Ratio and margin
+//! both rise at once and fall back within a minute, so the cache
+//! shrinks for a burst at once and regrows slowly, and recurring bursts
+//! (a compaction's buffers) do not swing it.
+//!
+//! Freed pages are not in the ratio. The allocator keeps them for its
+//! next allocation, and the headroom is the room they have: only once
+//! resident passes `total` does the engine's reclaim loop return any
+//! (`Governor.excess`).
 const std = @import("std");
 const zdb = @import("zdb");
 const galloc = @import("galloc");
@@ -40,26 +45,27 @@ pub const Knob = struct {
     }
 };
 
-/// Resident bytes per live byte, the allocator's overhead (size-class
-/// rounding, freed pages not yet returned). `cur` is the recent peak
-/// of what `measure` read: up at once, down a step per `update`.
+/// The allocator's bytes per live byte, its overhead (size-class
+/// rounding, metadata); the freed pages it keeps are not counted.
+/// `cur` is the recent peak of what `measure` read: up at once, down a
+/// step per `update`.
 pub const Ratio = struct {
     cur: f64 = default,
     measured: f64 = default,
 
     /// Until one is measured, and for an allocator that reports no
     /// resident bytes: the high end of what the orders runs saw (1.06
-    /// to 1.11 under O_DIRECT).
+    /// to 1.11 under O_DIRECT), freed pages up to 2 s old included.
     pub const default: f64 = 1.10;
 
-    /// Takes the allocator's resident bytes against `live`, never under
-    /// 1. Skipped while live is under `min_live`: on a small heap the
+    /// Takes what the allocator holds for `live`, never under 1.
+    /// Skipped while live is under `min_live`: on a small heap the
     /// allocator's fixed costs overstate it (1.69 at 1 GiB in a 64 GiB
     /// run).
     pub fn measure(self: *Ratio, live: u64, min_live: u64) void {
         if (live < min_live) return;
-        const resident = galloc.snapshot().resident orelse return;
-        const r = @as(f64, @floatFromInt(resident)) /
+        const held = galloc.snapshot().held() orelse return;
+        const r = @as(f64, @floatFromInt(held)) /
             @as(f64, @floatFromInt(live));
         self.measured = @max(1.0, r);
     }
@@ -116,6 +122,15 @@ pub fn resolveTotal(total_bytes: u64) u64 {
     return utils.host.memory().bytes / 10 * 9;
 }
 
+/// The part of `total` the governor assigns to nothing, so that the
+/// pages the allocator has freed and keeps fit under `total`: a
+/// thirty-second, at most `max_headroom`. More of it returns memory to
+/// the kernel less often and leaves a smaller cache; `mem` counts the
+/// returns.
+pub fn headroom(total: u64) u64 {
+    return @min(total / 32, Governor.max_headroom);
+}
+
 pub const Governor = struct {
     /// The memory the process may hold, resident (`--memory total_bytes`).
     total: u64,
@@ -133,9 +148,23 @@ pub const Governor = struct {
     applied: ?u64 = null,
     ticks: u32 = 0,
     knob: Knob,
+    /// The reclaim loop's passes that returned memory to the kernel,
+    /// what they asked for (`excess`), summed, and the bytes they
+    /// returned in all, for `mem`. Many passes say resident keeps
+    /// crossing the total, and the headroom is too small for the load;
+    /// bytes well past `reclaim_asked` say whole arenas return much
+    /// more than was asked.
+    reclaim_passes: u64 = 0,
+    reclaim_asked: u64 = 0,
+    reclaim_bytes: u64 = 0,
 
     pub const min_cap: u64 = 64 << 20;
     pub const min_margin: u64 = 256 << 20;
+    /// Most of what headroom saves is saved by here. Reading the
+    /// orders benchmark under an 8 GiB total on 32 threads took 2400,
+    /// 800, 340 and 170 reclaims, returning 128, 67, 55 and 49 GiB,
+    /// with 64, 128, 256 and 512 MiB of it, at the same rate each.
+    pub const max_headroom: u64 = 256 << 20;
     /// Each tick closes this fraction of the margin's and the ratio's
     /// gaps to what they follow.
     pub const decay_ticks = 120;
@@ -176,9 +205,34 @@ pub const Governor = struct {
         fiber.meter.query_mem_bytes.store(cfg.query_bytes, .monotonic);
     }
 
-    /// The live bytes the process may hold: `total` over the ratio.
+    /// The live bytes the process may hold: `total` less the headroom,
+    /// over the ratio.
     pub fn liveTarget(self: *const Governor) u64 {
-        return self.ratio.liveFor(self.total);
+        return self.ratio.liveFor(self.total - headroom(self.total));
+    }
+
+    /// What the reclaim loop has the allocator return: nothing while
+    /// resident is within the total, and past it, down to the middle
+    /// of the headroom. Half the headroom then has to fill again
+    /// before the next call, where returning to the total itself would
+    /// have the next allocation cross it. Resident bytes are the
+    /// kernel's, not the schedule's, so a replay returns nothing.
+    pub fn excess(self: *const Governor) u64 {
+        if (fiber.isSim()) return 0;
+        const resident = galloc.snapshot().resident orelse return 0;
+        if (resident <= self.total) return 0;
+
+        return resident - (self.total - headroom(self.total) / 2);
+    }
+
+    /// Counts a pass of the reclaim loop that asked for `asked` bytes
+    /// and returned `bytes`.
+    pub fn reclaimed(self: *Governor, asked: u64, bytes: u64) void {
+        if (bytes == 0) return;
+
+        self.reclaim_passes += 1;
+        self.reclaim_asked += asked;
+        self.reclaim_bytes += bytes;
     }
 
     /// The statement pool: `query_share` of the live target.
@@ -251,7 +305,7 @@ pub fn startCap(total: u64) u64 {
     const unmeasured: Ratio = .{};
     return @max(
         Governor.min_cap,
-        unmeasured.liveFor(total) -| Governor.min_margin,
+        unmeasured.liveFor(total - headroom(total)) -| Governor.min_margin,
     );
 }
 
