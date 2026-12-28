@@ -555,17 +555,19 @@ pub const Table = struct {
         const codec = std.enums.fromInt(compress.Codec, block.codec()) orelse
             return error.CorruptTable;
 
-        var out = std.ArrayList(u8).empty;
-        defer out.deinit(self.allocator);
-        _ = try compress.decompress(
-            self.allocator,
-            codec,
-            block.payload(),
-            &out,
-        );
-        const owned_data = try out.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(owned_data);
-        return _cache.Value.init(self.allocator, owned_data) catch
+        // One allocation of the decoded size, never a larger one cut
+        // down: the pages cut off lie between blocks that live on and
+        // serve no later block, so the allocator's resident bytes grow
+        // until the reclaim returns them, and the next blocks fault
+        // them in again.
+        const payload = block.payload();
+        const len = try compress.decodedLen(codec, payload);
+        const data = try self.allocator.alloc(u8, len);
+        errdefer self.allocator.free(data);
+        if (try compress.decompressTo(codec, payload, data) != len)
+            return error.CorruptTable;
+
+        return _cache.Value.init(self.allocator, data) catch
             return error.OutOfMemory;
     }
 

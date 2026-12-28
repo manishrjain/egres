@@ -69,6 +69,10 @@ test "compressTo and decompressTo: a fixed buffer of bound bytes holds it" {
         const enc = try alloc.alloc(u8, compress.bound(codec, data.len));
         defer alloc.free(enc);
         const enc_sz = try compress.compressTo(codec, data, enc);
+        try std.testing.expectEqual(
+            data.len,
+            try compress.decodedLen(codec, enc[0..enc_sz]),
+        );
 
         const dec = try alloc.alloc(u8, data.len);
         defer alloc.free(dec);

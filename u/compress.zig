@@ -143,6 +143,16 @@ pub fn decompress(
     };
 }
 
+/// The length `input` decodes to, as its frame declares it: what a
+/// caller sizes the buffer for `decompressTo` by.
+pub fn decodedLen(codec: Codec, input: String) Error!usize {
+    return switch (codec) {
+        .none => input.len,
+        .zstd => zstdFrameLen(input),
+        .lz4 => lz4RawLen(input),
+    };
+}
+
 /// The most bytes `compressTo` writes for `len` bytes of input: what a
 /// caller sizes a fixed buffer by. 0 when one call cannot take that
 /// many (lz4 past 2 GiB).
@@ -219,16 +229,24 @@ fn decompressZstdInto(
     input: String,
     out: *std.ArrayList(u8),
 ) Error!usize {
-    const frame_size = zstd.ZSTD_getFrameContentSize(input.ptr, input.len);
-    if (frame_size == shim.egres_zstd_contentsize_error()) return error.DecompressionFailed;
-    if (frame_size == shim.egres_zstd_contentsize_unknown()) return error.UnknownFrameSize;
-    if (frame_size > std.math.maxInt(usize)) return error.DecompressionFailed;
-    const needed: usize = @intCast(frame_size);
+    const needed = try zstdFrameLen(input);
     try out.ensureUnusedCapacity(alloc, needed);
     const dst = out.unusedCapacitySlice()[0..needed];
     const written = try decompressZstdTo(input, dst);
     out.items.len += written;
     return written;
+}
+
+/// The decoded length a zstd frame declares in its header.
+fn zstdFrameLen(input: String) Error!usize {
+    const frame_size = zstd.ZSTD_getFrameContentSize(input.ptr, input.len);
+    if (frame_size == shim.egres_zstd_contentsize_error())
+        return error.DecompressionFailed;
+    if (frame_size == shim.egres_zstd_contentsize_unknown())
+        return error.UnknownFrameSize;
+    if (frame_size > std.math.maxInt(usize))
+        return error.DecompressionFailed;
+    return @intCast(frame_size);
 }
 
 fn decompressZstdTo(input: String, dst: []u8) Error!usize {
