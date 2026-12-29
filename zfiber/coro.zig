@@ -68,35 +68,61 @@ pub const Context = switch (builtin.cpu.arch) {
 /// Both ABIs want the stack pointer on a 16-byte boundary at a call.
 const stack_align = 16;
 
-/// A coroutine's stack: one mapping, an unreadable guard page at the
-/// bottom and the stack above it, writable from the start. The kernel
-/// backs a page only once it is touched, so a large stack costs
-/// address space, not memory. It does not grow: running off the bottom
-/// hits the guard and crashes with an ordinary backtrace.
+/// A coroutine's stack: one mapping, an unreadable guard at the bottom
+/// and the stack above it, writable from the start. The kernel backs a
+/// page only once it is touched, so a large stack costs address space,
+/// not memory. It does not grow: running off the bottom hits the guard
+/// and crashes, which `Runtime.reportOverflow` names.
 pub const Stack = struct {
-    /// Lowest usable address; the guard page lies just below.
+    /// Lowest usable address; the guard lies just below.
     limit: usize,
     /// One past the highest. The stack pointer starts here.
     base: usize,
+
+    /// A guard stops only a frame smaller than itself: a larger one
+    /// can step over it and write into whatever is mapped below, most
+    /// often another stack. So the guard is larger than any frame in
+    /// a release build: 132 KiB in std's TLS client, 20 KiB in its
+    /// sort. Stack probes would catch a frame of any size, but Zig
+    /// has them for x86 alone, and they took 1.7% off the orders
+    /// benchmark's reads: zroar's `Bitmap.set` keeps a 6 KiB frame
+    /// and runs once for every posting.
+    const guard_bytes = 256 * 1024;
+
+    /// The guard's size: `guard_bytes` in whole pages.
+    pub fn guardSize() usize {
+        return std.mem.alignForward(
+            usize,
+            guard_bytes,
+            std.heap.pageSize(),
+        );
+    }
+
+    /// Whether `addr` lies in the guard: what a fault's address is
+    /// when the stack overflowed.
+    pub fn guards(self: Stack, addr: usize) bool {
+        return addr < self.limit and addr >= self.limit - guardSize();
+    }
 
     /// A stack of `bytes` bytes, rounded up to whole pages.
     pub fn map(bytes: usize) error{OutOfMemory}!Stack {
         const page = std.heap.pageSize();
         const len = std.mem.alignForward(usize, bytes, page);
+        const guard = guardSize();
         // One mapping, addresses rising left to right:
         //
-        // mem.ptr .. guard page, 1 page .. limit .. stack, `len` bytes .. base
+        // mem.ptr .. guard, 256 KiB .. limit .. stack, `len` bytes .. base
         //
         // All of it is mapped without access, and only the stack is
         // opened, further down. The stack grows down from `base`, so
-        // one that overflows runs into the guard page and faults.
+        // one that overflows runs into the guard and faults.
         //
         // MAP_STACK exists on Linux only.
         var flags: std.posix.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
         if (builtin.os.tag == .linux) flags.STACK = true;
         const mem = std.posix.mmap(
             null,
-            page + len,
+            guard + len,
             .{},
             flags,
             -1,
@@ -116,10 +142,10 @@ pub const Stack = struct {
             std.posix.MADV.NOHUGEPAGE,
         ) catch {};
 
-        // The first page of the mapping is the guard page. `limit`
-        // steps over it, and only the stack above it is opened, so
-        // the guard page keeps no access.
-        const limit = @intFromPtr(mem.ptr) + page;
+        // The mapping starts with the guard. `limit` steps over it,
+        // and only the stack above it is opened, so the guard keeps
+        // no access.
+        const limit = @intFromPtr(mem.ptr) + guard;
         const errno = utils.mprotect(
             limit,
             len,
@@ -134,10 +160,10 @@ pub const Stack = struct {
     }
 
     pub fn unmap(self: Stack) void {
-        const page = std.heap.pageSize();
+        const guard = guardSize();
         const mem: [*]align(std.heap.page_size_min) u8 =
-            @ptrFromInt(self.limit - page);
-        std.posix.munmap(mem[0 .. self.base - self.limit + page]);
+            @ptrFromInt(self.limit - guard);
+        std.posix.munmap(mem[0 .. self.base - self.limit + guard]);
     }
 
     pub fn size(self: Stack) usize {

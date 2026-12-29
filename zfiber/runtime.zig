@@ -36,6 +36,7 @@ const _fsops = @import("fsops.zig");
 const _stacks = @import("stacks.zig");
 const _context = @import("utils").context;
 const repeat = @import("utils").repeat;
+const String = @import("utils").String;
 const _sim = @import("sim.zig");
 const _simdisk = @import("simdisk.zig");
 const _simnet = @import("simnet.zig");
@@ -1902,6 +1903,33 @@ pub fn currentFiberOrNull() ?*Fiber {
 pub inline fn stackUsed() ?usize {
     const f = currentFiberOrNull() orelse return null;
     return f.coro.stack.base - @frameAddress();
+}
+
+/// For a crash handler, with the address of the fault: says so when
+/// the fiber running on this thread ran off its stack, which otherwise
+/// reads as a fault at an address that means nothing. Writes straight
+/// to stderr: the handler is on the signal's stack with the process
+/// about to end.
+pub fn reportOverflow(addr: usize) void {
+    const f = currentFiberOrNull() orelse return;
+    if (!f.coro.stack.guards(addr)) return;
+
+    std.debug.print(
+        "fiber stack overflow: '{s}' ran off its {d} KiB stack\n",
+        .{ f.name, f.coro.stack.size() >> 10 },
+    );
+}
+
+/// What a program's root names as `debug.handleSegfault`, which std's
+/// crash handler then calls in place of its own: `reportOverflow`,
+/// then std's message and backtrace.
+pub fn handleSegfault(
+    addr: ?usize,
+    name: String,
+    ctx: ?std.debug.CpuContextPtr,
+) noreturn {
+    if (addr) |at| reportOverflow(at);
+    std.debug.defaultHandleSegfault(addr, name, ctx);
 }
 
 /// Write a per-worker CPU-time distribution: each worker's `cpu_total_ns`

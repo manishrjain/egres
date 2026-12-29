@@ -23,6 +23,9 @@ pub const std_options = std.Options{
     .log_level = if (builtin.mode == .debug) .debug else .info,
     // `2026-10-22T14:05:31.123456Z INFO  raft: ...`; see u/log.zig.
     .logFn = utils.log.logFn,
+    // A release build says what it died of too: std turns this on by
+    // itself only where safety checks are compiled in.
+    .enable_segfault_handler = true,
 };
 
 /// The log's ring is written out before the panic message, so the
@@ -33,6 +36,19 @@ fn panicFlushed(msg: []const u8, first_trace_addr: ?usize) noreturn {
     utils.log.flush();
     std.debug.defaultPanic(msg, first_trace_addr);
 }
+
+/// What std's crash handler calls on a fault: the log's ring first, as
+/// for a panic, then a fiber's stack overflow named as one.
+pub const debug = struct {
+    pub fn handleSegfault(
+        addr: ?usize,
+        name: String,
+        ctx: ?std.debug.CpuContextPtr,
+    ) noreturn {
+        utils.log.flush();
+        fiber.handleSegfault(addr, name, ctx);
+    }
+};
 
 /// A usage error's exit, after the log's ring is written out.
 fn exit(code: u8) noreturn {

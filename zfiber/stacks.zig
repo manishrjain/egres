@@ -1,11 +1,12 @@
 // Copyright 2026 Manish R Jain
 // SPDX-License-Identifier: Apache-2.0
 
-//! Fiber stacks, reused. A stack is an mmap with a guard page below
-//! it, and a server starts and finishes a thousand fibers a second:
-//! an mmap, an mprotect and a munmap each, the munmap a TLB shootdown
-//! on every core, and one mapping per live fiber (44K at 300K
-//! tenants, against a kernel limit of 65K unless raised). A finished
+//! Fiber stacks, reused. A stack is an mmap with a guard below it,
+//! and a server starts and finishes a thousand fibers a second: an
+//! mmap, an mprotect and a munmap each, the munmap a TLB shootdown on
+//! every core, and two mappings per live fiber, the guard and the
+//! stack (88K at 300K tenants' 44K fibers, against a kernel limit,
+//! vm.max_map_count, of 65K where it is not raised). A finished
 //! fiber's stack goes on the free list and the next spawn of that
 //! size takes it. Only the default size is pooled, and the list is
 //! capped so idle stacks do not hold their pages for good.

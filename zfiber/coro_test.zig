@@ -208,6 +208,7 @@ test "coro: a backtrace from a coroutine ends at its entry" {
 
 test "coro: a stack is whole pages above a guard" {
     const page = std.heap.pageSize();
+    const guard = coro.Stack.guardSize();
     const stack: coro.Stack = try .map(page + 1);
     defer stack.unmap();
 
@@ -216,12 +217,22 @@ test "coro: a stack is whole pages above a guard" {
     const bytes: [*]u8 = @ptrFromInt(stack.limit);
     bytes[0] = 1;
     bytes[stack.size() - 1] = 2;
+
+    // Larger than the largest frame, so that none can step over it,
+    // and whole pages itself.
+    try std.testing.expect(guard >= 256 * 1024);
+    try std.testing.expectEqual(0, guard % page);
     // The guard is mapped and unreadable. mincore reports a mapping
     // whatever its protection, and fails on a hole.
-    var vec: [1]u8 = undefined;
-    const guard: [*]align(std.heap.page_size_min) u8 =
-        @ptrFromInt(stack.limit - page);
-    try std.posix.mincore(guard, page, &vec);
+    var vec: [256 * 1024 / std.heap.page_size_min]u8 = undefined;
+    const below: [*]align(std.heap.page_size_min) u8 =
+        @ptrFromInt(stack.limit - guard);
+    try std.posix.mincore(below, guard, &vec);
+
+    try std.testing.expect(stack.guards(stack.limit - 1));
+    try std.testing.expect(stack.guards(stack.limit - guard));
+    try std.testing.expect(!stack.guards(stack.limit));
+    try std.testing.expect(!stack.guards(stack.limit - guard - 1));
 }
 
 /// `fmt` once for each number from `first` up to, not including, `end`.

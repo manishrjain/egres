@@ -195,6 +195,11 @@ fn minimalPanic(msg: String, first_trace_addr: ?usize) noreturn {
 }
 pub const panic = std.debug.FullPanic(minimalPanic);
 
+/// A test that runs a fiber off its stack is told so.
+pub const debug = struct {
+    pub const handleSegfault = fiber.handleSegfault;
+};
+
 pub const std_options: std.Options = .{
     .logFn = capturingLogFn,
 
@@ -213,6 +218,9 @@ pub const std_options: std.Options = .{
     // prints raw `@errorReturnTrace()` addresses on FAIL; resolve offline with
     // `addr2line`.) If a `SelfUnwinder` race ever resurfaces, flip back to false.
     .allow_stack_tracing = true,
+    // A crash says what it was in a ReleaseFast run too, where std
+    // leaves the handler off.
+    .enable_segfault_handler = true,
 };
 
 const default_parallel: u6 = 0;

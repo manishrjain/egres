@@ -20,8 +20,8 @@
 //! large `stack_size` costs only the pages actually touched, not real RAM.
 //! Dropping growth removes the process-wide SIGSEGV stack-growth handler,
 //! whose thread-local current-context assumption a work-stealing scheduler
-//! violates when it migrates a fiber mid-life. The bottom-most page stays a
-//! guard, so recursion past `stack_size` crashes with a normal backtrace.
+//! violates when it migrates a fiber mid-life. Below the stack lies a
+//! guard, so recursion past `stack_size` crashes, named as an overflow.
 //! Bodies that recurse deeply (e.g. the SQL parser) pass a larger
 //! `stack_size` in `SpawnOptions`.
 
@@ -264,7 +264,7 @@ pub const SpawnOptions = struct {
     name: String = "",
     /// Bytes of stack reserved AND fully committed for this fiber. Fixed —
     /// no on-demand growth, so a body that recurses past this hits the
-    /// guard page and crashes (raise it for deep-recursion bodies). Lazily
+    /// guard and crashes (raise it for deep-recursion bodies). Lazily
     /// backed, so a large value only costs the pages actually touched.
     stack_size: usize = default_stack_size,
 };
