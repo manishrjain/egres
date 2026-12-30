@@ -548,14 +548,39 @@ pub const Node = struct {
             .commit_index = Watermark.init(allocator),
             .applied_ts = Watermark.init(allocator),
         };
-        node.proposal_ch = try fiber.Channel(ProposalRequest).initAlloc(allocator, proposal_queue_capacity);
+        node.proposal_ch = fiber.Channel(ProposalRequest).initAlloc(
+            allocator,
+            proposal_queue_capacity,
+        ) catch |err| {
+            allocator.destroy(node);
+            return err;
+        };
+        node.inbound_ch = fiber.Channel(InboundMsg).initAlloc(
+            allocator,
+            1024,
+        ) catch |err| {
+            node.proposal_ch.deinit();
+            allocator.destroy(node);
+            return err;
+        };
+        node.announce_ch = fiber.Channel(*zen.AnnounceFilesStruct).initAlloc(
+            allocator,
+            announce_queue_capacity,
+        ) catch |err| {
+            node.inbound_ch.deinit();
+            node.proposal_ch.deinit();
+            allocator.destroy(node);
+            return err;
+        };
+        node.shutdown = fiber.Shutdown.init(allocator);
+        // Every field is set: a failure from here frees the node as
+        // `deinit` does, once the log's writer can call it no more.
+        errdefer {
+            node.log.stopWriter();
+            node.deinit();
+        }
         node.log.on_written = .{ .ctx = node, .call = onWritten };
         node.log.onFailed(.{ .ctx = node, .call = onLogFailed });
-        node.inbound_ch = try fiber.Channel(InboundMsg).initAlloc(allocator, 1024);
-        node.announce_ch = try fiber.Channel(*zen.AnnounceFilesStruct)
-            .initAlloc(allocator, announce_queue_capacity);
-        node.shutdown = fiber.Shutdown.init(allocator);
-        errdefer allocator.destroy(node);
         for (peers) |peer| {
             try node.peers.put(allocator, peer.id, peer);
         }
@@ -608,6 +633,8 @@ pub const Node = struct {
             raft_log.info("node {d}: restoring state from WAL", .{node.id});
             node.restoreState();
             node.restoreConfState();
+            // A member the log names is missing (`confFailed`).
+            if (node.shutdown.hasFailed()) return error.OutOfMemory;
             raft_log.info("node {d}: state restored, term={d} peers={d} quorum={d}", .{
                 node.id, node.standing.term, node.peers.count(), node.quorum_size,
             });
@@ -742,10 +769,7 @@ pub const Node = struct {
     }
 
     fn noteRemoved(self: *Node, id: NodeId) void {
-        self.removed.put(id, {}) catch |err| raft_log.err(
-            "node {d}: removed id {d} not kept: {s}",
-            .{ self.id, id, @errorName(err) },
-        );
+        self.removed.put(id, {}) catch |err| self.confFailed(id, err);
     }
 
     /// The ids a snapshot is to name as removed, the caller's to free.
@@ -910,14 +934,15 @@ pub const Node = struct {
             .nodes = fiber.SafeHashMap(u64, Status).init(self.allocator),
         };
         {
+            // This frame's until the table holds it.
+            errdefer {
+                ann.nodes.deinit();
+                self.allocator.destroy(ann);
+            }
             var peer_it = self.peers.iterator();
             while (peer_it.next()) |kv| try ann.nodes.put(kv.key_ptr.*, .sent);
+            try self.pending_announce.put(announce_id, ann);
         }
-        self.pending_announce.put(announce_id, ann) catch |err| {
-            ann.nodes.deinit();
-            self.allocator.destroy(ann);
-            return err;
-        };
         defer if (self.pending_announce.fetchRemove(announce_id)) |kv| {
             kv.value.nodes.deinit();
             self.allocator.destroy(kv.value);
@@ -2561,18 +2586,24 @@ pub const Node = struct {
 
         var batch = std.ArrayList(ProposalRequest).empty;
         defer batch.deinit(self.allocator);
+        defer for (batch.items) |req| self.allocator.free(req.data);
 
         while (true) {
-            const req = self.proposal_ch.tryReceive() catch break;
-            try batch.append(self.allocator, req);
+            var req = self.proposal_ch.tryReceive() catch break;
+            // A request off the queue is nobody else's: one the batch
+            // has no room for is refused here, and the batch so far
+            // goes to the log.
+            batch.append(self.allocator, req) catch {
+                self.allocator.free(req.data);
+                self.reject(&req, .log_failed);
+                break;
+            };
         }
         // Drain depth — emitted before the early-out so a separate "queue was
         // empty" sample isn't accidentally generated (observeBatchSize skips
         // on count==0 anyway, but the early return below would skip it too).
         _metrics.g().observeBatchSize(batch.items.len);
         if (batch.items.len == 0) return 0;
-
-        defer for (batch.items) |req| self.allocator.free(req.data);
 
         // appendProposalsToLeaderLog queues each waiter whose entry the
         // log took, with the assigned HLC timestamp, and finishes every
@@ -2746,6 +2777,21 @@ pub const Node = struct {
                         // debug, a real failure at err.
                         while (true) {
                             s.apply(sm_entry, data) catch |err| {
+                                // An allocation can fail anywhere in an apply,
+                                // so the state machine may hold part of the
+                                // entry, and a second apply on top of that is
+                                // not the first one. The node stops as on a log
+                                // that failed, and its next start applies the
+                                // entry whole.
+                                if (err == error.OutOfMemory) {
+                                    raft_log.err("node {d}: apply " ++
+                                        "idx={d}: out of memory, " ++
+                                        "stopping", .{
+                                        self.id, entry.index,
+                                    });
+                                    self.shutdown.fail();
+                                    return;
+                                }
                                 if (err == error.RecoveryInProgress) {
                                     utils.logEvery(.debug, 5, "apply " ++
                                         "idx={d}: recovery in progress, " ++
@@ -3311,9 +3357,8 @@ pub const Node = struct {
 
     fn addPeer(self: *Node, id: NodeId, role: PeerRole, addr: String) void {
         if (self.hasPeer(id)) return;
-        const owned_addr = self.allocator.dupe(u8, addr) catch {
-            @panic("raft: addPeer out of memory");
-        };
+        const owned_addr = self.allocator.dupe(u8, addr) catch |err|
+            return self.confFailed(id, err);
         _ = self.peers.put(self.allocator, id, .{
             .id = id,
             .next_index = self.log.lastIndex() + 1,
@@ -3321,11 +3366,20 @@ pub const Node = struct {
             .role = role,
             .addr = owned_addr,
             .heard_tick = self.tick_count,
-        }) catch {
+        }) catch |err| {
             self.allocator.free(owned_addr);
-            @panic("raft: addPeer out of memory");
+            return self.confFailed(id, err);
         };
         self.recomputeQuorum();
+    }
+
+    /// A change to the members that was not made, for memory: the
+    /// node counts votes over members the log does not name, so it
+    /// stops, and reads them from the log when it is started again.
+    fn confFailed(self: *Node, id: NodeId, err: anyerror) void {
+        raft_log.err("node {d}: a change to node {d} was not made: " ++
+            "{s}, stopping", .{ self.id, id, @errorName(err) });
+        self.shutdown.fail();
     }
 
     fn removePeer(self: *Node, id: NodeId) void {
@@ -3340,8 +3394,10 @@ pub const Node = struct {
 
     fn updatePeerAddr(self: *Node, id: NodeId, addr: String) void {
         const peer = self.peers.getPtr(id) orelse return;
+        const owned_addr = self.allocator.dupe(u8, addr) catch |err|
+            return self.confFailed(id, err);
         if (peer.addr.len > 0) self.allocator.free(peer.addr);
-        peer.addr = self.allocator.dupe(u8, addr) catch return;
+        peer.addr = owned_addr;
         // Update transport connection if running.
         if (self.transport) |tr| {
             tr.addPeer(id, addr) catch |err| {
