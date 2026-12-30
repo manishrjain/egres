@@ -22,8 +22,8 @@
             .hash = "libxev-0.0.0-86vtc2IUFABGzvnDh_4Tn4j5yqQNtfwVFeAfs0gr8LNn",
         },
         .zroar = .{
-            .url = "https://github.com/manishrjain/zroar/archive/23b4f1f497704858531bb902f650bd871f260c1d.tar.gz",
-            .hash = "zroar-0.2608.1-RSTcJZHLBQD7lRUJAj70Mvw2IrXgiHp6MRV2q2ckZa6L",
+            .url = "https://github.com/manishrjain/zroar/archive/0c81fcb97e74029f95623744cf0902101335d85e.tar.gz",
+            .hash = "zroar-0.2612.0-RSTcJaPLBQAQE1pmz7OSCthKkdE9zFhHhUaLyVgbV5_S",
         },
         // Translates the C headers Egres binds: Zig 0.17 has no
         // `@cImport`. The branch that tracks that Zig release.
