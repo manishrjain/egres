@@ -46,6 +46,8 @@ jobs:
         with:
           version: 0.17.1
 
+      - uses: ./.github/actions/zig-pkgs
+
       # Not the ci.yml cache: that jemalloc was built for the runner's
       # glibc. This key carries the target.
       - uses: actions/cache@v6
@@ -101,6 +103,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+
+      - uses: ./.github/actions/zig-pkgs
 
       - uses: actions/cache@v6
         with:

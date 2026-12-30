@@ -667,6 +667,9 @@ pub const Engine = struct {
     /// cluster join must run before this. The caller asks `awaitsSnapshot`
     /// before it serves anything.
     pub fn start(self: *Engine) !void {
+        // A start that fails leaves no loop running: its caller has
+        // only `deinit` left to call.
+        errdefer self.stop();
         // Sequenced startup before any loop runs: install the snapshot manifest
         // and synchronously apply every committed WAL entry, so the compaction
         // loop can't propose SST ids that replay is about to install.
@@ -760,6 +763,9 @@ pub const Engine = struct {
         r.run() catch |err| {
             if (err == error.Canceled) return;
             log.err("raft runtime error: {s}", .{@errorName(err)});
+            // A node with no raft loops answers nobody: it stops, as
+            // on a log that failed, for whoever restarts it.
+            r.node.shutdown.fail();
             if (@errorReturnTrace()) |bt| {
                 // Zig 0.16 split StackTrace: `@errorReturnTrace` returns
                 // `builtin.StackTrace`; `dumpStackTrace` wants `debug.StackTrace`.
@@ -1074,10 +1080,7 @@ pub const Engine = struct {
         // the apply path. Without this, a compactor could claim an id
         // that an unapplied tail entry already used (PathAlreadyExists
         // when both try to create the same SST file).
-        self.node.waitForQuorum() catch |err| {
-            log.err("runCompactionLoop: waitForQuorum: {s}", .{@errorName(err)});
-            return;
-        };
+        if (!self.behindQuorum("runCompactionLoop")) return;
 
         const n_compactors = self.forest.live.cur().num_compactors;
         log.info("compaction loops started: num_compactors={d}", .{n_compactors});
@@ -1088,42 +1091,58 @@ pub const Engine = struct {
         // ample sleep windows, so co-scheduling on shared threads is fine.
         var g = fiber.Group(void).init(self.allocator);
         defer g.deinit();
-        g.ensureTotalCapacity(4 + n_compactors) catch |err| {
-            log.err("runCompactionLoop: ensureTotalCapacity failed: {s}", .{@errorName(err)});
-            return;
+        // Without every loop nothing is flushed or compacted for as
+        // long as the node runs: it stops, and the loops that did
+        // start end with it.
+        self.spawnCompactionLoops(&g, n_compactors) catch |err| {
+            log.err("compaction loops not started: {s}", .{@errorName(err)});
+            self.node.shutdown.fail();
         };
 
-        g.spawn(.{ .name = "memtable-loop" }, runMemtableLoop, .{self}) catch |err| {
-            log.err("runCompactionLoop: spawn runMemtableLoop failed: {s}", .{@errorName(err)});
-            return;
-        };
-        g.spawn(.{ .name = "flush-loop" }, runFlushLoop, .{self}) catch |err| {
-            log.err("runCompactionLoop: spawn runFlushLoop failed: {s}", .{@errorName(err)});
-            return;
-        };
+        g.wait();
+        log.info("compaction loops exiting (shutdown)", .{});
+    }
+
+    /// The barrier a background loop starts behind
+    /// (`Node.waitForQuorum`), asked again when it fails, on
+    /// leadership lost under it or no memory for its proposal: a loop
+    /// that returned there would not run again for as long as the
+    /// node does. False once the node is stopping.
+    fn behindQuorum(self: *Engine, loop: String) bool {
+        while (!self.node.isShuttingDown()) {
+            self.node.waitForQuorum() catch |err| {
+                utils.logEvery(.warn, 5, "{s}: waitForQuorum: {s}", .{
+                    loop, @errorName(err),
+                });
+                fiber.sleepMs(50);
+                continue;
+            };
+            return !self.node.isShuttingDown();
+        }
+        return false;
+    }
+
+    fn spawnCompactionLoops(
+        self: *Engine,
+        g: *fiber.Group(void),
+        n_compactors: usize,
+    ) !void {
+        try g.ensureTotalCapacity(4 + n_compactors);
+        try g.spawn(.{ .name = "memtable-loop" }, runMemtableLoop, .{self});
+        try g.spawn(.{ .name = "flush-loop" }, runFlushLoop, .{self});
         // Each levels-loop fiber runs one job at a time, taken from the
         // best tree (`Tree.reserveJob`); with N fibers, N jobs run at
         // once. A tree runs several only on disjoint levels, so an L0
         // merge proceeds while a long rewrite below holds the tree.
         for (0..n_compactors) |_| {
-            g.spawn(.{ .name = "levels-loop" }, runLevelsLoop, .{self}) catch |err| {
-                log.err("runCompactionLoop: spawn runLevelsLoop failed: {s}", .{@errorName(err)});
-                return;
-            };
+            try g.spawn(.{ .name = "levels-loop" }, runLevelsLoop, .{self});
         }
-        g.spawn(.{ .name = "inflight-watchdog" }, runInFlightWatchdog, .{self}) catch |err| {
-            log.err("runCompactionLoop: spawn runInFlightWatchdog failed: {s}", .{@errorName(err)});
-            return;
-        };
-        g.spawn(.{ .name = "stats-loop" }, runStatsLoop, .{self}) catch |err| {
-            log.err("runCompactionLoop: spawn runStatsLoop failed: {s}", .{
-                @errorName(err),
-            });
-            return;
-        };
-
-        g.wait();
-        log.info("compaction loops exiting (shutdown)", .{});
+        try g.spawn(
+            .{ .name = "inflight-watchdog" },
+            runInFlightWatchdog,
+            .{self},
+        );
+        try g.spawn(.{ .name = "stats-loop" }, runStatsLoop, .{self});
     }
 
     /// Every 15 s, warns about a manifest change built or waiting for
@@ -1196,10 +1215,7 @@ pub const Engine = struct {
     pub fn runSnapshotLoop(self: *Engine) void {
         // Same barrier as runCompactionLoop — snapshot proposal would
         // race the WAL-tail replay otherwise.
-        self.node.waitForQuorum() catch |err| {
-            log.err("runSnapshotLoop: waitForQuorum: {s}", .{@errorName(err)});
-            return;
-        };
+        if (!self.behindQuorum("runSnapshotLoop")) return;
 
         // The barrier above means replay has reached the commit index, so
         // the manifest now knows every file this node needs.

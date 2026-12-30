@@ -185,42 +185,49 @@ pub const Transport = struct {
                         c.* = null;
                     }
                 }
+                // The new one first: the slot never names freed bytes.
+                const fresh = try self.allocator.dupe(u8, addr);
                 self.allocator.free(existing);
-                slot.addr = try self.allocator.dupe(u8, addr);
+                slot.addr = fresh;
                 // Dial loops already running — they'll pick up the new address.
                 return;
             }
             // First time we have an address — set it and start dial loops.
             log.debug("addPeer got address {s} for peer {d}\n", .{ addr, id });
             slot.addr = try self.allocator.dupe(u8, addr);
-            for ([_]Priority{ .p0, .p1 }) |pri| self.group.spawn(
-                .{ .lane = .raft },
-                dialLoop,
-                .{ self, id, slot.nth, pri },
-            ) catch |err| log.err(
-                "failed to spawn dial loop for peer {d}: {t}",
-                .{ id, err },
-            );
-            return;
+            return self.dialPeer(id, slot.nth);
         }
 
+        const owned_addr = try self.allocator.dupe(u8, addr);
+        errdefer self.allocator.free(owned_addr);
         const slot = try self.allocator.create(PeerSlot);
-        self.slots_made += 1;
+        errdefer self.allocator.destroy(slot);
         slot.* = .{
-            .addr = try self.allocator.dupe(u8, addr),
+            .addr = owned_addr,
             .conn = .{ null, null },
-            .nth = self.slots_made,
+            .nth = self.slots_made + 1,
         };
         try self.peers.put(id, slot);
+        self.slots_made += 1;
 
         log.info("node {d}: added peer {d} addr={s}", .{ self.cfg.self_id, id, addr });
+        return self.dialPeer(id, slot.nth);
+    }
 
-        // Start dial loops for this peer.
+    /// Starts the dial loops of peer `id`, one per priority. Without
+    /// one the peer is never dialed at that priority, so a loop that
+    /// does not start is the caller's to act on.
+    fn dialPeer(self: *Transport, id: u64, nth: u64) !void {
         for ([_]Priority{ .p0, .p1 }) |pri| self.group.spawn(
             .{ .lane = .raft },
             dialLoop,
-            .{ self, id, slot.nth, pri },
-        ) catch {};
+            .{ self, id, nth, pri },
+        ) catch |err| {
+            log.err("node {d}: no dial loop for peer {d}: {t}", .{
+                self.cfg.self_id, id, err,
+            });
+            return err;
+        };
     }
 
     pub fn removePeer(self: *Transport, id: u64) void {
@@ -257,13 +264,7 @@ pub const Transport = struct {
         // Spawn one dial coroutine per (peer, priority) pair.
         var it = self.peers.iterator();
         while (it.next()) |kv| {
-            const peer_id = kv.key_ptr.*;
-            const nth = kv.value_ptr.*.nth;
-            for ([_]Priority{ .p0, .p1 }) |pri| self.group.spawn(
-                .{ .lane = .raft },
-                dialLoop,
-                .{ self, peer_id, nth, pri },
-            ) catch {};
+            try self.dialPeer(kv.key_ptr.*, kv.value_ptr.*.nth);
         }
     }
 

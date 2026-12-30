@@ -71,11 +71,10 @@ pub fn Group(comptime T: type) type {
         /// Spawn `func(args...)` on the process-wide runtime and
         /// register the handle. The spawned function's return type
         /// must equal `T` (checked at comptime). Reserves a result
-        /// slot for typed groups so `wait()` is infallible.
-        ///
-        /// If `handles.append` fails, the fiber has already started —
-        /// the orphaned handle is lost and its return value is leaked.
-        /// Pre-size with `ensureTotalCapacity` if that matters.
+        /// slot for typed groups so `wait()` is infallible. Room for
+        /// the handle is taken before the fiber starts: a spawn that
+        /// fails started nothing, so no fiber runs that `wait` does
+        /// not join.
         pub fn spawn(
             self: *Self,
             opts: _fb.SpawnOptions,
@@ -90,9 +89,12 @@ pub fn Group(comptime T: type) type {
                     );
                 }
             }
+            try self.handles.ensureUnusedCapacity(self.alloc, 1);
+            if (comptime T != void)
+                try self.results.ensureUnusedCapacity(self.alloc, 1);
             const h = try _runtime.spawn(opts, func, args);
-            try self.handles.append(self.alloc, h);
-            if (comptime T != void) try self.results.append(self.alloc, undefined);
+            self.handles.appendAssumeCapacity(h);
+            if (comptime T != void) self.results.appendAssumeCapacity(undefined);
         }
 
         const WaitResult = if (T == void) void else []const T;

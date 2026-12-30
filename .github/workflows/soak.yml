@@ -37,6 +37,8 @@ jobs:
         with:
           version: 0.17.1
 
+      - uses: ./.github/actions/zig-pkgs
+
       # The same key as ci.yml, so the allocator archive is a cache hit.
       - uses: actions/cache@v6
         with:

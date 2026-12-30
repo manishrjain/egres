@@ -740,6 +740,8 @@ pub const Node = struct {
             if (peer.addr.len > 0) {
                 tr.addPeer(peer.id, peer.addr) catch |err| {
                     raft_log.err("failed to add restored peer {d}: {s}", .{ peer.id, @errorName(err) });
+                    // A start with a member it never dials is none.
+                    if (err == error.OutOfMemory) return err;
                 };
             }
         }
@@ -2633,8 +2635,18 @@ pub const Node = struct {
         // the main loop; it is light enough not to matter.
         var g = fiber.Group(void).init(self.allocator);
         defer g.deinit();
+        // Without all of its loops the node cannot run: it stops, and
+        // the loops that did start are joined.
+        errdefer {
+            self.shutdown.fail();
+            g.wait();
+        }
         try g.ensureTotalCapacity(6 + announce_loops);
 
+        // Reacts to the shutdown signal (from wherever it fires) by closing
+        // everything the loops below can park on, then exits with them.
+        // First, so a loop that fails to start ends the ones before it.
+        try g.spawn(.{ .lane = .raft }, shutdownWatchLoop, .{self});
         try g.spawn(
             .{ .lane = .raft, .priority = .high, .worker_id = 0, .name = "raft-main" },
             mainLoop,
@@ -2661,9 +2673,6 @@ pub const Node = struct {
             announceLoop,
             .{self},
         );
-        // Reacts to the shutdown signal (from wherever it fires) by closing
-        // everything the loops above can park on, then exits with them.
-        try g.spawn(.{ .lane = .raft }, shutdownWatchLoop, .{self});
 
         g.wait();
     }
@@ -2682,6 +2691,12 @@ pub const Node = struct {
             }
             const target = self.apply_index.load(.acquire) + 1;
             self.commit_index.waitForUntimed(target) catch |err| {
+                // No room to wait in: a loop that left would apply
+                // nothing for as long as the node runs.
+                if (err == error.OutOfMemory) {
+                    fiber.sleepMs(1);
+                    continue;
+                }
                 if (err != error.Closed) {
                     raft_log.err("applyLoop: waitFor commit >= {d}: {s}", .{ target, @errorName(err) });
                 }
@@ -3337,6 +3352,9 @@ pub const Node = struct {
                     if (cc.addr.len > 0 and cc.node_id != self.id) {
                         tr.addPeer(cc.node_id, cc.addr) catch |err| {
                             raft_log.err("addPeer for {d} failed: {}", .{ cc.node_id, err });
+                            // A member this node never dials.
+                            if (err == error.OutOfMemory)
+                                self.confFailed(cc.node_id, err);
                         };
                     }
                 },
@@ -3402,6 +3420,8 @@ pub const Node = struct {
         if (self.transport) |tr| {
             tr.addPeer(id, addr) catch |err| {
                 raft_log.err("updatePeerAddr: transport addPeer for {d} failed: {s}", .{ id, @errorName(err) });
+                // Its connections still go to the old address.
+                if (err == error.OutOfMemory) self.confFailed(id, err);
             };
         }
     }

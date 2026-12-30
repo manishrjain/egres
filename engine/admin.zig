@@ -801,11 +801,18 @@ pub const AdminServer = struct {
         // Break out of the blocking `accept()` at shutdown: a watcher fiber
         // self-connects to our address when the engine's shutdown channel
         // closes, so the `accept()` below returns and this loop exits.
+        // Without the watcher that accept would never return, and a
+        // shutdown would wait on this loop for good: the node stops
+        // now instead.
         fiber.spawnDetached(
             .{ .name = "admin-listener-stop" },
             Engine.stopListenerOnStart,
             .{ self.engine, self.listen_addr, .shutdown },
-        ) catch {};
+        ) catch |err| {
+            log.err("client listener not started: {s}", .{@errorName(err)});
+            self.engine.node.shutdown.fail();
+            return;
+        };
 
         log.info("client TCP listener started, accepting connections", .{});
 

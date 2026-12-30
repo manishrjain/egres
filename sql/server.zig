@@ -380,11 +380,18 @@ pub const Server = struct {
         // Break the blocking `accept()` at the drain (see AdminServer): a
         // watcher fiber self-connects to our address when the drain
         // starts. No connection is taken from then on.
+        // Without it nothing would wake the accept below, and a
+        // shutdown would wait on this loop for good: the node stops
+        // now instead.
         fiber.spawnDetached(
             .{ .name = "sql-listener-stop" },
             engine.Engine.stopListenerOnStart,
             .{ self.engine, self.listen_addr, .drain },
-        ) catch {};
+        ) catch |err| {
+            log.err("sql listener not started: {s}", .{@errorName(err)});
+            self.engine.node.shutdown.fail();
+            return;
+        };
 
         log.info("sql listener started on port {d} (pgwire)", .{listener.port()});
         const shutdown: *const fiber.Shutdown = &self.engine.node.shutdown;

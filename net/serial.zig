@@ -46,6 +46,8 @@ pub const Serial = struct {
         errdefer allocator.free(write_buf);
         const read_buf = try allocator.alloc(u8, buf_size);
         errdefer allocator.free(read_buf);
+        var outbound = try fiber.Channel(OutboundMsg).initAlloc(allocator, 256);
+        errdefer outbound.deinit();
         const self = try allocator.create(Serial);
         self.* = .{
             .allocator = allocator,
@@ -54,7 +56,7 @@ pub const Serial = struct {
             .write_buf = write_buf,
             .read_buf = read_buf,
             .buf_reader = tcp_stream.reader(read_buf),
-            .outbound = try fiber.Channel(OutboundMsg).initAlloc(allocator, 256),
+            .outbound = outbound,
             .last_recv_ms = std.atomic.Value(i64).init(utils.coarseMs()),
             .closed = false,
             .drop_messages = std.atomic.Value(bool).init(false),

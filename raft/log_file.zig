@@ -1327,7 +1327,10 @@ pub const LogBuf = struct {
 
             self.buffered.waitForOrReset(self.synced.load() + 1) catch |err| switch (err) {
                 error.Reset => continue,
-                error.Closed, error.OutOfMemory => return,
+                error.Closed => return,
+                // No room to wait in. A writer that left would leave
+                // every append after it waiting: it looks again.
+                error.OutOfMemory => fiber.sleepMs(1),
             };
         }
     }
