@@ -392,7 +392,10 @@ pub fn mergeHistograms(
     }.lt);
 
     var out: std.ArrayList(Point) = .empty;
-    errdefer freePoints(alloc, out.toOwnedSlice(alloc) catch &.{});
+    errdefer {
+        for (out.items) |p| alloc.free(p.key);
+        out.deinit(alloc);
+    }
 
     var k: u64 = 1;
     var last_count: ?u64 = null;
@@ -412,7 +415,8 @@ pub fn mergeHistograms(
         if (last_count != null and last_count.? == below) continue;
 
         last_count = below;
-        try out.append(alloc, .{
+        try out.ensureUnusedCapacity(alloc, 1);
+        out.appendAssumeCapacity(.{
             .key = try alloc.dupe(u8, key),
             .count = below,
         });

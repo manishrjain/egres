@@ -690,6 +690,14 @@ pub const Tree = struct {
             .key_range = kr,
             .kind = kind,
         };
+        // The first hold registers the lock, and a candidate may be
+        // queued: a failure from here undoes both before the tree's
+        // memory goes.
+        errdefer {
+            self.clearCandidate();
+            self.stats_arena.deinit();
+            self.mu.deinit();
+        }
         // Unpublished, so uncontended — but the levels take the token, and
         // the tree is at its final address, so the lock is simply taken.
         {
@@ -840,9 +848,11 @@ pub const Tree = struct {
             if (overlapping.len == 0) continue;
 
             if (level_idx == 0) {
+                // Room first: an iterator holds its table from init.
+                try iters.ensureUnusedCapacity(allocator, overlapping.len);
                 for (overlapping) |e| {
                     if (e.table.index.max_version <= min_ts) continue;
-                    try iters.append(allocator, .{
+                    iters.appendAssumeCapacity(.{
                         .table = TableIterator.init(
                             allocator,
                             e.table,
@@ -856,23 +866,23 @@ pub const Tree = struct {
                 }
             } else {
                 var subs: std.ArrayList(TableIterator) = .empty;
+                try iters.ensureUnusedCapacity(allocator, 1);
+                try subs.ensureTotalCapacity(allocator, overlapping.len);
                 for (overlapping) |e| {
                     if (e.table.index.max_version <= min_ts) continue;
-                    const tbl = e.table;
-                    const sub = TableIterator.init(
+                    subs.appendAssumeCapacity(TableIterator.init(
                         allocator,
-                        tbl,
+                        e.table,
                         .{
                             .namespace = self.namespace,
                             .table_id = self.tableId(),
                         },
                         dir,
-                    );
-                    try subs.append(allocator, sub);
+                    ));
                 }
                 if (subs.items.len == 0) continue;
                 const concat = ConcatIterator.init(subs.items, dir);
-                try iters.append(allocator, .{ .concat = concat });
+                iters.appendAssumeCapacity(.{ .concat = concat });
             }
         }
 

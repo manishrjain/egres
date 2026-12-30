@@ -523,15 +523,18 @@ pub const Memtables = struct {
         self.mu.lock(@src());
         defer self.mu.unlock();
 
+        // The new one first: a swap that fails leaves `current` as it
+        // was, held once.
+        const new_mt = try SkipList.init(self.allocator);
+        errdefer new_mt.release();
+        new_mt.raft_index = log_index;
+        new_mt.replay_from = log_index;
         if (self.current.raft_index == 0) {
             self.current.release();
         } else {
             // Newest-first: the just-frozen memtable goes in front.
             try self.immutables.insert(self.allocator, 0, self.current);
         }
-        const new_mt = try SkipList.init(self.allocator);
-        new_mt.raft_index = log_index;
-        new_mt.replay_from = log_index;
         self.current = new_mt;
     }
 
@@ -869,6 +872,11 @@ pub const Forest = struct {
             edges.len + 1,
         );
         defer group.deinit();
+        // Joined on every path, since a partition reads this frame.
+        defer for (group.wait()) |r_opt| {
+            var r = r_opt orelse continue;
+            r.deinit(self.allocator);
+        };
         var lo = Key.inf;
         for (edges, 0..) |hi, i| {
             try group.spawn(
@@ -884,10 +892,6 @@ pub const Forest = struct {
             .{ self, lists, lo, Key.inf, snapshot_ts, opts },
         );
         const results = group.wait();
-        defer for (results) |r_opt| {
-            var r = r_opt orelse continue;
-            r.deinit(self.allocator);
-        };
 
         // The names' durability barrier: every put above is synced.
         try self.store.sync();

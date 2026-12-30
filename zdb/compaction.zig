@@ -656,8 +656,10 @@ fn pickJob(self: *Tree, held: Lock.Shared, src: usize) ?CompactCandidate {
     var movables: std.ArrayList(TableEntry) = .empty;
     defer movables.deinit(self.ground.allocator);
     for (pool) |e| {
-        if (movable(self, held, dest, e))
-            movables.append(self.ground.allocator, e) catch unreachable;
+        if (!movable(self, held, dest, e)) continue;
+
+        // Without room for more, the pick is among the ones found.
+        movables.append(self.ground.allocator, e) catch break;
     }
 
     if (movables.items.len > 0) {
@@ -1032,15 +1034,22 @@ pub fn mergeAndWrite(
         &part_buf,
     );
 
+    // A partition not handed to a fiber still owns its concat.
+    var spawned: usize = 0;
+    errdefer for (parts[spawned..]) |*part| part.bot.deinit();
+
     var group = try fiber.Group(?_emitter.Result).initCapacity(
         self.ground.allocator,
         parts.len,
     );
     defer group.deinit();
-
-    // A partition not handed to a fiber still owns its concat.
-    var spawned: usize = 0;
-    errdefer for (parts[spawned..]) |*part| part.bot.deinit();
+    // Joined on every path, since a partition reads this frame. The
+    // results are copied into `changes` below, or dropped when the
+    // job fails.
+    defer for (group.wait()) |r_opt| {
+        var r = r_opt orelse continue;
+        r.changes.deinit(self.ground.allocator);
+    };
 
     for (parts) |part| {
         try group.spawn(
@@ -1051,11 +1060,6 @@ pub fn mergeAndWrite(
         spawned += 1;
     }
     const results = group.wait();
-    // Copied into `changes` below, or dropped when the job fails.
-    defer for (results) |r_opt| {
-        var r = r_opt orelse continue;
-        r.changes.deinit(self.ground.allocator);
-    };
 
     // Every partition's puts are done; this makes their names durable.
     try self.ground.cache.store.sync();

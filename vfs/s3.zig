@@ -504,6 +504,9 @@ pub const S3Store = struct {
             chunks.count(),
         );
         defer group.deinit();
+        // A read that could not start leaves the ones before it
+        // running, into this arena: they are joined on every path.
+        defer _ = group.wait();
         for (chunks.values()) |*chunk| {
             try group.spawn(.{}, readChunk, .{
                 self, name, chunk_bytes, chunk,

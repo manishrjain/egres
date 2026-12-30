@@ -301,6 +301,7 @@ pub const Table = struct {
             table_index.binary_fuse = null;
             break :blk filter;
         } else null;
+        errdefer if (binary_fuse) |*bf| bf.deinit(allocator);
 
         // Copied out of the decoded field: zroar wants its buffer 8-byte
         // aligned, and a decoded field is not. The field's own copy is

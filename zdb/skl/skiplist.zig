@@ -95,6 +95,7 @@ pub const SkipList = struct {
     /// skiplists like a transaction's pending writes.
     pub fn initCapacity(allocator: Allocator, capacity: usize) !*Self {
         var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
         if (capacity > 0) {
             // Reserve the first chunk at `capacity` bytes without
             // touching it. Through the raw entry point: `Allocator.alloc`

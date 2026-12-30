@@ -284,6 +284,12 @@ fn throughput(
     var stop = std.atomic.Value(bool).init(false);
     var group = fiber.Group(anyerror!u64).init(a);
     defer group.deinit();
+    // A worker that could not start leaves the ones before it running,
+    // on `file` and `stop`: they are stopped and joined on every path.
+    defer {
+        stop.store(true, .release);
+        _ = group.wait();
+    }
     const t0 = utils.timestampNow(.monotonic, .nanos);
     for (0..depth) |i| {
         try group.spawn(.{ .worker_id = @intCast(i) }, worker, .{

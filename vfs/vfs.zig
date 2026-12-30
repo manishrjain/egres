@@ -670,7 +670,10 @@ pub fn listFiles(alloc: std.mem.Allocator, dir: String, detail: ListDetail) ![]O
     defer fs.freeEntries(alloc, entries);
 
     var out: std.ArrayList(ObjectInfo) = .empty;
-    errdefer freeObjectInfos(alloc, out.toOwnedSlice(alloc) catch &.{});
+    errdefer {
+        for (out.items) |info| alloc.free(info.name);
+        out.deinit(alloc);
+    }
 
     for (entries) |entry| {
         if (entry.kind != .file) continue;
