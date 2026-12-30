@@ -88,6 +88,8 @@ const Shape = struct {
     /// A WAL's disk, or the store every node shares, with errors, out
     /// altogether, or with a filesystem that shuts.
     bad_disks: bool = false,
+    /// A node whose allocations fail.
+    bad_memory: bool = false,
     /// The clients run this long before the disturbance, under it,
     /// and after it is over, and up to as long again each.
     quiet_ms: u64 = 400,
@@ -254,6 +256,9 @@ const Member = struct {
     raft_addr: []u8,
     sql_addr: []u8,
     wal_dir: []u8,
+    /// What every boot of the node allocates from. On the heap: an
+    /// engine holds it, and `putLast` moves the Member.
+    mem: *fiber.FaultyAllocator,
     boot: ?*Instance = null,
     /// How many times it was started: a session names the boot it is
     /// on.
@@ -262,9 +267,10 @@ const Member = struct {
     isolated: bool = false,
     /// Without power, by `Cluster.crash`, until `Cluster.restart`.
     down: bool = false,
-    /// Its WAL's disk or the store has errors this round: a statement
-    /// it refuses is theirs, and it may stop by itself. Until the
-    /// round's clients are done, which is after the disks work again.
+    /// Its WAL's disk, the store or its allocator has errors this
+    /// round: a statement it refuses is theirs, and it may stop by
+    /// itself. Until the round's clients are done, which is after
+    /// they work again.
     faulty: bool = false,
     /// Stopped by itself, to be started again by `Cluster.supervise`.
     exited: bool = false,
@@ -314,8 +320,8 @@ const Cluster = struct {
     /// Nodes that stopped to load a snapshot the leader sent, and were
     /// started again.
     reloads: u64 = 0,
-    /// Nodes that stopped on a disk with errors, and were started
-    /// again.
+    /// Nodes that stopped on a disk with errors or an apply out of
+    /// memory, and were started again.
     gave_up: u64 = 0,
 
     fn deinit(self: *Cluster) void {
@@ -324,6 +330,7 @@ const Cluster = struct {
         );
         for (self.members.items) |*member| {
             if (member.boot) |inst| inst.close(member);
+            self.alloc.destroy(member.mem);
             self.alloc.free(member.raft_addr);
             self.alloc.free(member.sql_addr);
             self.alloc.free(member.wal_dir);
@@ -358,6 +365,10 @@ const Cluster = struct {
             dir, id,
         });
         errdefer alloc.free(wal_dir);
+        // Seeded when its allocations are made to fail (`breakMem`).
+        const mem = try alloc.create(fiber.FaultyAllocator);
+        errdefer alloc.destroy(mem);
+        mem.* = .init(alloc, 0);
 
         const addr = try fiber.net.IpAddress.parseIpAndPort(raft_addr);
         try self.members.append(alloc, .{
@@ -366,6 +377,7 @@ const Cluster = struct {
             .raft_addr = raft_addr,
             .sql_addr = sql_addr,
             .wal_dir = wal_dir,
+            .mem = mem,
         });
         try self.seen.append(alloc, .{});
         return &self.members.items[self.members.items.len - 1];
@@ -395,7 +407,7 @@ const Cluster = struct {
         }
         member.boots += 1;
         member.boot = try Instance.open(
-            self.alloc,
+            member.mem.allocator(),
             member,
             self.store_dir,
             seeds.items,
@@ -458,8 +470,9 @@ const Cluster = struct {
     /// leader sent it (`raft.Node.handleInstallSnapshot`), which the
     /// binary answers by opening it again in the same process
     /// (egres/main.zig), or when a disk with errors made it give up
-    /// on its log, where the process exits and is started again; any
-    /// other reason fails the run. Until `stop`.
+    /// on its log or an apply ran out of memory, where the process
+    /// exits and is started again; any other reason fails the run.
+    /// Until `stop`.
     fn supervise(self: *Cluster, stop: *const bool) void {
         while (!stop.*) : (fiber.sleepMs(poll_ms)) {
             for (self.members.items) |*member| {
@@ -489,10 +502,11 @@ const Cluster = struct {
                 self.reloads += 1;
             } else {
                 // Only a disk that fails it for long enough makes a
-                // node give up on its log.
+                // node give up on its log, and only an allocation
+                // that fails under an apply makes it give up there.
                 if (!member.faulty) return error.NodeGaveUp;
                 self.gave_up += 1;
-                log.info("node {d}: gave up on its disk", .{member.id});
+                log.info("node {d}: gave up", .{member.id});
             }
             self.close(member);
             member.exited = true;
@@ -644,6 +658,33 @@ const Cluster = struct {
         self.net.healAll();
         self.net.undelayAll();
         for (self.members.items) |*member| member.isolated = false;
+    }
+
+    /// `member`'s allocations fail, from one in a hundred thousand to
+    /// one in a hundred: the node is short of memory, not out of it.
+    fn breakMem(self: *Cluster, member: *Member) void {
+        _ = self;
+        const rand = fiber.random();
+        const rates = [_]u32{ 100, 1_000, 10_000, 100_000 };
+        const one_in = rates[rand.uintLessThan(usize, rates.len)];
+        log.info("node {d}: one allocation in {d} fails", .{
+            member.id, one_in,
+        });
+        member.faulty = true;
+        member.mem.prng = .init(rand.int(u64));
+        member.mem.one_in = one_in;
+    }
+
+    /// Every allocation is granted again.
+    fn mendMem(self: *Cluster) void {
+        for (self.members.items) |*member| {
+            if (member.mem.one_in == 0) continue;
+
+            log.info("node {d}: {d} of {d} allocations failed", .{
+                member.id, member.mem.refused, member.mem.asked,
+            });
+            member.mem.one_in = 0;
+        }
     }
 
     /// `member`'s WAL is on a disk with `rates`.
@@ -824,6 +865,7 @@ const Cluster = struct {
     fn retire(self: *Cluster) !void {
         try self.stopped();
         const member = &self.removed.?;
+        self.alloc.destroy(member.mem);
         self.alloc.free(member.raft_addr);
         self.alloc.free(member.sql_addr);
         self.alloc.free(member.wal_dir);
@@ -908,9 +950,13 @@ const Cluster = struct {
         const first = &self.members.items[0];
         const want = first.node().?;
         var lo: u64 = 1;
-        for (self.members.items) |*member|
-            lo = @max(lo, member.node().?.log.firstIndex());
-        const last = want.log.lastIndex();
+        // An entry the leader has just taken is not on the others yet.
+        var last = want.log.lastIndex();
+        for (self.members.items) |*member| {
+            const node_log = member.node().?.log;
+            lo = @max(lo, node_log.firstIndex());
+            last = @min(last, node_log.lastIndex());
+        }
         for (self.members.items[1..]) |*member| {
             const node = member.node().?;
             var index = lo;
@@ -2038,6 +2084,8 @@ const Disturbance = enum {
     store_errors,
     /// The store, failing every op.
     store_outage,
+    /// A node whose allocations fail, at the rate it draws.
+    mem_errors,
 };
 
 const Clients = struct {
@@ -2109,6 +2157,7 @@ fn runRound(
     // A client parked on a node that is cut off is answered only once
     // the node hears of its successor.
     defer cluster.mendNet();
+    defer cluster.mendMem();
 
     try group.spawn(.{}, Cluster.watch, .{ cluster, &stop });
     for (&clients.writers) |*writer|
@@ -2133,6 +2182,7 @@ fn runRound(
         .wal_shut => try cluster.breakWal(victim, .{ .shutdown = 1000 }),
         .store_errors => try cluster.breakStore(drawFaults()),
         .store_outage => try cluster.breakStore(dead_disk),
+        .mem_errors => cluster.breakMem(victim),
     }
     const disturbed_ms = shape.disturbed_ms +
         rand.uintLessThan(u64, shape.disturbed_ms);
@@ -2164,6 +2214,7 @@ fn runRound(
         .store_errors,
         .store_outage,
         => try cluster.mendDisks(),
+        .mem_errors => cluster.mendMem(),
     }
     fiber.sleepMs(shape.healed_ms + rand.uintLessThan(u64, shape.healed_ms));
 }
@@ -2237,6 +2288,14 @@ test "sim: cluster rides out a bad network" {
 
 test "sim: cluster rides out bad disks" {
     try onCluster(.{ .partitions = false, .bad_disks = true }, disturb);
+}
+
+test "sim: cluster rides out allocations that fail" {
+    try onCluster(.{
+        .partitions = false,
+        .crashes = false,
+        .bad_memory = true,
+    }, disturb);
 }
 
 // Minutes per seed, so opt-in (`--bigtest`).
@@ -3179,6 +3238,8 @@ fn disturb(
         .wal_errors,   .wal_outage,   .wal_shut,
         .store_errors, .store_outage,
     });
+    if (shape.bad_memory)
+        try kinds.appendSlice(alloc, &.{ .mem_errors, .mem_errors });
 
     const rand = fiber.random();
     for (0..shape.rounds) |round| {
@@ -3212,7 +3273,7 @@ fn disturb(
     log.info("{d} statements and blocks over {d} rounds and {d} leaders," ++
         " {d} sessions ended under a writer, {d} of them with a" ++
         " statement in flight that was kept; {d} snapshots sent to a" ++
-        " node and loaded; {d} times a node gave up on its disk", .{
+        " node and loaded; {d} times a node gave up", .{
         ops,               shape.rounds,
         cluster.elections, lost,
         kept,              cluster.reloads,
