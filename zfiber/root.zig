@@ -112,6 +112,11 @@ pub const Inflight = _sync.Inflight;
 pub const SafeHashMap = @import("safe_hash_map.zig").SafeHashMap;
 pub const SafeArray = @import("safe_array.zig").SafeArray;
 
+// The simulation's memory faults: an allocator that refuses requests
+// at a rate.
+pub const FaultyAllocator =
+    @import("faulty_allocator.zig").FaultyAllocator;
+
 // Lock-holder tracking for the tracked Mutex/RWMutex modes — `dumpLocks`
 // answers "which locks are held, by what code?" on a wedged server.
 const _lock_registry = @import("lock_registry.zig");
