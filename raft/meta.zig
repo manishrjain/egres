@@ -70,33 +70,23 @@ pub const MetaStore = struct {
         const state_path = try std.fs.path.join(alloc, &.{ path, state_file_name });
         defer alloc.free(state_path);
 
-        // Open the existing state.bin if present; otherwise create + initialise.
-        // Both branches set DSYNC so subsequent writes are durable on return —
-        // we never call state_file.sync() in the hot path.
+        // O_DSYNC: a write is durable when it returns, so the hot path
+        // never calls state_file.sync().
         const state_opts: _vfs.FileOptions = .{
             .flags = .{ .writable = true, .dsync = true },
         };
-        var fresh = false;
         var state_file = vfs.openFile(
             alloc,
             state_path,
             state_opts,
         ) catch |err| switch (err) {
             error.FileNotFound => blk: {
-                fresh = true;
-                break :blk try vfs.createFile(state_path, .{
-                    .flags = .{ .writable = true, .truncate = true, .dsync = true },
-                });
+                try create(vfs, alloc, path, state_path);
+                break :blk try vfs.openFile(alloc, state_path, state_opts);
             },
             else => return err,
         };
         errdefer state_file.close();
-
-        if (fresh) {
-            try state_file.truncate(state_file_size);
-            // O_DSYNC makes the file's bytes durable, not its name.
-            try _vfs.syncDir(path);
-        }
 
         var ms: MetaStore = .{
             .allocator = alloc,
@@ -104,19 +94,51 @@ pub const MetaStore = struct {
             .hard_state = .{},
             .active_slot = 0,
         };
-
-        if (fresh) {
-            // Seed slot A with seq=0 and slot B with seq=1; both default-zero
-            // HardState. After this the highest-seq winner is slot B.
-            try ms.writeSlot(.{ .seq = 0 }, 0);
-            try ms.writeSlot(.{ .seq = 1 }, 1);
-            ms.hard_state = .{ .seq = 1 };
-            ms.active_slot = 1;
-        } else {
-            try ms.recoverHardState();
-        }
-
+        try ms.recoverHardState();
         return ms;
+    }
+
+    /// Make state.bin with both slots written. It is filled under a
+    /// second name and renamed in: a crash part way leaves no
+    /// state.bin, and the next open makes it again, over what is left
+    /// under the second name.
+    fn create(
+        vfs: *const _vfs.VFS,
+        alloc: std.mem.Allocator,
+        dir: String,
+        state_path: String,
+    ) !void {
+        const tmp_path = try std.fs.path.join(
+            alloc,
+            &.{ dir, state_file_name ++ ".tmp" },
+        );
+        defer alloc.free(tmp_path);
+
+        {
+            const tmp_file = try vfs.createFile(tmp_path, .{
+                .flags = .{ .writable = true, .truncate = true, .dsync = true },
+            });
+            defer tmp_file.close();
+
+            var seed: MetaStore = .{
+                .allocator = alloc,
+                .state_file = tmp_file,
+                .hard_state = .{},
+                .active_slot = 0,
+            };
+            // The higher seq wins at open: slot B, the default
+            // HardState.
+            try seed.writeSlot(.{ .seq = 0 }, 0);
+            try seed.writeSlot(.{ .seq = 1 }, 1);
+        }
+        try _vfs.renameFile(tmp_path, state_path);
+        // O_DSYNC makes the file's bytes durable, not its name. A name
+        // that may not be durable is taken back: the next open would
+        // find it and go on, and a crash could then lose a vote.
+        _vfs.syncDir(dir) catch |err| {
+            _vfs.deleteFile(state_path) catch {};
+            return err;
+        };
     }
 
     pub fn deinit(self: *MetaStore) void {

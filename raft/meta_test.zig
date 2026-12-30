@@ -98,6 +98,59 @@ test "meta: a crash keeps the last hardstate" {
     );
 }
 
+test "meta: a first open cut short is made again" {
+    // Only the simulated disk fails and loses power.
+    const disk = fiber.simDisk() orelse return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const dir = try makeTempMetaDir(alloc);
+    defer {
+        vfs.deleteTree(dir) catch {};
+        alloc.free(dir);
+    }
+    try vfs.createDirPath(dir);
+
+    try disk.setFaults(dir, .{ .write = 1000 });
+    try std.testing.expectError(
+        error.InputOutput,
+        meta.MetaStore.openPath(vfs.g(), dir, alloc),
+    );
+    try disk.setFaults(dir, .{});
+    // What the failed open deleted is back, if its name was durable.
+    disk.crash(dir, .lose_all);
+
+    var ms = try meta.MetaStore.openPath(vfs.g(), dir, alloc);
+    defer ms.deinit();
+    try std.testing.expectEqual(@as(u64, 0), ms.hardState().current_term);
+    try std.testing.expectEqual(@as(u8, 1), ms.active_slot);
+}
+
+test "meta: a state file left half made is not the state file" {
+    const alloc = std.testing.allocator;
+    const dir = try makeTempMetaDir(alloc);
+    defer {
+        vfs.deleteTree(dir) catch {};
+        alloc.free(dir);
+    }
+    try vfs.createDirPath(dir);
+
+    const tmp_path = try std.fs.path.join(alloc, &.{ dir, "state.bin.tmp" });
+    defer alloc.free(tmp_path);
+    try vfs.writeAndSync(tmp_path, "cut short", .{
+        .flags = .{ .writable = true, .truncate = true },
+    });
+
+    {
+        var ms = try meta.MetaStore.openPath(vfs.g(), dir, alloc);
+        defer ms.deinit();
+        try ms.setHardState(.{ .current_term = 2, .voted_for = 1 });
+    }
+    try std.testing.expectError(error.FileNotFound, vfs.access(tmp_path));
+
+    var ms2 = try meta.MetaStore.openPath(vfs.g(), dir, alloc);
+    defer ms2.deinit();
+    try std.testing.expectEqual(@as(u64, 2), ms2.hardState().current_term);
+}
+
 test "meta: a failed write leaves the last hardstate in place" {
     // Only the simulated disk fails on purpose.
     const disk = fiber.simDisk() orelse return error.SkipZigTest;

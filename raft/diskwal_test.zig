@@ -1507,6 +1507,57 @@ test "entry cache byte cap evicts the oldest, keeps one oversized" {
     try std.testing.expectEqual(@as(usize, 1), cache.bytes);
 }
 
+test "entry cache names the newest entry an append drops" {
+    const alloc = std.testing.allocator;
+    var cache = try EntryCache.init(alloc, 4, 10);
+    defer cache.deinit();
+
+    try std.testing.expectEqual(@as(?u64, null), cache.lastEvicted(99));
+    try cache.append(7, 1, "aaaa");
+    try cache.append(8, 1, "bbbb");
+    try std.testing.expectEqual(@as(?u64, null), cache.lastEvicted(2));
+    try std.testing.expectEqual(@as(?u64, 7), cache.lastEvicted(4));
+    // Past the cap on its own: both go.
+    try std.testing.expectEqual(@as(?u64, 8), cache.lastEvicted(12));
+
+    // A full ring drops one, whatever the size.
+    try cache.append(9, 1, "c");
+    try cache.append(10, 1, "d");
+    try std.testing.expectEqual(@as(?u64, 7), cache.lastEvicted(0));
+}
+
+test "diskwal writes every entry a large append pushes out of the cache" {
+    const alloc = std.testing.allocator;
+    const wal_dir = try makeTempWalDir(alloc);
+    defer {
+        vfs.deleteTree(wal_dir) catch {};
+        alloc.free(wal_dir);
+    }
+    var ds = try raft.DiskWAL.openPath(wal_dir, alloc, .{
+        .cache_bytes = 1024,
+    });
+    defer ds.deinit();
+
+    try appendEntry(alloc, &ds, 1, 1, "p1");
+    try ds.sync();
+
+    // One batch: nothing in it is written until it is all appended.
+    // The third entry is past the cache's cap on its own, so it pushes
+    // out the first, which is on disk, and the two before it, which
+    // are not.
+    const big = utils.repeat("d", 4096);
+    var batch: [3]zen.LogEntryBuffer = .{
+        try makeLogEntry(alloc, 2, 1, "p0"),
+        try makeLogEntry(alloc, 3, 1, "p1"),
+        try makeLogEntry(alloc, 4, 1, big),
+    };
+    defer for (&batch) |*entry| entry.deinit();
+    try ds.addEntries(&batch);
+
+    try std.testing.expect(ds.syncedIndex() >= 3);
+    try checkRange(&ds, 1, 4);
+}
+
 test "entry cache ring wraparound evicts oldest" {
     const alloc = std.testing.allocator;
     var cache = try EntryCache.init(alloc, 4, 1 << 20);
@@ -2503,6 +2554,119 @@ fn appendPreparedSnapshot(
     };
     try appendSnapshot(alloc, ds, index, snap);
     try ds.setSnapshot(snap, index);
+}
+
+test "diskwal: an append that fails for memory leaves the log whole" {
+    const alloc = std.testing.allocator;
+    const count: u64 = 40;
+
+    // The same allocation of every append fails, a later one each
+    // pass, until a pass appends with none refused.
+    var nth: usize = 0;
+    while (true) : (nth += 1) {
+        const wal_dir = try makeTempWalDir(alloc);
+        defer {
+            vfs.deleteTree(wal_dir) catch {};
+            alloc.free(wal_dir);
+        }
+        var failing = std.testing.FailingAllocator.init(alloc, .{});
+        var refused = false;
+        {
+            var ds = try raft.DiskWAL.openPath(
+                wal_dir,
+                failing.allocator(),
+                .{},
+            );
+            defer ds.deinit();
+            while (ds.lastIndex() < count) {
+                const index = ds.lastIndex() + 1;
+                const payload = if ((index & 1) == 0) "p0" else "p1";
+                failing.fail_index = failing.alloc_index + nth;
+                appendEntry(alloc, &ds, index, 1, payload) catch {};
+                failing.fail_index = std.math.maxInt(usize);
+                if (!failing.has_induced_failure) continue;
+
+                // Asked again, as raft does, when it did not go in.
+                failing.has_induced_failure = false;
+                refused = true;
+                if (ds.lastIndex() < index)
+                    try appendEntry(alloc, &ds, index, 1, payload);
+            }
+            try ds.sync();
+        }
+
+        // From the files alone: the cache is gone with the old log.
+        var ds = try raft.DiskWAL.openPath(wal_dir, alloc, .{});
+        defer ds.deinit();
+        try std.testing.expectEqual(count, ds.lastIndex());
+        try checkRange(&ds, 1, count + 1);
+        if (!refused) break;
+    }
+}
+
+test "diskwal: a rotation that fails for memory loses no entry" {
+    const alloc = std.testing.allocator;
+    const opts: raft.diskwal.OpenOptions = .{
+        .log_file_size = 17 << 20,
+        .prezero = .true,
+    };
+    const payload = try alloc.alloc(u8, 300 * 1024);
+    defer alloc.free(payload);
+
+    // One allocation of the rotation fails, a later one each pass,
+    // until a pass rotates with none refused.
+    var nth: usize = 0;
+    while (true) : (nth += 1) {
+        const wal_dir = try makeTempWalDir(alloc);
+        defer {
+            vfs.deleteTree(wal_dir) catch {};
+            alloc.free(wal_dir);
+        }
+        var failing = std.testing.FailingAllocator.init(alloc, .{});
+        {
+            var ds = try raft.DiskWAL.openPath(
+                wal_dir,
+                failing.allocator(),
+                opts,
+            );
+            defer ds.deinit();
+            // One batch, so no file is being prepared when its fourth
+            // record rotates: that one goes into a file that is not
+            // filled, which the next append leaves as soon as a
+            // prepared one is ready.
+            var batch: [4]zen.LogEntryBuffer = undefined;
+            for (&batch, 1..) |*entry, i| {
+                entry.* = try makeLogEntry(alloc, @intCast(i), 1, payload);
+            }
+            defer for (&batch) |*entry| entry.deinit();
+            try ds.addEntries(&batch);
+            try std.testing.expect(!ds.wal_store.current.filled);
+            awaitReady(&ds.wal_store.next);
+
+            fillLargePayload(payload, 5);
+            failing.fail_index = failing.alloc_index + nth;
+            appendEntry(alloc, &ds, 5, 1, payload) catch {};
+            failing.fail_index = std.math.maxInt(usize);
+
+            // The log goes on from what it says it holds, and stops
+            // short of filling the file: a rotation that succeeds
+            // would write the outgoing file's header over again.
+            var next = ds.lastIndex() + 1;
+            while (next <= 6) : (next += 1) {
+                fillLargePayload(payload, next);
+                try appendEntry(alloc, &ds, next, 1, payload);
+            }
+            try ds.sync();
+        }
+
+        var ds = try raft.DiskWAL.openPath(wal_dir, alloc, opts);
+        defer ds.deinit();
+        try std.testing.expectEqual(@as(u64, 6), ds.lastIndex());
+        var result = try ds.entriesRange(.{ .lo = 1, .hi = 7 });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 6), result.entries.len);
+        if (!failing.has_induced_failure) break;
+    }
 }
 
 // One 300 KiB record, appended with the next log file already

@@ -403,7 +403,6 @@ pub const LogFile = struct {
             .mode = .default,
             .flags = .{ .writable = true, .dsync = true },
         });
-        errdefer handle.close();
 
         // If the file is smaller than the header region, it was partially created
         // (crash during createCurrent). Re-create it.
@@ -411,8 +410,21 @@ pub const LogFile = struct {
             handle.close();
             return createCurrent(vfs, alloc, dir_path, fid, opts);
         }
+        errdefer handle.close();
 
         var lf = try scanFrames(fid, handle, alloc);
+        errdefer lf.slots.deinit(alloc);
+
+        // The file that takes the appends lists no record in its
+        // header: an open of it as a rotated file would trust the list
+        // over the records (`openRotated`). This one has a list when
+        // it was rotated out and the file after it is gone.
+        if (readHeader(alloc, handle)) |listed| {
+            var slots = listed;
+            defer slots.deinit(alloc);
+            if (slots.items.len > 0) try lf.clearHeader();
+        } else |err| if (err != error.InvalidLogHeader) return err;
+
         // A log file from before pre-zeroing, or one whose preparation
         // was cut short: bring it to size so appends never grow it.
         if (lf.handle.file_size < opts.log_file_size and opts.prezero == .true) {
@@ -441,7 +453,7 @@ pub const LogFile = struct {
         // file whose name may not be durable is not used.
         _vfs.syncDir(dir_path) catch |err| {
             lf.deinit();
-            deleteFileByName(alloc, dir_path, name) catch {};
+            deleteFileByName(dir_path, name) catch {};
             return err;
         };
         return lf;
@@ -608,10 +620,12 @@ pub const LogFile = struct {
         entry_bytes: String,
         reader: zen.LogEntryReader,
     ) !void {
+        // Room for the slot first: a frame in the buffer that no slot
+        // names would put every record after it at the wrong offset.
+        try self.slots.ensureUnusedCapacity(self.allocator, 1);
         const sz = try zbuf.Frame.append(buf, self.allocator, entry_bytes);
 
-        // Update in-memory slot table.
-        try self.slots.append(self.allocator, .{
+        self.slots.appendAssumeCapacity(.{
             .term = reader.term(),
             .index = reader.index(),
             .timestamp = reader.timestamp(),
@@ -811,7 +825,7 @@ pub const NextLog = struct {
         errdefer lf.deinit();
         const tmp_fid = lf.fid;
         self.rename(tmp_fid, .tmp, fid) catch |err| {
-            deleteTmpByFid(self.allocator, self.dir_path, tmp_fid);
+            deleteTmpByFid(self.dir_path, tmp_fid);
             return err;
         };
         lf.fid = fid;
@@ -915,9 +929,7 @@ pub const NextLog = struct {
         if (self.canAdopt(lf.write_offset)) {
             if (self.renameToSpare(lf.fid)) return else |_| {}
         }
-        const path = self.fullPath(lf.fid, .log) catch return;
-        defer self.allocator.free(path);
-        _vfs.deleteFile(path) catch {};
+        deleteLogByFid(self.dir_path, lf.fid);
     }
 
     /// Whether a file with `bytes` of it written joins the pool. Not
@@ -951,14 +963,14 @@ pub const NextLog = struct {
         self.rotations = 0;
         while (self.spares.items.len > self.spare_cap) {
             const fid = self.spares.pop().?;
-            deleteTmpByFid(self.allocator, self.dir_path, fid);
+            deleteTmpByFid(self.dir_path, fid);
         }
     }
 
     /// Unlink every pooled file.
     pub fn dropSpares(self: *NextLog) void {
         for (self.spares.items) |fid| {
-            deleteTmpByFid(self.allocator, self.dir_path, fid);
+            deleteTmpByFid(self.dir_path, fid);
         }
         self.spares.clearRetainingCapacity();
     }
@@ -1041,7 +1053,7 @@ pub const NextLog = struct {
                     const fid = self.takeFid();
                     self.rename(old_fid, .log, fid) catch |err| {
                         prepared.deinit();
-                        deleteLogByFid(self.allocator, self.dir_path, old_fid);
+                        deleteLogByFid(self.dir_path, old_fid);
                         return err;
                     };
                     prepared.fid = fid;
@@ -1067,7 +1079,7 @@ pub const NextLog = struct {
         if (self.creating) |*handle| {
             defer self.creating = null;
             var lf = handle.join() catch return;
-            deleteLogByFid(self.allocator, self.dir_path, lf.fid);
+            deleteLogByFid(self.dir_path, lf.fid);
             lf.deinit();
         }
     }
@@ -1494,13 +1506,13 @@ pub const LogBuf = struct {
 
 /// Delete `<dir_path>/<name>`. One that is gone is no error: an
 /// unlink can fail after it took effect.
-pub fn deleteFileByName(
-    alloc: std.mem.Allocator,
-    dir_path: String,
-    name: String,
-) !void {
-    const path = try LogFile.fullPath(alloc, dir_path, name);
-    defer alloc.free(path);
+pub fn deleteFileByName(dir_path: String, name: String) !void {
+    // The path is built in place: a file that is dropped from the
+    // log and stays in the directory for lack of memory is one the
+    // next open reads again.
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir_path, name }) catch
+        return error.NameTooLong;
     _vfs.deleteFile(path) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
@@ -1508,19 +1520,15 @@ pub fn deleteFileByName(
 }
 
 /// Delete a log file by fid.
-pub fn deleteLogByFid(
-    alloc: std.mem.Allocator,
-    dir_path: String,
-    fid: u64,
-) void {
+pub fn deleteLogByFid(dir_path: String, fid: u64) void {
     var name_buf: LogFile.NameBuf = undefined;
     const name = LogFile.fname(fid, &name_buf) catch return;
-    deleteFileByName(alloc, dir_path, name) catch {};
+    deleteFileByName(dir_path, name) catch {};
 }
 
 /// Delete the temporary file of a log file prepared ahead of rotation.
-pub fn deleteTmpByFid(alloc: std.mem.Allocator, dir_path: String, fid: u64) void {
+pub fn deleteTmpByFid(dir_path: String, fid: u64) void {
     var name_buf: LogFile.NameBuf = undefined;
     const name = LogFile.tmpName(fid, &name_buf) catch return;
-    deleteFileByName(alloc, dir_path, name) catch {};
+    deleteFileByName(dir_path, name) catch {};
 }

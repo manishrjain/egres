@@ -232,14 +232,14 @@ pub const wal = struct {
     fn deleteFileByFid(self: *wal, fid: u64) !void {
         var name_buf: LogFile.NameBuf = undefined;
         const name = try LogFile.fname(fid, &name_buf);
-        try _lf.deleteFileByName(self.allocator, self.dir_path, name);
+        try _lf.deleteFileByName(self.dir_path, name);
     }
 
-    fn deleteFidFiles(alloc: std.mem.Allocator, dir_path: String, fids: []const u64) void {
+    fn deleteFidFiles(dir_path: String, fids: []const u64) void {
         for (fids) |fid| {
             var name_buf: LogFile.NameBuf = undefined;
             const name = LogFile.fname(fid, &name_buf) catch continue;
-            _lf.deleteFileByName(alloc, dir_path, name) catch {};
+            _lf.deleteFileByName(dir_path, name) catch {};
         }
     }
 
@@ -313,7 +313,10 @@ pub const wal = struct {
             }
 
             next_log.bumpFid(0);
-            try files.append(alloc, try LogFile.createCurrent(
+            // Room first: an open file is in the list, or was never
+            // opened.
+            try files.ensureUnusedCapacity(alloc, 1);
+            files.appendAssumeCapacity(try LogFile.createCurrent(
                 vfs,
                 alloc,
                 path,
@@ -359,6 +362,9 @@ pub const wal = struct {
         // failures (corrupt header, can't parse).
         for (0..found_fids.items.len - 1) |idx| {
             const fid = found_fids.items[idx];
+            // Room first, here and for the current file below: an
+            // open file is in the list, or was never opened.
+            try opened.ensureUnusedCapacity(alloc, 1);
             // A missing or torn header is rebuilt from the records
             // inside openRotated; only a file whose records are
             // corrupt drops the tail.
@@ -386,7 +392,7 @@ pub const wal = struct {
                 lf.deinit();
                 continue;
             }
-            try opened.append(alloc, lf);
+            opened.appendAssumeCapacity(lf);
         }
 
         // If any rotated file was malformed, drop it and every later fid
@@ -400,9 +406,10 @@ pub const wal = struct {
                     .{ found_fids.items[bad_idx], path },
                 );
             }
-            deleteFidFiles(alloc, path, found_fids.items[bad_idx..]);
+            deleteFidFiles(path, found_fids.items[bad_idx..]);
         }
 
+        try opened.ensureUnusedCapacity(alloc, 1);
         const cur_lf = if (first_bad != null) blk: {
             const last_fid: u64 = if (opened.items.len > 0)
                 opened.items[opened.items.len - 1].fid
@@ -425,7 +432,7 @@ pub const wal = struct {
             settled,
         );
 
-        try opened.append(alloc, cur_lf);
+        opened.appendAssumeCapacity(cur_lf);
 
         var entry_cache = try EntryCache.init(
             alloc,
@@ -651,9 +658,11 @@ pub const wal = struct {
 
     /// The second half: every disk read in one batch, whatever files
     /// they span, then the frames are decoded in place. A frame whose
-    /// hash does not verify (an entry not yet on disk and no longer
-    /// cached) fails the read rather than returning bad bytes. No wal
-    /// lock is held; the caller unpins after.
+    /// hash does not verify, or that holds another entry (an entry
+    /// not yet on disk and no longer cached, over zeros or over an
+    /// old record of a reused file), fails the read rather than
+    /// returning bad bytes. No wal lock is held; the caller unpins
+    /// after.
     pub fn readPlanned(self: *const wal, planned: *PlannedRead) !EntriesResult {
         // Every segment is in the WAL directory: one device, charged
         // through the current file's limiter.
@@ -664,7 +673,10 @@ pub const wal = struct {
         );
 
         for (planned.reqs.items, planned.sentry_offs.items) |req, off| {
-            planned.sentries.items[off].bytes = try zbuf.Frame.read(req.data);
+            const stored = &planned.sentries.items[off];
+            stored.bytes = try zbuf.Frame.read(req.data);
+            const found = try zen.LogEntryReader.parseRoot(stored.bytes);
+            if (found.index() != stored.index) return zbuf.Error.Invalid;
         }
         const alloc = planned.arena.allocator();
         return .{
@@ -692,12 +704,16 @@ pub const wal = struct {
                 .{ self.current.fid, took },
             );
         }
+        // Room for the next file first, which may move the list:
+        // nothing below fails once the outgoing file is queued.
+        try self.files.ensureUnusedCapacity(self.allocator, 1);
+        self.current = &self.files.items[self.files.items.len - 1];
         var nf = try self.next.swapIn();
         errdefer nf.deinit();
 
         try self.buf.pushToPending(self.current);
         self.current.is_current = false;
-        try self.files.append(self.allocator, nf);
+        self.files.appendAssumeCapacity(nf);
         self.current = &self.files.items[self.files.items.len - 1];
     }
 
@@ -736,31 +752,37 @@ pub const wal = struct {
             const bytes = entry_buf.bytes orelse return RaftLogError.Invalid;
             // Rotate when the log file is full, or as soon as the prepared
             // file is ready if the current one was handed out unfilled
-            // (every append into it costs a journal write). Rotation
-            // flushes self.write_buf to the outgoing file first.
+            // (every append into it costs a journal write). Never out
+            // of a file with no record, which an append that failed
+            // right after a rotation leaves, as does a record larger
+            // than a file: every file but the last holds one
+            // (`slotGe`). Rotation flushes self.write_buf to the
+            // outgoing file first.
             const next_ready = !self.current.filled and self.next.isReady();
-            if (self.current.firstEmptySlot() >= max_num_entries or
+            const full = self.current.firstEmptySlot() >= max_num_entries or
                 self.current.write_offset + zbuf.Frame.hdr_size + bytes.len >
-                    self.opts.log_file_size or next_ready)
-            {
+                    self.opts.log_file_size;
+            if (self.current.firstEmptySlot() > 0 and (full or next_ready))
                 try self.rotate();
-            }
 
             // Buffer the framed record (no I/O), update in-memory slots.
             try self.buf.append(self.current, bytes, reader);
 
-            // If the cache is about to evict an entry that hasn't been
-            // pwritten yet, flush write_buf first. Otherwise reads of the
-            // evicted index would miss in cache AND on disk.
-            if (self.cache.wouldEvict(bytes.len)) {
-                if (self.cache.oldestIndex()) |oldest| {
-                    if (oldest > self.buf.syncedIndex()) {
-                        try self.syncLocked();
-                    }
-                }
+            // A read of an entry that is neither in the cache nor on
+            // disk finds nothing: if the cache is about to drop one
+            // not yet written, write_buf is flushed first. A large
+            // entry drops several, so the newest of them decides.
+            if (self.cache.lastEvicted(bytes.len)) |newest| {
+                if (newest > self.buf.syncedIndex()) try self.syncLocked();
             }
-            // Populate cache so reads see the entry pre-sync.
-            self.cache.append(reader.index(), reader.term(), bytes) catch {};
+            // Populate cache so reads see the entry pre-sync. The
+            // cache finds an entry by its distance from the oldest,
+            // so one it cannot take leaves it wrong for all after:
+            // it is emptied, with everything on disk first.
+            self.cache.append(reader.index(), reader.term(), bytes) catch {
+                try self.syncLocked();
+                self.cache.clear();
+            };
         }
         // One wake for the whole batch: the writer takes it as one write.
         self.buf.advance(expected_index - 1);
@@ -927,12 +949,14 @@ pub const wal = struct {
         const target = &self.files.items[pos.file_idx];
         const dropped = self.files.items[pos.file_idx + 1 ..];
         if (dropped.len > 0) {
-            for (dropped) |*lf| try self.deleteFileByFid(lf.fid);
-            try _vfs.syncDir(self.dir_path);
             // The target takes the appends again. It lists its
             // records in its header, which an open trusts over the
-            // records: cleared, so an open scans the file.
+            // records: cleared, so an open scans the file. Before a
+            // file is unlinked, as this needs memory: the list of
+            // files follows the directory from the first unlink on.
             try target.clearHeader();
+            for (dropped) |*lf| try self.deleteFileByFid(lf.fid);
+            try _vfs.syncDir(self.dir_path);
             for (dropped) |*lf| lf.deinit();
             self.files.shrinkRetainingCapacity(pos.file_idx + 1);
             target.is_current = true;
@@ -1394,20 +1418,18 @@ pub const DiskWAL = struct {
     ) RaftLogError!void {
         self.mu.lock(@src());
         defer self.mu.unlock();
+        // First: a batch cut short leaves entries for the writer too.
+        self.startWriter() catch |err| return mapToRaftLogError(err);
         self.wal_store.addEntries(entries) catch |err| return mapToRaftLogError(err);
-        self.startWriter();
     }
 
     /// The writer fiber starts on the first append rather than in
     /// `openPath`, which returns the DiskWAL by value: the fiber keeps a
     /// pointer to it, so it has to be at its final address first. Lock
-    /// held; a no-op once started.
-    fn startWriter(self: *DiskWAL) void {
-        self.wal_store.buf.start(self) catch |err| {
-            std.debug.panic("raft/diskwal: cannot start the writer fiber: {s}", .{
-                @errorName(err),
-            });
-        };
+    /// held; a no-op once started. On an error nothing is appended, and
+    /// the next append tries again.
+    fn startWriter(self: *DiskWAL) !void {
+        try self.wal_store.buf.start(self);
     }
 
     pub fn truncateFrom(self: *DiskWAL, from_index: u64) RaftLogError!void {
@@ -1425,9 +1447,9 @@ pub const DiskWAL = struct {
     pub fn addBase(self: *DiskWAL, base: LogEntryBuffer) RaftLogError!void {
         self.mu.lock(@src());
         defer self.mu.unlock();
+        self.startWriter() catch |err| return mapToRaftLogError(err);
         self.wal_store.addBase(base) catch |err|
             return mapToRaftLogError(err);
-        self.startWriter();
     }
 
     pub fn compactUntil(self: *DiskWAL, index: u64) RaftLogError!void {
@@ -1530,27 +1552,37 @@ pub const EntryCache = struct {
         self.bytes = 0;
     }
 
-    /// Raft index of the oldest entry — the one a full-cache `append`
-    /// would overwrite. `null` if cache is empty or disabled.
-    pub fn oldestIndex(self: *const EntryCache) ?u64 {
-        if (self.buf.len == 0 or self.len == 0) return null;
-        return self.buf[self.head].index;
+    /// How many of the oldest entries an `append` of `n` bytes drops:
+    /// one while the ring is full, and as many as it takes for the
+    /// bytes held to stay within `max_bytes`. An entry past the cap on
+    /// its own drops them all and is kept: a reader must find every
+    /// unsynced entry here.
+    fn evictions(self: *const EntryCache, n: usize) usize {
+        if (self.buf.len == 0) return 0;
+
+        var held = self.bytes;
+        var count: usize = 0;
+        while (count < self.len) : (count += 1) {
+            const full = self.len - count == self.buf.len;
+            if (!full and held + n <= self.max_bytes) break;
+            held -= self.buf[(self.head + count) % self.buf.len].bytes.len;
+        }
+        return count;
     }
 
-    /// Whether an `append` of `n` bytes evicts the oldest entry: the
-    /// ring is full, or the bytes held would pass `max_bytes`.
-    pub fn wouldEvict(self: *const EntryCache, n: usize) bool {
-        if (self.buf.len == 0 or self.len == 0) return false;
-        return self.len == self.buf.len or self.bytes + n > self.max_bytes;
+    /// Raft index of the newest entry an `append` of `n` bytes drops,
+    /// null when it drops none. The entries are consecutive.
+    pub fn lastEvicted(self: *const EntryCache, n: usize) ?u64 {
+        const count = self.evictions(n);
+        if (count == 0) return null;
+        return self.buf[self.head].index + count - 1;
     }
 
     pub fn append(self: *EntryCache, index: u64, term_val: u64, bytes: String) !void {
         if (self.buf.len == 0) return;
 
         const owned = try self.allocator.dupe(u8, bytes);
-        // The oldest go until the entry fits. One past the cap on its
-        // own is kept: a reader must find every unsynced entry here.
-        while (self.wouldEvict(owned.len)) self.dropOldest();
+        for (0..self.evictions(owned.len)) |_| self.dropOldest();
         const tail = (self.head + self.len) % self.buf.len;
         self.buf[tail] = .{ .index = index, .term = term_val, .bytes = owned };
         self.len += 1;
