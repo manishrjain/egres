@@ -38,6 +38,7 @@ const _context = @import("utils").context;
 const repeat = @import("utils").repeat;
 const String = @import("utils").String;
 const _sim = @import("sim.zig");
+const _simclock = @import("simclock.zig");
 const _simdisk = @import("simdisk.zig");
 const _simnet = @import("simnet.zig");
 
@@ -1325,7 +1326,12 @@ pub const Runtime = struct {
         const sim: ?*_sim.Sim = if (self.sim) |*s| s else null;
         // Before the clock is seeded below: the seed is the sim's epoch,
         // or the real time would stand until virtual time caught up.
-        if (sim) |s| _coarse.virtual_ms = &s.now_ms;
+        if (sim) |s| {
+            _coarse.virtual_ms = &s.now_ms;
+            // No machine's yet: an earlier run in this process may
+            // have left one's clock behind.
+            _coarse.enterMachine(0, s.now());
+        }
         errdefer _coarse.virtual_ms = null;
 
         self.workers = try allocator.alloc(Worker, n);
@@ -1873,6 +1879,13 @@ pub fn simNet() ?*_simnet.SimNet {
     return &sim.net;
 }
 
+/// The simulation's wall clocks, one per machine, which a test steps;
+/// null where the clock is the real one.
+pub fn simClock() ?*_simclock.SimClock {
+    const sim = runtime().simState() orelse return null;
+    return &sim.clock;
+}
+
 /// Puts the current fiber, and every fiber it spawns from here on, on
 /// the simulated machine `host` (`Fiber.host`). Returns the machine it
 /// was on, for the caller that only visits.
@@ -1880,6 +1893,8 @@ pub fn setHost(host: u32) u32 {
     const f = currentFiber();
     const was = f.host;
     f.host = host;
+    // It reads the clocks of the machine it is on.
+    if (runtime().simState()) |sim| sim.clock.enter(host, sim.now());
     return was;
 }
 

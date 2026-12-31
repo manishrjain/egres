@@ -1052,7 +1052,10 @@ pub const SimDisk = struct {
         alloc.destroy(node);
     }
 
+    /// The disk's own clock, which no machine's step moves: a file's
+    /// mtime is the store's word, and a node whose wall clock is off
+    /// reads it against its own.
     fn nowMs() i64 {
-        return _coarse.timestampNow(.realtime, .millis);
+        return _coarse.timestampNow(.monotonic, .millis);
     }
 };

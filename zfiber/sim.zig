@@ -23,6 +23,7 @@ const _coarse = @import("utils").coarse_clock;
 const _fb = @import("fiber.zig");
 const _queue = @import("queue.zig");
 const _rt = @import("runtime.zig");
+const _simclock = @import("simclock.zig");
 const _simdisk = @import("simdisk.zig");
 const _simnet = @import("simnet.zig");
 
@@ -114,6 +115,8 @@ pub const Sim = struct {
     disk: _simdisk.SimDisk,
     /// Every socket op of the run (`net.submit` asks `Runtime.simNet`).
     net: _simnet.SimNet,
+    /// Each machine's wall clock (`Runtime.simClock`).
+    clock: _simclock.SimClock,
 
     pub fn init(alloc: std.mem.Allocator, opts: Options) !Sim {
         var timer = try xev.Timer.init();
@@ -128,10 +131,12 @@ pub const Sim = struct {
             .timer = timer,
             .disk = disk,
             .net = _simnet.SimNet.init(alloc, opts.seed),
+            .clock = _simclock.SimClock.init(alloc),
         };
     }
 
     pub fn deinit(self: *Sim) void {
+        self.clock.deinit();
         self.net.deinit();
         self.disk.deinit();
         self.timer.deinit();
@@ -330,6 +335,7 @@ pub const Sim = struct {
 
             if (self.pick(w)) |f| {
                 self.record(f);
+                self.clock.enter(f.host, self.now());
                 const finished = w.runFiber(f);
                 _ = w.chargeCpu(f);
                 w.releaseFiber(f, finished);

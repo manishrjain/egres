@@ -759,7 +759,10 @@ pub const S3Store = struct {
         const path = req.path;
         const query = req.query;
         const body = req.body;
-        const now_s: u64 = @intCast(@divTrunc(utils.coarseMs(), 1000));
+        // The wall clock as it is, read now: the store refuses a date
+        // that is minutes off its own, and the coarse cache stands
+        // for as long as a clock that ran ahead was set back by.
+        const now_s: u64 = @intCast(utils.timestampNow(.realtime, .secs));
         const amz = _sigv4.AmzDate.fromEpochSeconds(now_s);
         const payload_hash = _sigv4.hashHex(body orelse "");
         const auth = try _sigv4.authorization(

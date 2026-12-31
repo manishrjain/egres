@@ -59,6 +59,23 @@ pub const TimeUnit = enum { secs, millis, micros, nanos };
 /// Null in production.
 pub var virtual_ms: ?*const std.atomic.Value(i64) = null;
 
+/// How far the wall clock of the machine whose fiber runs is from
+/// `virtual_ms`. The simulation sets it before each fiber it runs
+/// (`enterMachine`): a machine's wall clock can be stepped, forward
+/// and back, and the monotonic one, which is `virtual_ms` on every
+/// machine, cannot.
+var virtual_wall_offset_ms: i64 = 0;
+
+/// Under the simulation, before a fiber of another machine runs: that
+/// machine's wall clock is `wall_offset_ms` from the virtual one, and
+/// its cache held `cache_ms`. A process has one cache, a simulated
+/// cluster one per machine, each of which `update` leaves standing
+/// when its wall clock is stepped back.
+pub fn enterMachine(wall_offset_ms: i64, cache_ms: i64) void {
+    virtual_wall_offset_ms = wall_offset_ms;
+    cached_ms.store(cache_ms, .release);
+}
+
 /// The current time on `kind`'s clock, in `unit`, via `std.Io.Timestamp.now`
 /// on the process io (`context.g().io`) — the same time source the rest of
 /// the codebase uses. `context.g()` asserts the process context was
@@ -72,8 +89,11 @@ pub var virtual_ms: ?*const std.atomic.Value(i64) = null;
 pub fn timestampNow(comptime kind: ClockKind, comptime unit: TimeUnit) i64 {
     if (virtual_ms) |v| {
         // One virtual clock serves both kinds: a monotonic reader only
-        // takes differences, and both move by the same ms.
-        const virt = v.load(.acquire);
+        // takes differences. The wall clock is the machine's.
+        const virt = v.load(.acquire) + switch (kind) {
+            .monotonic => 0,
+            .realtime => virtual_wall_offset_ms,
+        };
         return switch (unit) {
             .secs => @divFloor(virt, std.time.ms_per_s),
             .millis => virt,

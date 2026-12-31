@@ -189,7 +189,8 @@ test "simdisk: set_size, stat mtime, device and fs_magic" {
     try d.apply(.set_size, .{ .file = f, .length = 1 });
     try std.testing.expectEqual(@as(u64, 1), (try d.apply(.stat, f)).size);
 
-    const now_s = utils.timestampNow(.realtime, .secs);
+    // The disk's clock is no machine's wall clock (`SimDisk.nowMs`).
+    const now_s = utils.timestampNow(.monotonic, .secs);
     try std.testing.expect(@abs((try d.apply(.stat, f)).mtime_s - now_s) <= 1);
     try std.testing.expectEqual(@as(u64, 1), try d.apply(.device, f));
     d.apply(.close, f);

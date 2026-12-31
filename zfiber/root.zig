@@ -35,6 +35,8 @@ pub const Runtime = _rt.Runtime;
 pub const InitOptions = _rt.InitOptions;
 // Deterministic simulation mode: `InitOptions.sim`, `Runtime.simState`.
 pub const sim = @import("sim.zig");
+pub const simclock = @import("simclock.zig");
+pub const simClock = _rt.simClock;
 pub const simdisk = @import("simdisk.zig");
 pub const simDisk = _rt.simDisk;
 pub const simnet = @import("simnet.zig");
