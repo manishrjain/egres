@@ -29,8 +29,8 @@ test "simclock: a step moves the wall clock and leaves the monotonic one" {
     const mono = monoMs();
     try clock.step(0x0a00fe01, hour_ms);
     try testing.expectEqual(wall + hour_ms, wallMs());
-    try testing.expectEqual(wall + hour_ms, utils.coarseMs());
     try testing.expectEqual(mono, monoMs());
+    try testing.expectEqual(mono, utils.coarseMs());
 
     try clock.step(0x0a00fe01, -2 * hour_ms);
     try testing.expectEqual(wall - hour_ms, wallMs());
@@ -51,30 +51,33 @@ test "simclock: a sleep takes as long whichever way the clock steps" {
     }
 }
 
-test "simclock: the coarse clock waits for a wall clock that stepped back" {
+test "simclock: an HLC goes on past a step back" {
     const clock = fiber.simClock() orelse return error.SkipZigTest;
     const was = fiber.setHost(0x0a00fe03);
     defer _ = fiber.setHost(was);
 
-    const coarse = utils.coarseMs();
+    var hlc: utils.hlc.Clock = .{};
+    const before = hlc.next();
+    try testing.expectEqual(@divFloor(wallMs(), 1000), before.seconds);
     try clock.step(0x0a00fe03, -5000);
-    try testing.expectEqual(coarse, utils.coarseMs());
-    try testing.expectEqual(coarse - 5000, wallMs());
 
-    // Still behind what the cache holds.
+    // Behind the last stamp: its second is kept and counted in.
     fiber.sleepMs(3000);
-    try testing.expectEqual(coarse, utils.coarseMs());
-    // Past it: the cache follows again.
+    const behind = hlc.next();
+    try testing.expectEqual(before.seconds, behind.seconds);
+    try testing.expect(behind.asU64() > before.asU64());
+    // Past it: the wall clock's second again.
     fiber.sleepMs(3000);
-    try testing.expectEqual(coarse + 1000, utils.coarseMs());
-    try testing.expectEqual(wallMs(), utils.coarseMs());
+    const past = hlc.next();
+    try testing.expectEqual(before.seconds + 1, past.seconds);
+    // What times a wait went on all along.
+    try testing.expectEqual(monoMs(), utils.coarseMs());
 }
 
-fn readClocks(host: u32, wall: *i64, coarse: *i64) void {
+fn readClock(host: u32, wall: *i64) void {
     _ = fiber.setHost(host);
     fiber.sleepMs(10);
     wall.* = wallMs();
-    coarse.* = utils.coarseMs();
 }
 
 test "simclock: each machine reads its own clock" {
@@ -85,24 +88,15 @@ test "simclock: each machine reads its own clock" {
     try clock.step(0x0a00fe05, -hour_ms);
 
     var walls: [3]i64 = undefined;
-    var coarses: [3]i64 = undefined;
     const hosts = [_]u32{ 0x0a00fe04, 0x0a00fe05, 0x0a00fe06 };
     var group = fiber.Group(void).init(testing.allocator);
     defer group.deinit();
-    for (hosts, 0..) |host, idx| try group.spawn(
-        .{},
-        readClocks,
-        .{ host, &walls[idx], &coarses[idx] },
-    );
+    for (hosts, &walls) |host, *wall|
+        try group.spawn(.{}, readClock, .{ host, wall });
     group.wait();
 
     // All three read at the same virtual ms, which is the third's
     // wall clock.
     try testing.expectEqual(walls[2] + hour_ms, walls[0]);
     try testing.expectEqual(walls[2] - hour_ms, walls[1]);
-    try testing.expectEqual(walls[0], coarses[0]);
-    try testing.expectEqual(walls[2], coarses[2]);
-    // The second's cache held the time before the step, and stands.
-    try testing.expect(coarses[1] > walls[1]);
-    try testing.expect(coarses[1] <= walls[2]);
 }

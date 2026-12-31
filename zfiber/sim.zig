@@ -335,7 +335,7 @@ pub const Sim = struct {
 
             if (self.pick(w)) |f| {
                 self.record(f);
-                self.clock.enter(f.host, self.now());
+                self.clock.enter(f.host);
                 const finished = w.runFiber(f);
                 _ = w.chargeCpu(f);
                 w.releaseFiber(f, finished);

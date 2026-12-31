@@ -27,11 +27,11 @@ pub const ConfChangeType = _diskwal.ConfChangeType;
 
 pub const PeerRole = zen.RoleEnum;
 
-/// Wall seconds from the coarse clock: at most ~1 ms stale, which a
-/// second absorbs, and the simulation's virtual clock under a sim. Every
-/// clock read the node acts on goes through here.
-fn coarseSeconds() u32 {
-    return @intCast(@divFloor(utils.coarse_clock.ms(), std.time.ms_per_s));
+/// Wall seconds, the machine's under a sim. What the node stamps an
+/// entry with; whatever it waits for runs on its ticks and on the
+/// monotonic clock.
+fn wallSeconds() u32 {
+    return @intCast(utils.timestampNow(.realtime, .secs));
 }
 
 pub const Config = struct {
@@ -589,7 +589,7 @@ pub const Node = struct {
 
         // Seed the HLC clock with the current wall-clock second so peek()
         // returns a sensible value even before the first `next()` call.
-        node.hlc.seed(.{ .seconds = coarseSeconds(), .logical = 0 });
+        node.hlc.seed(.{ .seconds = wallSeconds(), .logical = 0 });
 
         // If a snapshot is on disk, resume apply from snapshot.index+1.
         // The storage layer's `recoverFromSnapshot` (in the engine) handles
@@ -2886,7 +2886,7 @@ pub const Node = struct {
             if (!self.isLeader()) continue;
 
             const last_ts = utils.hlc.HLC.fromU64(self.log.lastTimestamp());
-            const wall_sec: u32 = coarseSeconds();
+            const wall_sec: u32 = wallSeconds();
             if (wall_sec <= last_ts.seconds) continue;
 
             self.proposeAndWaitForApply(&.{}, .data) catch |err| {

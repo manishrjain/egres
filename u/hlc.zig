@@ -49,10 +49,10 @@ pub const Clock = struct {
     /// advances the physical seconds by 1 instead. In practice overflow never
     /// happens on real workloads, but the branch keeps monotonicity airtight.
     pub fn next(self: *Clock) HLC {
-        // The coarse clock: at most ~1 ms stale, which seconds absorb,
-        // and the simulation's virtual clock under a sim.
+        // The wall clock as it is, the machine's under a sim. One
+        // that was set back is not followed: `last` keeps its seconds.
         const wall_sec: u32 =
-            @intCast(@divFloor(_coarse.ms(), std.time.ms_per_s));
+            @intCast(_coarse.timestampNow(.realtime, .secs));
         while (true) {
             const cur_u = self.last.load(.monotonic);
             const cur = HLC.fromU64(cur_u);

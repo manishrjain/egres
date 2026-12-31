@@ -2019,10 +2019,9 @@ test "diskwal findIndexOlderThan age-only branch" {
     var ds = try raft.DiskWAL.openPath(wal_dir, alloc, .{});
     defer ds.deinit();
 
-    // The clock the WAL ages against: the coarse clock, virtual
+    // The clock the WAL ages against: the wall clock, the machine's
     // under the simulation.
-    const now_secs: u32 =
-        @intCast(@divFloor(utils.coarseMs(), std.time.ms_per_s));
+    const now_secs: u32 = @intCast(utils.timestampNow(.realtime, .secs));
     // Slot 1: 100 s ago. Slot 2: 50 s ago. Slot 3: 10 s ago.
     const ages = [_]u32{ 100, 50, 10 };
     for (ages, 1..) |age, i| {
@@ -2057,10 +2056,9 @@ test "diskwal findIndexOlderThan returns larger of bytes and age" {
     var ds = try raft.DiskWAL.openPath(wal_dir, alloc, .{});
     defer ds.deinit();
 
-    // The clock the WAL ages against: the coarse clock, virtual
+    // The clock the WAL ages against: the wall clock, the machine's
     // under the simulation.
-    const now_secs: u32 =
-        @intCast(@divFloor(utils.coarseMs(), std.time.ms_per_s));
+    const now_secs: u32 = @intCast(utils.timestampNow(.realtime, .secs));
     // 5 entries, 1 KiB each. Slot 1 is the oldest (100 s). Slots 2–5 are fresh.
     const payload = try alloc.alloc(u8, 1024);
     defer alloc.free(payload);

@@ -714,7 +714,7 @@ pub const Worker = struct {
                 .cpu,
                 f.ctx.class,
                 @intCast(cost),
-                _coarse.ms(),
+                _coarse.monoMs(),
             );
             return self.ticks.charged;
         }
@@ -727,7 +727,7 @@ pub const Worker = struct {
             .cpu,
             f.ctx.class,
             @intCast(ticks),
-            _coarse.ms(),
+            _coarse.monoMs(),
         );
         return now;
     }
@@ -1330,7 +1330,7 @@ pub const Runtime = struct {
             _coarse.virtual_ms = &s.now_ms;
             // No machine's yet: an earlier run in this process may
             // have left one's clock behind.
-            _coarse.enterMachine(0, s.now());
+            _coarse.enterMachine(0);
         }
         errdefer _coarse.virtual_ms = null;
 
@@ -1795,7 +1795,7 @@ pub fn park() void {
     // a concurrent `wake` can't make us runnable on another worker before
     // our context is saved (which would let two workers step one coro).
     std.debug.assert(old.tag == .ready);
-    f.parked_since_ms = _coarse.ms();
+    f.parked_since_ms = _coarse.monoMs();
 
     f.intent = .park;
     f.coro.yield();
@@ -1893,8 +1893,8 @@ pub fn setHost(host: u32) u32 {
     const f = currentFiber();
     const was = f.host;
     f.host = host;
-    // It reads the clocks of the machine it is on.
-    if (runtime().simState()) |sim| sim.clock.enter(host, sim.now());
+    // It reads the wall clock of the machine it is on.
+    if (runtime().simState()) |sim| sim.clock.enter(host);
     return was;
 }
 
@@ -2054,7 +2054,7 @@ pub fn dumpWorkerCpu(writer: *std.Io.Writer) !void {
 pub fn dumpFibers(rt: *Runtime, writer: *std.Io.Writer) !void {
     rt.fibers_sl.lock();
     defer rt.fibers_sl.unlock();
-    const now_ms = _coarse.ms();
+    const now_ms = _coarse.monoMs();
 
     // Only `.waiting` fibers have a stable stack to walk and a `parked_for` to
     // rank by; collect them so we can list the longest-parked first (most

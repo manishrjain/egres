@@ -153,7 +153,7 @@ pub const Ctx = struct {
             self.counted = true;
         }
 
-        self.tenant.touch(_clock.ms());
+        self.tenant.touch(_clock.monoMs());
         self.arena = std.heap.ArenaAllocator.init(_rt.runtime().allocator);
         const head = name[0..@min(name.len, name_max)];
         self.name = self.arena.?.allocator().dupe(u8, head) catch "";

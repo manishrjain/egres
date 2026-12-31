@@ -1219,11 +1219,12 @@ pub const Engine = struct {
 
         // The barrier above means replay has reached the commit index, so
         // the manifest now knows every file this node needs.
-        var last_scan_ms: i64 = 0;
+        // Null: not yet, so the first pass as leader scans.
+        var last_scan_ms: ?i64 = null;
 
-        // When this node last proposed a snapshot; 0 lets its first tick
-        // as leader take one.
-        var last_snap_ms: i64 = 0;
+        // When this node last proposed a snapshot; null lets its first
+        // tick as leader take one.
+        var last_snap_ms: ?i64 = null;
 
         // Sweep only when the snapshot every member heard from has
         // installed moved since the last look
@@ -1277,8 +1278,10 @@ pub const Engine = struct {
             }
 
             const now_ms = utils.coarseMs();
-            const scan_due = now_ms - last_scan_ms >=
-                cfg.orphan_scan_interval_seconds * 1000;
+            const scan_due = if (last_scan_ms) |last|
+                now_ms - last >= cfg.orphan_scan_interval_seconds * 1000
+            else
+                true;
             if (all_installed and scan_due) {
                 last_scan_ms = now_ms;
                 const min_age_secs = cfg.orphan_min_age_seconds;
@@ -1290,7 +1293,9 @@ pub const Engine = struct {
                 };
             }
 
-            if (self.maybeProposeSnapshot(now_ms - last_snap_ms)) |proposed| {
+            const since_snap_ms: ?i64 =
+                if (last_snap_ms) |last| now_ms - last else null;
+            if (self.maybeProposeSnapshot(since_snap_ms)) |proposed| {
                 if (proposed) last_snap_ms = now_ms;
             } else |err| {
                 log.warn("maybeProposeSnapshot: {s}", .{@errorName(err)});
@@ -1385,7 +1390,10 @@ pub const Engine = struct {
     /// had. The snapshot carries the end of the proposer's log
     /// (`readable_index`, at or above 160), and a node that starts
     /// from it takes no reader below that (`waitForBootCatchUp`).
-    fn maybeProposeSnapshot(self: *Engine, since_last_ms: i64) !bool {
+    ///
+    /// `since_last_ms`: since this node last proposed one, null if it
+    /// never has.
+    fn maybeProposeSnapshot(self: *Engine, since_last_ms: ?i64) !bool {
         const oldest = self.forest.memtables.oldestInMemoryLogIndex();
         if (oldest == 0) return false; // no real memtable yet — nothing pinned
 
@@ -1429,7 +1437,10 @@ pub const Engine = struct {
         // every tick, and each snapshot rewrites the whole manifest: 24 MB
         // with 50,000 databases. One is due only once min_age_seconds have
         // passed since the last, or the log it folds in reaches min_bytes.
-        const age_due = since_last_ms >= cfg.min_age_seconds * 1000;
+        const age_due = if (since_last_ms) |since|
+            since >= cfg.min_age_seconds * 1000
+        else
+            true;
         if (!age_due and
             wal.bytesBetween(prev_index, target) < cfg.min_bytes)
             return false;

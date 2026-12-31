@@ -15,7 +15,7 @@ pub const context = @import("context.zig");
 pub const mem = @import("mem.zig");
 pub const fill = @import("fill.zig").fill;
 pub const coarse_clock = @import("coarse_clock.zig");
-pub const coarseMs = coarse_clock.ms;
+pub const coarseMs = coarse_clock.monoMs;
 pub const timestampNow = coarse_clock.timestampNow;
 
 /// A borrowed byte string: a name, row bytes, an encoded key. The
@@ -173,7 +173,7 @@ pub fn logEvery(
     comptime fmt: String,
     args: anytype,
 ) void {
-    if (!logDue(fmt, interval_secs * 1_000, coarse_clock.ms())) return;
+    if (!logDue(fmt, interval_secs * 1_000, coarse_clock.monoMs())) return;
     // std.log.log is private: pick the level's function.
     switch (level) {
         .err => std.log.err(fmt, args),

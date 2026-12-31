@@ -97,7 +97,7 @@ pub fn recordAcquire(
         );
     ensureRegistered(self, owner, snapshot);
     self.holder_src = staticSrc(src);
-    self.held_since_ms = _coarse.ms();
+    self.held_since_ms = _coarse.monoMs();
 }
 
 /// Lift a comptime `SourceLocation` to a `*rodata` pointer with static storage
@@ -178,7 +178,7 @@ pub fn trackedLockCount() usize {
 pub fn dumpLocks(w: *std.Io.Writer) !void {
     regLock();
     defer regUnlock();
-    const now = _coarse.ms();
+    const now = _coarse.monoMs();
     var total: usize = 0;
     var held: usize = 0;
     var node = live_head;

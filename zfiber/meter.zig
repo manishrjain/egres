@@ -420,14 +420,14 @@ pub const Tenant = struct {
 
         // The bound is on the clock, not the polls: a sleep on a
         // loaded box runs long, and the parked time is what it took.
-        const start = _clock.ms();
+        const start = _clock.monoMs();
         defer _ = self.totals.parked_ms.fetchAdd(
-            @intCast(@max(_clock.ms() - start, 0)),
+            @intCast(@max(_clock.monoMs() - start, 0)),
             .monotonic,
         );
         const wait: i64 = @intCast(mem_wait_ms);
         while (self.overMem()) {
-            if (_clock.ms() - start >= wait) return error.MemShare;
+            if (_clock.monoMs() - start >= wait) return error.MemShare;
             sleepMs(mem_poll_ms);
         }
     }
@@ -457,7 +457,7 @@ pub const Tenant = struct {
     pub fn pay(self: *Tenant, kind: Kind, class: IoClass) bool {
         const own = self.resource(kind);
         while (true) {
-            const balance = own.balance(class, _clock.ms());
+            const balance = own.balance(class, _clock.monoMs());
             if (balance >= 0) return false;
             if (class == .fg and self.borrow(kind, -balance)) return true;
 
@@ -497,7 +497,7 @@ pub const Tenant = struct {
         std.debug.assert(cost > 0);
         _ = statsFor(kind, class).grants.fetchAdd(1, .monotonic);
         _ = self.pay(kind, class);
-        self.charge(kind, class, cost, _clock.ms());
+        self.charge(kind, class, cost, _clock.monoMs());
     }
 
     /// Operations granted on the metered device, beside the pages

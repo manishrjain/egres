@@ -1,11 +1,12 @@
 // Copyright 2026 Manish R Jain
 // SPDX-License-Identifier: Apache-2.0
 
-//! Process-wide coarse wall-clock. A single atomic `cached_ms` that any
-//! fiber on any worker reads via `ms()` (one acquire load, syscall-free
-//! on the hot path). It lives in utils, below the fiber runtime, so
-//! code with no runtime dependency (rate-limited logs, clocks) can read
-//! it; the runtime is what drives it.
+//! Process-wide coarse clock: one atomic that any fiber on any worker
+//! reads with one acquire load, syscall-free on the hot path, for a
+//! timeout, an age or an elapsed time (`monoMs()`). It lives in utils,
+//! below the fiber runtime, so code with no runtime dependency
+//! (rate-limited logs, clocks) can read it; the runtime is what drives
+//! it.
 //!
 //! Who advances it: EVERY fiber worker, from the top of its run loop,
 //! gated to ~once per millisecond by a per-worker TSC check (see
@@ -17,7 +18,7 @@
 //!   - the `if (last < now)` write-guard in `update` means only the
 //!     first worker past a millisecond boundary actually stores — every
 //!     other worker that ms reads `last == now` and does nothing but a
-//!     load. So the read-hot `cached_ms` line is invalidated ~once/ms
+//!     load. So the read-hot cache lines are invalidated ~once/ms
 //!     TOTAL, not once per worker.
 //!
 //! No `xev.Timer`. The clock is driven by work, not by a wall-time
@@ -29,19 +30,25 @@
 //! observes the stale value. Dropping the timer also lets idle workers
 //! deep-sleep instead of being kicked awake every millisecond.
 //!
-//! Epoch is wall-clock realtime (CLOCK_REALTIME): `ms()` is a true
-//! Unix-epoch millisecond, so consumers that log or persist "when did
-//! this happen" get a real timestamp. The `last < now` write-guard
-//! doubles as regression protection — a backward NTP step pauses the
-//! cache until wall-clock catches back up, so reads never go backwards.
-//! (Deadline math lives in `Deadlines`, which reads CLOCK_MONOTONIC
-//! directly — it must not ride a clock that NTP can step.)
+//! `monoMs()` is the monotonic clock's ms, counted from the machine's
+//! start and not a date: a wall clock that is stepped, by an operator
+//! or by a clock sync, moves it neither way. Whatever waits or ages
+//! runs on it, by the difference of two reads. A timer on the wall
+//! clock stood still for as long as the clock was set back, and fired
+//! at once when it was set forward.
+//!
+//! The wall clock has no cache: a timestamp that is kept or compared
+//! with another machine's, the HLC's seconds, is read from it as it is
+//! (`timestampNow(.realtime, ..)`), once per stamp. A cache of it would
+//! have to stand still after a step back, and whoever read it then got
+//! a time the machine no longer had. (Deadline math lives in
+//! `Deadlines`, which reads CLOCK_MONOTONIC directly.)
 //!
 //! Per-worker deadline heaps for I/O timeouts live in `Deadlines`
 //! (`fiber/deadlines.zig`), not here — cancellation has to run on the
 //! loop that owns the op, which forces a per-worker design.
 //!
-//! Staleness contract: `ms()` is at most ~1 ms stale while the runtime
+//! Staleness contract: either is at most ~1 ms stale while the runtime
 //! is doing any work at all. A CPU-bound fiber that never yields stalls
 //! only ITS worker's contribution; peers keep the clock current. The
 //! clock only stops when the whole runtime is idle.
@@ -67,13 +74,9 @@ pub var virtual_ms: ?*const std.atomic.Value(i64) = null;
 var virtual_wall_offset_ms: i64 = 0;
 
 /// Under the simulation, before a fiber of another machine runs: that
-/// machine's wall clock is `wall_offset_ms` from the virtual one, and
-/// its cache held `cache_ms`. A process has one cache, a simulated
-/// cluster one per machine, each of which `update` leaves standing
-/// when its wall clock is stepped back.
-pub fn enterMachine(wall_offset_ms: i64, cache_ms: i64) void {
+/// machine's wall clock is `wall_offset_ms` from the virtual one.
+pub fn enterMachine(wall_offset_ms: i64) void {
     virtual_wall_offset_ms = wall_offset_ms;
-    cached_ms.store(cache_ms, .release);
 }
 
 /// The current time on `kind`'s clock, in `unit`, via `std.Io.Timestamp.now`
@@ -82,7 +85,7 @@ pub fn enterMachine(wall_offset_ms: i64, cache_ms: i64) void {
 /// initialized; every caller here (`update`, Deadlines, the tests) runs
 /// inside a started runtime, which is well after `context.initGlobal`.
 ///
-/// A full clock read, uncached — unlike `ms()`, which can be up to ~1 ms
+/// A full clock read, uncached — unlike the caches, which can be up to ~1 ms
 /// stale. Fine in init/calibration paths, once per tick, per timeout
 /// registration or per timeline mark; the hot-path CPU accounting in
 /// `Worker.run` sticks to `rdtsc`.
@@ -117,25 +120,26 @@ pub fn timestampNow(comptime kind: ClockKind, comptime unit: TimeUnit) i64 {
 
 /// The cache. Many writers (any worker's gated `update`, but only the
 /// ms-boundary-crosser actually stores), many readers (any fiber on any
-/// worker via `ms()`). Own cache line so reader fan-out doesn't
-/// invalidate neighboring globals on a writing worker. Zero until the
-/// runtime seeds it in `Runtime.init`, so `ms()` is valid the instant
-/// the runtime exists.
-var cached_ms: std.atomic.Value(i64) align(std.atomic.cache_line) = .init(0);
+/// worker). Its own cache line, so reader fan-out doesn't invalidate
+/// neighboring globals on a writing worker. Zero until the runtime
+/// seeds it in `Runtime.init`, so it is valid the instant the runtime
+/// exists.
+var cached_mono_ms: std.atomic.Value(i64) align(std.atomic.cache_line) =
+    .init(0);
 
-/// Publish the current wall-clock millisecond if it's newer than the
-/// cached value. Called by every worker, gated to ~once/ms, and by the
-/// simulation's loop at every pass. The `last < now` check makes all
-/// but the first writer each ms a plain load (no store, no
+/// Publish the current millisecond if it's newer than the cached
+/// value. Called by every worker, gated to ~once/ms, and by
+/// the simulation's loop at every pass. The `last < now` check makes
+/// all but the first writer each ms a plain load (no store, no
 /// invalidation); the surviving CAS is best effort — if a peer won the
 /// boundary, ours no-ops harmlessly.
 pub fn update() void {
-    const now = timestampNow(.realtime, .millis);
-    const last = cached_ms.load(.monotonic);
-    if (last < now) {
-        if (cached_ms.cmpxchgWeak(last, now, .acquire, .monotonic) == null and
-            last != 0) recordGap(now - last);
-    }
+    const mono = timestampNow(.monotonic, .millis);
+    const last = cached_mono_ms.load(.monotonic);
+    if (last >= mono) return;
+
+    if (cached_mono_ms.cmpxchgWeak(last, mono, .acquire, .monotonic) == null and
+        last != 0) recordGap(mono - last);
 }
 
 /// How long the clock went undriven: the store that moves it records
@@ -172,9 +176,13 @@ pub fn writeGapMetrics(w: *std.Io.Writer) !void {
     try gap_max.write(w);
 }
 
-/// Coarse wall-clock milliseconds since the Unix epoch. One atomic
-/// load — cheap on every call, safe from any thread. Stale by up to
-/// ~1 ms while the runtime is busy; never torn.
-pub inline fn ms() i64 {
-    return cached_ms.load(.acquire);
+/// Coarse monotonic milliseconds, counted from the machine's start:
+/// what a timeout, an age or an elapsed time is measured on, by the
+/// difference of two reads, since no step of the wall clock moves it.
+/// It is no date, and a machine just started reads a small one: a
+/// stamp that was never taken is a null, not a zero. One atomic load,
+/// cheap on every call, safe from any thread. Stale by up to ~1 ms
+/// while the runtime is busy; never torn.
+pub inline fn monoMs() i64 {
+    return cached_mono_ms.load(.acquire);
 }

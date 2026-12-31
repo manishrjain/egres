@@ -107,9 +107,9 @@ test "Sim: sleepMs jumps virtual time, and timestampNow reads it" {
     // sleep took no real time is what scripts/sim_check.sh's wall clock
     // shows; no real clock is readable from here, which is the point.
     const sim = fiber.runtime().simState() orelse return error.SkipZigTest;
-    const virt0 = coarse.ms();
+    const virt0 = coarse.monoMs();
     fiber.sleepMs(10 * 1000);
-    const virt1 = coarse.ms();
+    const virt1 = coarse.monoMs();
     try std.testing.expect(virt1 - virt0 >= 10 * 1000);
     try std.testing.expectEqual(sim.now(), virt1);
     try std.testing.expectEqual(
