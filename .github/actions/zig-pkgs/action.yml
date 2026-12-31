@@ -1,7 +1,6 @@
 # The packages build.zig.zon pins, in zig-pkg/ before anything builds.
-# Two of them come over git from codeberg.org, and from a runner that
-# fetch fails often enough to fail a job that then ran no test. The
-# cache holds them from one run to the next; when the pins change,
+# A fetch that fails fails a job that then ran no test. The cache
+# holds the packages from one run to the next; when the pins change,
 # scripts/fetch_pkgs.sh asks until the fetch goes through.
 name: zig-pkgs
 description: The pinned Zig packages, from the cache or fetched.
