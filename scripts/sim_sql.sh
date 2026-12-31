@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# The SQL workload under the simulation (sql/sim_test.zig), one run per
-# seed: pgwire clients against a real server on the simulated disk and
-# network, crashes, restarts, and the check that no acknowledged
-# statement is lost.
+# The SQL workload under the simulation (sql/cluster_sim_test.zig), one
+# run per seed: pgwire clients against real servers on the simulated
+# disk and network, crashes, restarts, and the check that no
+# acknowledged statement is lost.
 # A failing seed replays with the command printed for it; its log is
 # kept under the directory named at the end.
 #
@@ -10,10 +10,13 @@
 #   filter      a test name filter that matches one of the tests: two
 #               in one process would share the simulated network. One
 #               that starts with "BIG:" runs a slow test, such as the
-#               one with disk errors. The multi-node ones
-#               (sql/cluster_sim_test.zig) are "sim: cluster keeps"
-#               (crashes and partitions), "sim: cluster rides out a
-#               bad network", "sim: cluster rides out bad disks",
+#               one with disk errors. "sim: sql keeps" and "sim: sql
+#               branches" are one node. The multi-node ones are
+#               "sim: cluster keeps" (crashes and partitions),
+#               "sim: cluster branches" (a database, under failovers),
+#               "sim: cluster rides out a bad network",
+#               "sim: cluster rides out bad disks",
+#               "sim: cluster rides out disks" (that come and go),
 #               "sim: cluster rides out allocations" (that fail),
 #               "sim: cluster rides out clocks" (that step),
 #               "sim: cluster takes" (a node that joins late),
@@ -66,7 +69,7 @@ for ((seed = first; seed < first + count; seed++)); do
         echo "FAIL seed=$seed exit=$code ${summary#sim: seed=* }"
         echo "     zig build test -- --sim-seed $seed" \
             "--sim-sched $sched $big --filter \"$filter\""
-        grep -aE 'FAIL:|error\((sim_test|cluster_sim)\)|panic' "$out" |
+        grep -aE 'FAIL:|error\(cluster_sim\)|panic' "$out" |
             head -5 |
             cut -c1-200 | sed 's/^/     /'
     fi

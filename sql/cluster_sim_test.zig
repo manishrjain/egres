@@ -1,12 +1,15 @@
 // Copyright 2026 Manish R Jain
 // SPDX-License-Identifier: Apache-2.0
 
-//! A cluster under the simulation: several nodes in one process, each
-//! the engine and the SQL server `egres/main.zig` starts, on its own
-//! machine of the simulated network (`fiber.simnet.Host`) with its own
-//! WAL directory, and all on one object store. The first node starts
-//! alone; the others join it through their seeds as the binary would
-//! (`Engine.join`) and are then made voters.
+//! SQL under the simulation, on one node or on a cluster: several
+//! nodes in one process, each the engine and the SQL server
+//! `egres/main.zig` starts, on its own machine of the simulated
+//! network (`fiber.simnet.Host`) with its own WAL directory, and all
+//! on one object store. The first node starts alone; the others join
+//! it through their seeds as the binary would (`Engine.join`) and are
+//! then made voters. A node that runs alone has the store on its own
+//! machine: a power cut takes it with the log, and no other node has
+//! what this one lost.
 //!
 //! The clients speak pgwire to whichever node takes them. Each writer
 //! owns its rows, and a write is acknowledged only by a leader, so a
@@ -22,6 +25,13 @@
 //! steps, never half a transaction, and never older than the same
 //! connection read before, and the accounts must add up.
 //!
+//! A node that is alone is held to more. It has nobody to lose its
+//! lead to, so while it runs on it never ends a session, refuses one
+//! or answers that it does not lead, and it leads one term for as
+//! long as its boot runs. A writer's session there starts with the
+//! read, with no write before it: a node that listens has applied
+//! all its log held.
+//!
 //! Each round disturbs the cluster while the clients run: a node cut
 //! from the others, one direction or both, or a node that loses power
 //! and comes back with what was durable. Then the links heal, the
@@ -30,9 +40,27 @@
 //! are the rows that were acknowledged. Raft is watched throughout: no
 //! term has two leaders, and no index two terms.
 //!
+//! A shape may ask for more kinds of round: a bad network, disks with
+//! errors, allocations that fail, clocks that step. With
+//! `faltering_disks` a node's WAL and the store are each a `Resource`
+//! that comes and goes under it. Each draws its kinds of error, their
+//! rates and its outages from the seed, so the seeds between them run
+//! the kinds alone and together, on one and on both at once. The log
+//! must not give up, and a statement is answered with an error only
+//! by a kind the server cannot retry.
+//!
+//! A shape may also branch its database and drop it while the clients
+//! run (`Brancher`). A branch is a `Site` with clients of its own, and
+//! must start as its source was at one moment.
+//!
+//! At the end every node is stopped cleanly and started again, and
+//! then the leader's WAL stops taking writes: that node must stop
+//! by itself once the log gives up, and with the disk working again
+//! every node must have every acknowledged row.
+//!
 //! One sim seed is one workload and one schedule. A process runs one
 //! of these tests: `zig build test -- --sim-seed N --filter
-//! "sim: cluster"`.
+//! "sim: cluster keeps"`. The tests of one node are "sim: sql ...".
 
 const std = @import("std");
 const testing = std.testing;
@@ -57,18 +85,21 @@ const num_tellers = 3;
 const num_observers = 3;
 /// Account `a` is a row of table `a % bank_tables`.
 const bank_tables = 2;
-const num_accounts = 8;
-/// What account 0 opens with; the others open with nothing.
-const bank_total = 300;
+/// What account 0 opens with when the others open with nothing.
+const account0_opening = 300;
 const max_transfer = 10;
 /// What a transfer that backs out writes first. No account ever holds
 /// a balance this far under zero.
 const poison = 1000;
-/// The most bytes a row's body, and an account's memo, is the hex of.
-const body_max = 300;
-const memo_max = 120;
 /// Writer `w` has the ids and the seqs in [w * span, (w + 1) * span).
 const span = 1_000_000;
+/// A site's writers take their seqs from its own slice of that range,
+/// so a version written in one database never reads as another's.
+const seqs_per_site = span / 8;
+/// The databases a run branches, in the order it makes them.
+const branch_names = [_]String{ "b1", "b2", "b3" };
+/// What a node answers for a database that is not there.
+const gone_code = "3D000";
 
 /// What one run does. The values here are the test every run of the
 /// suite includes: seconds per seed.
@@ -88,6 +119,10 @@ const Shape = struct {
     /// A WAL's disk, or the store every node shares, with errors, out
     /// altogether, or with a filesystem that shuts.
     bad_disks: bool = false,
+    /// A node's WAL and the store on disks that come and go under it.
+    /// Two times in five they then work again. Else the node loses
+    /// power, whatever `crashes` says.
+    faltering_disks: bool = false,
     /// A node whose allocations fail.
     bad_memory: bool = false,
     /// Wall clocks that step, a node's forward or back or every
@@ -100,6 +135,33 @@ const Shape = struct {
     healed_ms: u64 = 1500,
     /// A raft tick: a heartbeat is 2, an election timeout 10 to 20.
     tick_ms: u32 = 100,
+    /// The most bytes a row's body is the hex of.
+    body_max: usize = 300,
+    /// The same for an account's memo.
+    memo_max: usize = 120,
+    /// Accounts across the bank tables.
+    accounts: u32 = 8,
+    /// What each account opens with. Null puts all of
+    /// `account0_opening` in account 0.
+    opening: ?i64 = null,
+    /// The database the clients work in.
+    db: String = sql.default_database,
+    /// In each of these rounds a branch is made of the newest database
+    /// while its clients run. It has clients of its own from then on.
+    branch_after: []const u32 = &.{},
+    /// In this round the first database is dropped while its clients
+    /// run. They end there. Only once a branch was made.
+    drop_first_after: ?u32 = null,
+    /// Every database left at the end must have compacted.
+    compacts: bool = false,
+    /// Each bank table of a database left at the end has split.
+    splits: bool = false,
+
+    /// What the accounts hold between them, for the whole run.
+    fn bankTotal(self: Shape) i64 {
+        const each = self.opening orelse return account0_opening;
+        return each * self.accounts;
+    }
 };
 
 /// Sizes that make a few virtual seconds of writes reach every loop:
@@ -150,6 +212,73 @@ fn drawFaults() Faults {
     return faults;
 }
 
+/// A directory on a disk that comes and goes: it works, has the errors
+/// it drew, or fails every op, each for a time it draws.
+const Resource = struct {
+    disk: *fiber.simdisk.SimDisk,
+    name: String,
+    path: String,
+    rates: Faults,
+    /// `outage` is one of its states.
+    outages: bool,
+    state: State = .works,
+    /// When `state` next changes, in ms since the first.
+    change_at: u64 = 0,
+
+    const State = enum { works, errors, outage };
+    /// How long it stays in `works` or in `errors`.
+    const period_min_ms = 300;
+    const period_max_ms = 1500;
+    /// An outage lasts a period over this: much shorter than the log's
+    /// retry bound, and the period after it takes several retries, so
+    /// the log must not give up.
+    const outage_fraction = 4;
+
+    /// Goes to `state` at `change_at` and draws how long it stays.
+    fn enter(self: *Resource, state: State) !void {
+        try self.disk.setFaults(self.path, switch (state) {
+            .works => .{},
+            .errors => self.rates,
+            .outage => dead_disk,
+        });
+        self.state = state;
+        log.debug("{s}: {t} from {d} ms", .{
+            self.name, state, self.change_at,
+        });
+        const period = fiber.random().intRangeAtMost(
+            u64,
+            period_min_ms,
+            period_max_ms,
+        );
+        self.change_at += switch (state) {
+            .works, .errors => period,
+            .outage => period / outage_fraction,
+        };
+    }
+
+    /// The next state, one of the other two.
+    fn change(self: *Resource) !void {
+        const first = fiber.random().boolean();
+        const out = self.outages and first;
+        try self.enter(switch (self.state) {
+            .works => if (out) .outage else .errors,
+            .errors => if (out) .outage else .works,
+            .outage => if (first) .works else .errors,
+        });
+    }
+
+    /// Whether its faults may have a statement answered with an error.
+    /// The server retries a failed write. A failed read, sync, resize
+    /// or path op may fail the statement that needed it, as the sync
+    /// of the WAL's directory at a rotation does, and so may an outage.
+    fn refuses(self: Resource) bool {
+        const rates = self.rates;
+        return self.outages or rates.read != 0 or rates.sync != 0 or
+            rates.sync_drop != 0 or rates.set_size != 0 or
+            rates.path_ops != 0 or rates.shutdown != 0;
+    }
+};
+
 /// How far a wall clock steps: under a raft tick, about an election
 /// timeout, past every age the sizes above set, or by hours.
 fn drawStep() i64 {
@@ -173,6 +302,8 @@ const poll_ms = 20;
 const Instance = struct {
     alloc: std.mem.Allocator,
     store: vfs.Store,
+    /// Null when this boot drew none.
+    block_cache: ?zdb.cache.ShardedCache(u128),
     zdb_live: *flags.Live(zdb.config.Config),
     snapshot_live: *flags.Live(engine.SnapshotCfg),
     runtime_live: *flags.Live(fiber.Runtime.Cfg),
@@ -217,6 +348,26 @@ const Instance = struct {
         );
         errdefer self.runtime_live.destroy();
 
+        // A restart has an empty cache. Each boot draws one that
+        // evicts within the run, one that holds every block or none,
+        // and direct or buffered reads.
+        const cache_sizes = [_]usize{ 0, 256 << 10, 16 << 20 };
+        const cache_bytes =
+            cache_sizes[fiber.random().uintLessThan(usize, cache_sizes.len)];
+        const mode: vfs.Mode =
+            if (fiber.random().boolean()) .direct else .default;
+        log.info("node {d}: block cache {d} KiB, {t} reads", .{
+            member.id, cache_bytes >> 10, mode,
+        });
+        self.block_cache = null;
+        if (cache_bytes > 0) self.block_cache =
+            try zdb.cache.ShardedCache(u128).init(alloc, cache_bytes, 4);
+        errdefer if (self.block_cache) |*cache| cache.deinit();
+        self.store.setReadMode(mode);
+        self.store.setBlockCache(
+            if (self.block_cache) |*cache| cache else null,
+        );
+
         self.eng = try engine.Engine.open(alloc, .{
             .wal_dir = member.wal_dir,
             .wal = wal_opts,
@@ -253,6 +404,7 @@ const Instance = struct {
         self.eng.stop();
         self.sqlsrv.deinit();
         self.eng.deinit();
+        if (self.block_cache) |*cache| cache.deinit();
         self.store.deinit();
         self.runtime_live.destroy();
         self.snapshot_live.destroy();
@@ -284,20 +436,45 @@ const Member = struct {
     /// itself. Until the round's clients are done, which is after
     /// they work again.
     faulty: bool = false,
+    /// Its disks come and go this round, never out for as long as its
+    /// log retries: it stops by itself only when its filesystem shut,
+    /// and refuses a statement only when `faulty` says so too.
+    faltering: bool = false,
+    /// Its WAL's disk has errors at this moment, until `mendDisks`.
+    wal_faults: bool = false,
     /// Stopped by itself, to be started again by `Cluster.supervise`.
     exited: bool = false,
     /// Why its last start failed, on a disk with errors.
     start_error: ?anyerror = null,
+    /// The boot that last took a session: its listener was open.
+    served: u32 = 0,
+    /// The boot a client last found it leading in as it sent a
+    /// statement. A node that is alone keeps the lead it takes: from
+    /// then on in that boot it has no cause to answer that it does
+    /// not lead.
+    led: u32 = 0,
 
     fn node(self: *const Member) ?*raft.Node {
         const inst = self.boot orelse return null;
         return inst.eng.node;
     }
+
+    /// Whether its boot `boots` is stopping, or over.
+    fn stopping(self: *const Member, boots: u32) bool {
+        if (self.boots != boots) return true;
+        const running = self.node() orelse return true;
+        return running.isShuttingDown() or running.shutdown.hasFailed();
+    }
 };
 
 /// What a node's raft state was at one look, for the checks between
 /// looks.
-const Seen = struct { boots: u32 = 0, commit: u64 = 0 };
+const Seen = struct {
+    boots: u32 = 0,
+    commit: u64 = 0,
+    /// The term it was last seen to lead in this boot.
+    led: ?u64 = null,
+};
 
 const Cluster = struct {
     alloc: std.mem.Allocator,
@@ -305,6 +482,9 @@ const Cluster = struct {
     net: *fiber.simnet.SimNet,
     clock: *fiber.simclock.SimClock,
     store_dir: String,
+    /// The store is on the one node's own machine, and loses power
+    /// with it. Several nodes share one that never does.
+    own_store: bool = false,
     /// Where each node's WAL directory is made.
     dir: String,
     members: std.ArrayList(Member) = .empty,
@@ -320,11 +500,18 @@ const Cluster = struct {
     elections: u64 = 0,
     /// Manifest changes the boots so far skipped at apply.
     stale_changes: u64 = 0,
+    /// The store has errors at this moment, until it is mended.
+    store_faults: bool = false,
     /// Held across a node's stop and its start: the test's fiber
     /// crashes and restarts nodes while `supervise` starts the ones
-    /// that stopped themselves.
+    /// that stopped themselves. A fault ends under it as well, so
+    /// that no start begins under one and fails after it.
     lifecycle: fiber.Mutex(.tracked) = .{},
-    tick_ms: u32 = 100,
+    /// The run's, for its tick and the sizes the clients write.
+    shape: Shape,
+    /// While the run has clients: a boot that ends is counted for
+    /// what it compacted in each of their databases.
+    clients: ?*Clients = null,
     /// The ids given out so far (`add`).
     made: u64 = 0,
     /// The first seed of every node started while it is set: an
@@ -424,7 +611,7 @@ const Cluster = struct {
             member,
             self.store_dir,
             seeds.items,
-            self.tick_ms,
+            self.shape.tick_ms,
         );
         log.info("node {d}: started, boot {d}{s}", .{
             member.id,
@@ -447,24 +634,52 @@ const Cluster = struct {
     fn close(self: *Cluster, member: *Member) void {
         const inst = member.boot orelse return;
         self.stale_changes += inst.eng.staleChanges();
+        if (self.clients) |clients| clients.countCompactions(inst);
         member.boot = null;
         inst.close(member);
     }
 
-    /// The machine loses power: its WAL shows what was durable at this
-    /// instant, the others hear nothing more from it, and the node is
-    /// stopped on its dead disk. The store is not the machine's.
+    /// The machine loses power: its WAL, and the store when that is
+    /// its own, shows what was durable at this instant, and the others
+    /// hear nothing more from it. The node runs on for a while on its
+    /// dead disk, long enough one time in two for its log to give up,
+    /// and is then stopped with statements still waiting: an apply
+    /// that reads the store fails for as long as the disk is dead, and
+    /// only the stop answers a COMMIT queued behind it.
     fn crash(self: *Cluster, member: *Member) !void {
+        const rand = fiber.random();
+        {
+            self.lifecycle.lock(@src());
+            defer self.lifecycle.unlock();
+            const mode: fiber.simdisk.Crash =
+                if (rand.boolean()) .lose_all else .lose_some;
+            log.info("node {d}: power cut, {t}", .{ member.id, mode });
+            // `supervise` looks only now and then, and never at a
+            // node that is down: one that gave up just before the cut
+            // is judged here.
+            if (member.node()) |node| {
+                const gave_up = node.shutdown.hasFailed() and
+                    !node.adopted_snapshot;
+                if (gave_up and !self.mayGiveUp(member))
+                    return error.NodeGaveUp;
+            }
+            try self.isolate(member);
+            // Down from here, so `supervise` leaves it alone, and what
+            // it refuses on the dead disk is the cut's.
+            member.down = true;
+            member.faulty = true;
+            self.disk.crash(member.wal_dir, mode);
+            try self.disk.setFaults(member.wal_dir, dead_disk);
+            if (self.own_store) {
+                self.disk.crash(self.store_dir, mode);
+                try self.disk.setFaults(self.store_dir, dead_disk);
+            }
+        }
+        fiber.sleepMs(rand.uintLessThan(u64, 2 * wal_opts.write_retry_ms));
+
         self.lifecycle.lock(@src());
         defer self.lifecycle.unlock();
-        const mode: fiber.simdisk.Crash =
-            if (fiber.random().boolean()) .lose_all else .lose_some;
-        log.info("node {d}: power cut, {t}", .{ member.id, mode });
-        try self.isolate(member);
-        self.disk.crash(member.wal_dir, mode);
-        try self.disk.setFaults(member.wal_dir, dead_disk);
         self.close(member);
-        member.down = true;
     }
 
     /// The machine has power again and the node starts on its disk.
@@ -472,10 +687,55 @@ const Cluster = struct {
         self.lifecycle.lock(@src());
         defer self.lifecycle.unlock();
         try self.disk.setFaults(member.wal_dir, .{});
+        member.wal_faults = false;
+        if (self.own_store) {
+            try self.disk.setFaults(self.store_dir, .{});
+            self.store_faults = false;
+        }
         self.rejoin(member);
         try self.open(member);
         member.down = false;
+        member.faulty = false;
         member.exited = false;
+    }
+
+    /// Every node is stopped as an operator stops it, and started
+    /// again on the disks as they were left. Back once each listens:
+    /// the one that comes to lead may not yet when it is elected, and
+    /// one whose snapshot names files the others have since removed
+    /// stops once more, to load the leader's.
+    fn restartAll(self: *Cluster) !void {
+        {
+            self.lifecycle.lock(@src());
+            defer self.lifecycle.unlock();
+            log.info("every node stops and starts again", .{});
+            for (self.members.items) |*member| self.close(member);
+            for (self.members.items) |*member| {
+                try self.open(member);
+                member.exited = false;
+            }
+        }
+        for (self.members.items) |*member| {
+            var waited_ms: u64 = 0;
+            while (true) : (waited_ms += poll_ms) {
+                var at = Session.open(
+                    self,
+                    member,
+                    sql.default_database,
+                ) catch |err| {
+                    const starting = err == error.ConnectionRefused or
+                        err == error.NodeDown;
+                    if (!starting) return err;
+                    if (waited_ms >= converge_ms)
+                        return error.NodeNeverListened;
+
+                    fiber.sleepMs(poll_ms);
+                    continue;
+                };
+                at.close();
+                break;
+            }
+        }
     }
 
     /// What runs a node in production: one that stopped itself is
@@ -514,10 +774,8 @@ const Cluster = struct {
             if (node.adopted_snapshot) {
                 self.reloads += 1;
             } else {
-                // Only a disk that fails it for long enough makes a
-                // node give up on its log, and only an allocation
-                // that fails under an apply makes it give up there.
-                if (!member.faulty) return error.NodeGaveUp;
+                if (!self.mayGiveUp(member)) return error.NodeGaveUp;
+
                 self.gave_up += 1;
                 log.info("node {d}: gave up", .{member.id});
             }
@@ -527,9 +785,9 @@ const Cluster = struct {
         if (!member.exited) return;
 
         // On a disk or a store with errors the start may fail too,
-        // and is tried again; on ones that work it has to succeed.
+        // and is tried again; once they work it has to succeed.
         self.open(member) catch |err| {
-            if (!member.faulty) return err;
+            if (!self.faultsOn(member)) return err;
             const failed: anyerror = err;
             if (member.start_error == null or member.start_error.? != failed)
                 log.info("node {d}: no start: {t}", .{ member.id, failed });
@@ -538,6 +796,83 @@ const Cluster = struct {
         };
         member.exited = false;
         member.start_error = null;
+    }
+
+    /// Whether `member`, which stopped by itself and not to load a
+    /// snapshot, had cause. Only a disk that fails it for long enough
+    /// makes a node give up on its log, and only an allocation that
+    /// fails under an apply makes it give up there. Disks that come
+    /// and go are never out for that long: there its filesystem has
+    /// to have shut.
+    fn mayGiveUp(self: *const Cluster, member: *const Member) bool {
+        if (!member.faulty) return false;
+        if (!member.faltering) return true;
+        return self.disk.shutAt(member.wal_dir) != null;
+    }
+
+    /// Whether `member`'s disk, the store or its allocator has errors
+    /// at this moment.
+    fn faultsOn(self: *const Cluster, member: *const Member) bool {
+        return member.wal_faults or self.store_faults or
+            member.mem.one_in != 0;
+    }
+
+    /// One node, with nobody to lose its lead to or to fall behind.
+    fn alone(self: *const Cluster) bool {
+        return self.shape.nodes == 1;
+    }
+
+    /// Whether `member` may end a session of its boot `boots` or
+    /// refuse one, and whether it may answer that it does not lead
+    /// once it has led in that boot. Among several nodes any may, at
+    /// any time: it is cut off, deposed or behind. A node that is
+    /// alone may only while it is without power, stopping, a later
+    /// boot by now, or on a filesystem that shut.
+    fn mayEndSession(
+        self: *const Cluster,
+        member: *const Member,
+        boots: u32,
+    ) bool {
+        if (!self.alone()) return true;
+        if (member.down or member.stopping(boots)) return true;
+        return self.disk.shutAt(member.wal_dir) != null;
+    }
+
+    /// Whether `err` is a session that ended under the client rather
+    /// than a wrong answer: the node stopped, was never reached, or is
+    /// not the leader. What was in flight is then in doubt. A node
+    /// that is alone has every database a client asks for, so only
+    /// among several is a session's start refused: by a node behind.
+    fn sessionOver(self: *const Cluster, err: anyerror) bool {
+        return switch (err) {
+            error.LeaderMoved,
+            error.DiskFault,
+            error.NodeDown,
+            error.EOF,
+            error.BrokenPipe,
+            error.ConnectionRefused,
+            error.ConnectionResetByPeer,
+            error.TimedOut,
+            => true,
+            error.StartupRefused => !self.alone(),
+            else => false,
+        };
+    }
+
+    /// What `err`, which ended a session on boot `boots` of `member`
+    /// or kept one from starting, is to the run: itself, for the
+    /// client to go on from, or `SessionDropped`.
+    fn sessionEnded(
+        self: *const Cluster,
+        member: *const Member,
+        boots: u32,
+        err: anyerror,
+    ) anyerror {
+        if (!self.sessionOver(err)) return err;
+        if (self.mayEndSession(member, boots)) return err;
+
+        log.err("node {d}: {t} on a node that runs", .{ member.id, err });
+        return error.SessionDropped;
     }
 
     /// Cuts `member` from every other node, both directions. Clients
@@ -690,6 +1025,8 @@ const Cluster = struct {
 
     /// Every allocation is granted again.
     fn mendMem(self: *Cluster) void {
+        self.lifecycle.lock(@src());
+        defer self.lifecycle.unlock();
         for (self.members.items) |*member| {
             if (member.mem.one_in == 0) continue;
 
@@ -733,6 +1070,7 @@ const Cluster = struct {
     fn breakWal(self: *Cluster, member: *Member, rates: Faults) !void {
         log.info("node {d}: its disk has {any}", .{ member.id, rates });
         member.faulty = true;
+        member.wal_faults = true;
         try self.disk.setFaults(member.wal_dir, rates);
     }
 
@@ -740,33 +1078,110 @@ const Cluster = struct {
     fn breakStore(self: *Cluster, rates: Faults) !void {
         log.info("the store has {any}", .{rates});
         for (self.members.items) |*member| member.faulty = true;
+        self.store_faults = true;
         try self.disk.setFaults(self.store_dir, rates);
     }
 
-    /// Every disk works again. A filesystem that shut is mounted
-    /// again, which is a reboot of its machine: the node is stopped
-    /// if it has not stopped by itself, and `supervise` starts it.
-    fn mendDisks(self: *Cluster) !void {
+    /// `member`'s WAL and the store are on disks that come and go for
+    /// `ms`, each by its own draws, and are left as they are then: for
+    /// `mendDisks`, or for a power cut.
+    fn falter(self: *Cluster, member: *Member, ms: u64) !void {
+        const rand = fiber.random();
+        var wal_rates = drawFaults();
+        // Here its filesystem may shut as well, in the middle of the
+        // rest. The store's never does: a flush that fails is tried
+        // again for ever (#45), so the node would not stop.
+        const shut_rates = [_]u16{ 0, 0, 0, 2, 10, 50 };
+        wal_rates.shutdown =
+            shut_rates[rand.uintLessThan(usize, shut_rates.len)];
+        var wal: Resource = .{
+            .disk = self.disk,
+            .name = "wal",
+            .path = member.wal_dir,
+            .rates = wal_rates,
+            .outages = rand.boolean(),
+        };
+        var store: Resource = .{
+            .disk = self.disk,
+            .name = "store",
+            .path = self.store_dir,
+            .rates = drawFaults(),
+            .outages = rand.boolean(),
+        };
+        log.info("node {d}: its disk comes and goes with {any}, outages" ++
+            " {}; the store with {any}, outages {}", .{
+            member.id,   wal.rates,     wal.outages,
+            store.rates, store.outages,
+        });
+        for (self.members.items) |*other| {
+            other.faltering = true;
+            other.faulty = store.refuses() or
+                (other == member and wal.refuses());
+        }
+        member.wal_faults = true;
+        self.store_faults = true;
+        try wal.enter(if (rand.boolean()) .works else .errors);
+        try store.enter(if (rand.boolean()) .works else .errors);
+
+        var elapsed_ms: u64 = 0;
+        while (true) {
+            const next = if (wal.change_at <= store.change_at)
+                &wal
+            else
+                &store;
+            if (next.change_at >= ms) break;
+
+            fiber.sleepMs(next.change_at - elapsed_ms);
+            elapsed_ms = next.change_at;
+            try next.change();
+        }
+        fiber.sleepMs(ms - elapsed_ms);
+    }
+
+    /// The store the nodes share works again.
+    fn mendStore(self: *Cluster) !void {
+        std.debug.assert(!self.own_store);
         self.lifecycle.lock(@src());
         defer self.lifecycle.unlock();
         try self.disk.setFaults(self.store_dir, .{});
+        self.store_faults = false;
+    }
+
+    /// Every disk works again, but one without power: that is
+    /// `restart`'s to clear. A filesystem that shut is mounted again,
+    /// which is a reboot of its machine: the node is stopped if it
+    /// has not stopped by itself, and `supervise` starts it.
+    fn mendDisks(self: *Cluster) !void {
+        if (!self.own_store) try self.mendStore();
+        self.lifecycle.lock(@src());
+        defer self.lifecycle.unlock();
         for (self.members.items) |*member| {
-            // A power cut's dead disk is `restart`'s to clear.
-            if (!member.faulty or member.down) continue;
+            if (member.down) continue;
+
             if (self.disk.shutAt(member.wal_dir) != null) {
                 log.info("node {d}: its filesystem shut", .{member.id});
                 self.close(member);
                 self.disk.crash(member.wal_dir, .lose_some);
+                if (self.own_store)
+                    self.disk.crash(self.store_dir, .lose_some);
                 member.exited = true;
             }
             try self.disk.setFaults(member.wal_dir, .{});
+            member.wal_faults = false;
+            if (!self.own_store) continue;
+
+            try self.disk.setFaults(self.store_dir, .{});
+            self.store_faults = false;
         }
     }
 
     /// The round's clients are done: from here a statement a node
     /// refuses fails the run again.
     fn settle(self: *Cluster) void {
-        for (self.members.items) |*member| member.faulty = false;
+        for (self.members.items) |*member| {
+            member.faulty = false;
+            member.faltering = false;
+        }
     }
 
     /// The node that leads the highest term, if one is up.
@@ -1015,7 +1430,8 @@ const Cluster = struct {
 
     /// One look at every node's raft state. Election safety: a term
     /// has one leader. A node's commit index never goes back within a
-    /// boot.
+    /// boot. A node that is alone has nobody to lose its lead to: it
+    /// leads the term it was elected in for as long as it runs on.
     fn look(self: *Cluster) !void {
         for (self.members.items, self.seen.items) |*member, *seen| {
             const node = member.node() orelse continue;
@@ -1026,9 +1442,24 @@ const Cluster = struct {
                 });
                 return error.CommitWentBack;
             }
-            seen.* = .{ .boots = member.boots, .commit = commit };
+            const led = if (seen.boots == member.boots) seen.led else null;
+            const term = node.standing.term;
+            const leads = node.isLeader();
+            seen.* = .{
+                .boots = member.boots,
+                .commit = commit,
+                .led = if (leads) term else led,
+            };
+            const was = led orelse term;
+            const moved = led != null and (!leads or term != was);
+            if (moved and !self.mayEndSession(member, member.boots)) {
+                log.err("node {d}: led term {d}, now {t} in term {d}", .{
+                    member.id, was, node.standing.state, term,
+                });
+                return error.LoneLeaderMoved;
+            }
 
-            if (!node.isLeader()) continue;
+            if (!leads) continue;
             const entry = try self.leaders.getOrPut(
                 self.alloc,
                 node.standing.term,
@@ -1057,7 +1488,14 @@ const Cluster = struct {
         }
     }
 
+    /// For a cluster that never agreed: every parked fiber, the one
+    /// that holds a node back among them, then each node's raft state.
     fn dump(self: *Cluster) void {
+        var fibers: std.Io.Writer.Allocating = .init(self.alloc);
+        defer fibers.deinit();
+        if (fiber.dumpFibers(fiber.runtime(), &fibers.writer)) |_| {
+            std.debug.print("{s}\n", .{fibers.writer.buffered()});
+        } else |_| {}
         for (self.members.items) |*member| {
             const node = member.node() orelse {
                 log.err("node {d}: down", .{member.id});
@@ -1089,25 +1527,45 @@ const Cluster = struct {
 /// A client's connection to one node, and what that node was when it
 /// opened.
 const Session = struct {
+    cluster: *const Cluster,
     client: pgwire.Client,
     member: *Member,
+    db: String,
     boots: u32,
     term: u64,
+    /// Whether the node had been found leading in this boot when the
+    /// last statement was sent.
+    led: bool = false,
 
-    /// Connects to `member`, which may be down or not listening yet.
-    fn open(alloc: std.mem.Allocator, member: *Member) !Session {
+    /// Connects to `member`, which may be down or not listening yet,
+    /// for a session in `db`, which it may not have.
+    fn open(cluster: *const Cluster, member: *Member, db: String) !Session {
         const node = member.node() orelse return error.NodeDown;
         const term = node.standing.term;
+        const boots = member.boots;
         const addr = try fiber.net.IpAddress.parseIpAndPort(member.sql_addr);
-        const client = try pgwire.Client.connect(
-            alloc,
+        const client = pgwire.Client.connect(
+            cluster.alloc,
             addr,
-            sql.default_database,
-        );
+            db,
+        ) catch |err| {
+            // A boot refuses until it has applied what its log held.
+            const starting = member.served != boots;
+            if (err == error.ConnectionRefused and starting) return err;
+            // One that is stopping turns a session away at its start,
+            // whatever the database: that says nothing of the database.
+            if (err == error.StartupRefused and member.stopping(boots))
+                return error.NodeDown;
+
+            return cluster.sessionEnded(member, boots, err);
+        };
+        if (member.boots == boots) member.served = boots;
         return .{
+            .cluster = cluster,
             .client = client,
             .member = member,
-            .boots = member.boots,
+            .db = db,
+            .boots = boots,
             .term = term,
         };
     }
@@ -1119,10 +1577,32 @@ const Session = struct {
     /// Whether the node is no longer the leader this session opened
     /// on: it may then refuse a statement, or fail one in flight.
     fn moved(self: *const Session) bool {
+        const cluster = self.cluster;
+        if (!cluster.mayEndSession(self.member, self.boots)) return false;
         const node = self.member.node() orelse return true;
         if (self.member.boots != self.boots) return true;
         if (node.isShuttingDown()) return true;
         return !node.isLeader() or node.standing.term != self.term;
+    }
+
+    /// One statement and whatever the node answers. A session that
+    /// ends under it is `Cluster.sessionEnded`'s to judge.
+    fn send(
+        self: *Session,
+        arloc: std.mem.Allocator,
+        text: String,
+    ) !pgwire.client.Reply {
+        if (self.leads()) self.member.led = self.boots;
+        self.led = self.member.led == self.boots;
+        return self.client.query(arloc, text) catch |err|
+            return self.cluster.sessionEnded(self.member, self.boots, err);
+    }
+
+    /// Whether the node leads, in the boot the session is on.
+    fn leads(self: *const Session) bool {
+        if (self.member.boots != self.boots) return false;
+        const node = self.member.node() orelse return false;
+        return node.isLeader();
     }
 
     /// One statement and its reply. A refusal is the leader having
@@ -1132,7 +1612,7 @@ const Session = struct {
         arloc: std.mem.Allocator,
         text: String,
     ) !pgwire.client.Reply {
-        const reply = try self.client.query(arloc, text);
+        const reply = try self.send(arloc, text);
         const refused = reply.err orelse return reply;
         return self.refusal(refused, text);
     }
@@ -1141,11 +1621,16 @@ const Session = struct {
         self: *const Session,
         refused: pgwire.client.ServerError,
         text: String,
-    ) error{ LeaderMoved, DiskFault, StatementRefused } {
+    ) error{ LeaderMoved, DiskFault, DatabaseGone, StatementRefused } {
+        if (std.mem.eql(u8, &refused.code, gone_code))
+            return error.DatabaseGone;
         // A node answers this for the instant it was asked in, which
-        // is over by now.
-        if (std.mem.eql(u8, refused.message, "not the leader"))
-            return error.LeaderMoved;
+        // is over by now. A node that is alone and runs on has cause
+        // to only until its boot's election: it listens before that
+        // when its log held nothing left to apply.
+        const told = std.mem.eql(u8, refused.message, "not the leader");
+        const may = self.cluster.mayEndSession(self.member, self.boots);
+        if (told and (may or !self.led)) return error.LeaderMoved;
         if (self.moved()) return error.LeaderMoved;
         // A read or a write the disk failed fails its statement, and
         // what the statement had in flight is in doubt.
@@ -1181,25 +1666,6 @@ fn expectTag(reply: pgwire.client.Reply, tag: String, text: String) !void {
     return error.WrongCommandTag;
 }
 
-/// Whether `err` is a session that ended under the client rather than
-/// a wrong answer: the node stopped, was never reached, or is not the
-/// leader. What was in flight is then in doubt.
-fn sessionOver(err: anyerror) bool {
-    return switch (err) {
-        error.LeaderMoved,
-        error.DiskFault,
-        error.NodeDown,
-        error.EOF,
-        error.BrokenPipe,
-        error.ConnectionRefused,
-        error.ConnectionResetByPeer,
-        error.TimedOut,
-        error.StartupRefused,
-        => true,
-        else => false,
-    };
-}
-
 /// One row's write in a statement; `seq` null is a delete.
 const Write = struct { row: u32, seq: ?u64 };
 
@@ -1211,6 +1677,8 @@ const Statement = struct { text: String, tag: String };
 const Writer = struct {
     id: u32,
     cluster: *Cluster,
+    /// The database its rows are in.
+    site: *const Site,
     alloc: std.mem.Allocator,
     prng: std.Random.DefaultPrng,
     /// The node its next session tries first.
@@ -1235,11 +1703,71 @@ const Writer = struct {
     kept_in_flight: u32 = 0,
     failed: ?anyerror = null,
 
+    /// The rows it started from: none, or what a branch's writer
+    /// found. `journal` goes on from them.
+    base: Rows = @splat(null),
+    /// A branch's writer before its first read. Null once it has
+    /// taken the rows it found as its start.
+    origin: ?Origin = null,
+
     const Entry = struct { write: Write, step: u32 };
+
+    /// The moments of the source's writer a branch may be: after
+    /// `lo` to `hi` of its steps, the counts when the branch was sent
+    /// and when it was known to be there, or after `hi` and what it
+    /// had in flight then.
+    const Origin = struct {
+        source: *const Writer,
+        lo: u32,
+        hi: u32,
+        in_flight: []Write,
+
+        fn holds(self: Origin, rows: Rows) bool {
+            var steps = self.lo;
+            while (steps <= self.hi) : (steps += 1) {
+                if (std.meta.eql(rows, self.source.rowsAfter(steps)))
+                    return true;
+            }
+            var last = self.source.rowsAfter(self.hi);
+            apply(&last, self.in_flight);
+            return std.meta.eql(rows, last);
+        }
+    };
 
     fn deinit(self: *Writer) void {
         self.pending.deinit(self.alloc);
         self.journal.deinit(self.alloc);
+        if (self.origin) |origin| self.alloc.free(origin.in_flight);
+    }
+
+    /// The rows after the first `steps` steps.
+    fn rowsAfter(self: *const Writer, steps: u32) Rows {
+        var rows = self.base;
+        self.advance(&rows, 0, steps);
+        return rows;
+    }
+
+    /// A branch's writer takes `found` as its start. They must be the
+    /// source's rows at one moment, or the branch is not a snapshot.
+    fn adopt(self: *Writer, found: Rows) !void {
+        const origin = self.origin.?;
+        if (!origin.holds(found)) {
+            const sent = origin.source.rowsAfter(origin.lo);
+            const answered = origin.source.rowsAfter(origin.hi);
+            for (found, sent, answered, 0..) |got, a, b, row| {
+                if (std.meta.eql(got, a) and std.meta.eql(got, b)) continue;
+                log.err("writer {d} of {s} row {d}: found {?d}, the" ++
+                    " source had {?d} when the branch was sent and" ++
+                    " {?d} when it was there", .{
+                    self.id, self.site.db, row, got, a, b,
+                });
+            }
+            return error.BranchNotOneMoment;
+        }
+        self.alloc.free(origin.in_flight);
+        self.origin = null;
+        self.base = found;
+        self.acked = found;
     }
 
     /// The writer's fiber: sessions of statements until `stop`.
@@ -1255,9 +1783,10 @@ const Writer = struct {
         const members = self.cluster.members.items;
         // The node it was on a round ago may have been removed.
         self.at %= members.len;
-        while (!stop.*) {
+        while (!stop.* and self.site.state != .dropped) {
             self.session(&members[self.at], stop) catch |err| {
-                if (!sessionOver(err)) return err;
+                if (self.site.left(err)) return;
+                if (!self.cluster.sessionOver(err)) return err;
                 self.lost += 1;
                 self.at = (self.at + 1) % members.len;
                 // Not a spin through nodes that all refuse.
@@ -1269,7 +1798,7 @@ const Writer = struct {
     fn session(self: *Writer, member: *Member, stop: *const bool) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
-        var at = try Session.open(self.alloc, member);
+        var at = try Session.open(self.cluster, member, self.site.db);
         defer at.close();
         try self.settle(&at, arena.allocator());
         while (!stop.*) {
@@ -1295,8 +1824,13 @@ const Writer = struct {
     /// behind `beat`: all of them are there or none is, and every row
     /// else is as acknowledged.
     fn settle(self: *Writer, at: *Session, arloc: std.mem.Allocator) !void {
-        try self.beat(at, arloc);
+        // A node that is alone answers from all it has acknowledged,
+        // from its first session on: it listens only once it has
+        // applied what its log held, which a write first would hide.
+        if (!self.cluster.alone()) try self.beat(at, arloc);
         const found = try self.readAll(at, arloc);
+        if (self.origin != null) return self.adopt(found);
+
         var with_pending = self.acked;
         apply(&with_pending, self.pending.items);
 
@@ -1364,7 +1898,7 @@ const Writer = struct {
             ),
             .tag = "DELETE 1",
         };
-        const body = try hexOf(arloc, id, seq, body_max);
+        const body = try hexOf(arloc, id, seq, self.cluster.shape.body_max);
         if (self.acked[write.row] == null) return .{
             .text = try std.fmt.allocPrint(
                 arloc,
@@ -1455,7 +1989,7 @@ const Writer = struct {
         if (reply.rows.len > 1) return error.RowReadTwice;
         const cols = reply.rows[0];
         if (cols.len != 2) return error.WrongColumnCount;
-        return try seqOf(arloc, id, cols[0], cols[1]);
+        return try seqOf(at, arloc, id, cols[0], cols[1]);
     }
 
     /// What the rows hold, read three ways that must agree: the range
@@ -1478,9 +2012,29 @@ const Writer = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const lead = try self.cluster.waitForLeader();
-        var at = try Session.open(self.alloc, lead);
+        var at = try openOnLeader(self.cluster, lead, self.site.db);
         defer at.close();
         try self.settle(&at, arena.allocator());
+    }
+
+    /// One write on `at`, to a node whose log takes no write. A node
+    /// that is alone has no other log to commit it in: the write must
+    /// come back failed, as an error or a closed session, and is never
+    /// there afterwards. Among several the others may commit it, so
+    /// it is in flight until it is acknowledged or settled.
+    fn writeWithoutLog(self: *Writer, at: *Session) !void {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const arloc = arena.allocator();
+        const alone = self.cluster.members.items.len == 1;
+        const write = self.draw(0);
+        const st = try self.statement(arloc, write);
+        if (!alone) try self.pending.append(self.alloc, write);
+        const reply = at.client.query(arloc, st.text) catch return;
+        if (reply.err != null) return;
+        if (alone) return error.AcknowledgedWithoutLog;
+
+        try self.acknowledged();
     }
 
     /// The rows after `steps` steps, started from those after `from`
@@ -1498,8 +2052,7 @@ const Writer = struct {
     /// node had. `steps + 1` stands for every step and what is in
     /// flight. Null when the rows were never these.
     fn stepsOf(self: *const Writer, found: Rows, low: u32) ?u32 {
-        var rows: Rows = @splat(null);
-        self.advance(&rows, 0, low);
+        var rows = self.rowsAfter(low);
         var steps = low;
         while (true) : (steps += 1) {
             if (std.meta.eql(rows, found)) return steps;
@@ -1527,7 +2080,7 @@ fn scan(at: *Session, arloc: std.mem.Allocator, writer: u32) !Rows {
         const id = try intOf(cols[0]);
         const row = try rowOf(writer, id);
         if (found[row] != null) return error.RowReadTwice;
-        found[row] = try seqOf(arloc, id, cols[1], cols[2]);
+        found[row] = try seqOf(at, arloc, id, cols[1], cols[2]);
     }
     return found;
 }
@@ -1558,8 +2111,9 @@ fn rowOf(writer: u32, id: u64) !u32 {
     return @intCast(id - lo);
 }
 
-/// What each account holds, null for no row.
-const Balances = [num_accounts]?i64;
+/// What each account holds, null for no row: `Shape.accounts` of
+/// them.
+const Balances = []?i64;
 
 /// The SQLSTATEs the server ends a transaction with for meeting
 /// another one: a serialization failure, a deadlock, a key the other
@@ -1581,7 +2135,7 @@ fn askInBlock(
     text: String,
     conflicts: *[conflict_codes.len]u64,
 ) !pgwire.client.Reply {
-    const reply = try at.client.query(arloc, text);
+    const reply = try at.send(arloc, text);
     const refused = reply.err orelse return reply;
     const conflict = conflictOf(refused.code) orelse
         return at.refusal(refused, text);
@@ -1598,35 +2152,38 @@ fn askInBlock(
 /// Every account in one transaction, each table by its primary key
 /// and by its index on the balance: one snapshot of the node, which
 /// may be behind. The two must show the same rows, each with a
-/// balance over zero and the memo of that balance, and `bank_total`
-/// in all.
+/// balance over zero and the memo of that balance, and the bank's
+/// total in all.
 fn audit(
     at: *Session,
     arloc: std.mem.Allocator,
     conflicts: *[conflict_codes.len]u64,
 ) !Balances {
-    var by_key: Balances = @splat(null);
-    var by_index: Balances = @splat(null);
+    const shape = at.cluster.shape;
+    const by_key: Balances = try arloc.alloc(?i64, shape.accounts);
+    @memset(by_key, null);
+    const by_index: Balances = try arloc.alloc(?i64, shape.accounts);
+    @memset(by_index, null);
     const begun = try askInBlock(at, arloc, "BEGIN", conflicts);
     try expectTag(begun, "BEGIN", "BEGIN");
     for (0..bank_tables) |tbl| {
-        try readTable(at, arloc, &by_key, try std.fmt.allocPrint(
+        try readTable(at, arloc, by_key, try std.fmt.allocPrint(
             arloc,
             "SELECT id, balance, memo FROM bank{d}",
             .{tbl},
         ), conflicts);
         // Wide enough for a balance `backOut` wrote, if one leaks.
-        try readTable(at, arloc, &by_index, try std.fmt.allocPrint(
+        try readTable(at, arloc, by_index, try std.fmt.allocPrint(
             arloc,
             "SELECT id, balance FROM bank{d}" ++
                 " WHERE balance >= {d} AND balance <= {d}",
-            .{ tbl, -2 * poison, bank_total },
+            .{ tbl, -2 * poison, shape.bankTotal() },
         ), conflicts);
     }
     const ended = try askInBlock(at, arloc, "COMMIT", conflicts);
     try expectTag(ended, "COMMIT", "COMMIT");
 
-    expectBank(by_key, by_index) catch |err| {
+    expectBank(by_key, by_index, shape.bankTotal()) catch |err| {
         log.err("node {d}: accounts by key {any}, by index {any}", .{
             at.member.id, by_key, by_index,
         });
@@ -1638,7 +2195,7 @@ fn audit(
 fn readTable(
     at: *Session,
     arloc: std.mem.Allocator,
-    found: *Balances,
+    found: Balances,
     text: String,
     conflicts: *[conflict_codes.len]u64,
 ) !void {
@@ -1646,12 +2203,12 @@ fn readTable(
     for (reply.rows) |cols| {
         if (cols.len != 2 and cols.len != 3) return error.WrongColumnCount;
         const id = try intOf(cols[0]);
-        if (id >= num_accounts) return error.UnknownAccount;
+        if (id >= found.len) return error.UnknownAccount;
         if (found[id] != null) return error.RowReadTwice;
         const has = try balanceOf(cols[1]);
         found[id] = has;
         if (cols.len == 2) continue;
-        const memo = try memoOf(arloc, @intCast(id), has);
+        const memo = try memoOf(at.cluster, arloc, @intCast(id), has);
         if (std.mem.eql(u8, cols[2] orelse "", memo)) continue;
         log.err("node {d}: account {d} holds {d} with the memo of" ++
             " another balance", .{ at.member.id, id, has });
@@ -1659,26 +2216,36 @@ fn readTable(
     }
 }
 
-fn expectBank(by_key: Balances, by_index: Balances) !void {
-    for (by_key, by_index) |key_has, index_has| {
-        if (!std.meta.eql(key_has, index_has)) return error.BankIndexDiffers;
-    }
+fn expectBank(by_key: Balances, by_index: Balances, want: i64) !void {
+    if (!sameBalances(by_key, by_index)) return error.BankIndexDiffers;
     var total: i64 = 0;
     for (by_key) |held| {
         const amount = held orelse continue;
         if (amount <= 0) return error.BankBalanceNotPositive;
         total += amount;
     }
-    if (total != bank_total) return error.BankTotalWrong;
+    if (total != want) return error.BankTotalWrong;
+}
+
+fn sameBalances(a: Balances, b: Balances) bool {
+    for (a, b) |a_has, b_has| {
+        if (!std.meta.eql(a_has, b_has)) return false;
+    }
+    return true;
 }
 
 /// A bank client. Its transfers read two accounts and write both, in
-/// either order, so two tellers lock the same rows and in opposite
-/// orders. What a lost session left in flight needs no settling: the
-/// accounts add up with the transfer or without it.
+/// either order, so two tellers meet on the same rows and in opposite
+/// orders. One transfer in two locks the rows it reads. The other
+/// reads them plainly and has the node do the sum one write in two:
+/// there only the node's own check keeps two transfers of an account
+/// from losing one. What a lost session left in flight needs no
+/// settling: the accounts add up with the transfer or without it.
 const Teller = struct {
     id: u32,
     cluster: *Cluster,
+    /// The database its accounts are in.
+    site: *const Site,
     alloc: std.mem.Allocator,
     prng: std.Random.DefaultPrng,
     at: usize = 0,
@@ -1699,9 +2266,10 @@ const Teller = struct {
     fn sessions(self: *Teller, stop: *const bool) !void {
         const members = self.cluster.members.items;
         self.at %= members.len;
-        while (!stop.*) {
+        while (!stop.* and self.site.state != .dropped) {
             self.session(&members[self.at], stop) catch |err| {
-                if (!sessionOver(err)) return err;
+                if (self.site.left(err)) return;
+                if (!self.cluster.sessionOver(err)) return err;
                 self.lost += 1;
                 self.at = (self.at + 1) % members.len;
                 fiber.sleepMs(poll_ms);
@@ -1712,7 +2280,7 @@ const Teller = struct {
     fn session(self: *Teller, member: *Member, stop: *const bool) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
-        var at = try Session.open(self.alloc, member);
+        var at = try Session.open(self.cluster, member, self.site.db);
         defer at.close();
         while (!stop.*) {
             _ = arena.reset(.retain_capacity);
@@ -1748,31 +2316,36 @@ const Teller = struct {
     /// deletes its row. From an account with no row it is `backOut`.
     fn transfer(self: *Teller, at: *Session, arloc: std.mem.Allocator) !void {
         const rand = self.prng.random();
-        const from = rand.uintLessThan(u32, num_accounts);
-        const others = rand.uintLessThan(u32, num_accounts - 1);
-        const to = (from + 1 + others) % num_accounts;
+        const accounts = self.cluster.shape.accounts;
+        const from = rand.uintLessThan(u32, accounts);
+        const others = rand.uintLessThan(u32, accounts - 1);
+        const to = (from + 1 + others) % accounts;
 
+        const locks = rand.boolean();
         try self.execute(at, arloc, "BEGIN", "BEGIN");
         var from_has: i64 = undefined;
         var to_has: i64 = undefined;
         if (rand.boolean()) {
-            from_has = try self.balance(at, arloc, from);
-            to_has = try self.balance(at, arloc, to);
+            from_has = try self.balance(at, arloc, from, locks);
+            to_has = try self.balance(at, arloc, to, locks);
         } else {
-            to_has = try self.balance(at, arloc, to);
-            from_has = try self.balance(at, arloc, from);
+            to_has = try self.balance(at, arloc, to, locks);
+            from_has = try self.balance(at, arloc, from, locks);
         }
 
-        if (from_has == 0) return self.backOut(at, arloc, from, to, to_has);
+        if (from_has == 0)
+            return self.backOut(at, arloc, from, to, to_has, locks);
+
         const drawn: i64 = 1 + rand.uintLessThan(u32, max_transfer);
         const amount = @min(drawn, from_has);
-
+        const from_now = from_has - amount;
+        const to_now = to_has + amount;
         if (rand.boolean()) {
-            try self.set(at, arloc, from, from_has, from_has - amount);
-            try self.set(at, arloc, to, to_has, to_has + amount);
+            try self.set(at, arloc, from, from_has, from_now, locks);
+            try self.set(at, arloc, to, to_has, to_now, locks);
         } else {
-            try self.set(at, arloc, to, to_has, to_has + amount);
-            try self.set(at, arloc, from, from_has, from_has - amount);
+            try self.set(at, arloc, to, to_has, to_now, locks);
+            try self.set(at, arloc, from, from_has, from_now, locks);
         }
         try self.execute(at, arloc, "COMMIT", "COMMIT");
         self.transfers += 1;
@@ -1789,28 +2362,31 @@ const Teller = struct {
         from: u32,
         to: u32,
         to_has: i64,
+        locks: bool,
     ) !void {
         self.short += 1;
         if (self.prng.random().boolean()) {
-            try self.set(at, arloc, from, 0, -poison);
-            try self.set(at, arloc, to, to_has, to_has - poison);
+            try self.set(at, arloc, from, 0, -poison, locks);
+            try self.set(at, arloc, to, to_has, to_has - poison, locks);
         }
         try self.execute(at, arloc, "ROLLBACK", "ROLLBACK");
     }
 
-    /// What account `id` holds, its row locked: zero when it has none.
-    /// The lock is what makes the node answer as the leader, whose
-    /// rows are not behind.
+    /// What account `id` holds: zero when it has no row. With `locks`
+    /// the row is locked, which only the leader does, so the balance
+    /// is not that of a node behind. Without, a follower answers with
+    /// what it has, and refuses the write that follows.
     fn balance(
         self: *Teller,
         at: *Session,
         arloc: std.mem.Allocator,
         id: u32,
+        locks: bool,
     ) !i64 {
         const text = try std.fmt.allocPrint(
             arloc,
-            "SELECT balance FROM bank{d} WHERE id = {d} FOR UPDATE",
-            .{ id % bank_tables, id },
+            "SELECT balance FROM bank{d} WHERE id = {d}{s}",
+            .{ id % bank_tables, id, if (locks) " FOR UPDATE" else "" },
         );
         const reply = try askInBlock(at, arloc, text, &self.conflicts);
         if (reply.rows.len == 0) return 0;
@@ -1822,7 +2398,9 @@ const Teller = struct {
 
     /// Takes account `id` from `has` to `now`, with the memo of `now`.
     /// A balance of zero is no row, so this inserts or deletes at that
-    /// end.
+    /// end. Without `locks` an UPDATE has the node do the sum one time
+    /// in two: on a balance that is not `has` any more, the memo
+    /// would not be that of the balance.
     fn set(
         self: *Teller,
         at: *Session,
@@ -1830,6 +2408,7 @@ const Teller = struct {
         id: u32,
         has: i64,
         now: i64,
+        locks: bool,
     ) !void {
         const tbl = id % bank_tables;
         if (now == 0) return self.execute(at, arloc, try std.fmt.allocPrint(
@@ -1837,18 +2416,31 @@ const Teller = struct {
             "DELETE FROM bank{d} WHERE id = {d}",
             .{ tbl, id },
         ), "DELETE 1");
-        const memo = try memoOf(arloc, id, now);
+        const memo = try memoOf(self.cluster, arloc, id, now);
         if (has == 0) return self.execute(at, arloc, try std.fmt.allocPrint(
             arloc,
             "INSERT INTO bank{d} (id, balance, memo)" ++
                 " VALUES ({d}, {d}, '{s}')",
             .{ tbl, id, now, memo },
         ), "INSERT 0 1");
-        try self.execute(at, arloc, try std.fmt.allocPrint(
-            arloc,
-            "UPDATE bank{d} SET balance = {d}, memo = '{s}' WHERE id = {d}",
-            .{ tbl, now, memo, id },
-        ), "UPDATE 1");
+        const text = if (locks or self.prng.random().boolean())
+            try std.fmt.allocPrint(
+                arloc,
+                "UPDATE bank{d} SET balance = {d}, memo = '{s}'" ++
+                    " WHERE id = {d}",
+                .{ tbl, now, memo, id },
+            )
+        else
+            try std.fmt.allocPrint(
+                arloc,
+                "UPDATE bank{d} SET balance = balance {s} {d}," ++
+                    " memo = '{s}' WHERE id = {d}",
+                .{
+                    tbl,  if (now < has) "-" else "+", @abs(now - has),
+                    memo, id,
+                },
+            );
+        try self.execute(at, arloc, text, "UPDATE 1");
     }
 };
 
@@ -1860,7 +2452,8 @@ const Teller = struct {
 const Observer = struct {
     id: u32,
     cluster: *Cluster,
-    writers: []const Writer,
+    /// The database it reads, and whose writers' rows it knows.
+    site: *const Site,
     alloc: std.mem.Allocator,
     prng: std.Random.DefaultPrng,
     reads: u64 = 0,
@@ -1879,10 +2472,12 @@ const Observer = struct {
 
     fn sessions(self: *Observer, stop: *const bool) !void {
         const members = self.cluster.members.items;
-        while (!stop.*) {
+        while (!stop.* and self.site.state != .dropped) {
             const nth = self.prng.random().uintLessThan(usize, members.len);
             self.session(&members[nth], stop) catch |err| {
-                if (!sessionOver(err) and err != error.Conflict) return err;
+                if (self.site.left(err)) return;
+                const over = self.cluster.sessionOver(err);
+                if (!over and err != error.Conflict) return err;
                 self.lost += 1;
                 fiber.sleepMs(poll_ms);
             };
@@ -1893,7 +2488,7 @@ const Observer = struct {
     fn session(self: *Observer, member: *Member, stop: *const bool) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
-        var at = try Session.open(self.alloc, member);
+        var at = try Session.open(self.cluster, member, self.site.db);
         defer at.close();
         // The steps of each writer this connection has shown.
         var low: [num_writers]u32 = @splat(0);
@@ -1925,7 +2520,10 @@ const Observer = struct {
         found: Rows,
         low: *u32,
     ) !void {
-        const writer = &self.writers[nth];
+        const writer = &self.site.writers[nth];
+        // A branch's writer has yet to read what its rows start as.
+        if (writer.origin != null) return;
+
         self.reads += 1;
         if (writer.stepsOf(found, low.*)) |steps| {
             if (steps < writer.steps) self.behind += 1;
@@ -1946,8 +2544,7 @@ const Observer = struct {
             writer.steps,
             earlier,
         });
-        var acked: Rows = @splat(null);
-        writer.advance(&acked, 0, writer.steps);
+        const acked = writer.rowsAfter(writer.steps);
         for (found, acked, 0..) |got, want, row| {
             if (std.meta.eql(got, want)) continue;
             log.err("writer {d} row {d}: the node has {?d}, acknowledged" ++
@@ -1994,8 +2591,13 @@ fn idOf(writer: u32, row: u32) u64 {
 /// What account `id` carries beside `balance`: bytes that come from
 /// the two, so a row put together from two versions does not read as
 /// one of them.
-fn memoOf(arloc: std.mem.Allocator, id: u32, balance: i64) !String {
-    return hexOf(arloc, id, @bitCast(balance), memo_max);
+fn memoOf(
+    cluster: *const Cluster,
+    arloc: std.mem.Allocator,
+    id: u32,
+    balance: i64,
+) !String {
+    return hexOf(arloc, id, @bitCast(balance), cluster.shape.memo_max);
 }
 
 /// The hex of 1 to `max` bytes drawn from `id` and `seq`: a row's
@@ -2020,26 +2622,38 @@ fn intOf(text: ?String) !u64 {
 
 /// The seq a row holds, once its body is what that write put there.
 fn seqOf(
+    at: *const Session,
     arloc: std.mem.Allocator,
     id: u64,
     seq_text: ?String,
     body: ?String,
 ) !u64 {
     const seq = try intOf(seq_text);
-    const want = try hexOf(arloc, id, seq, body_max);
+    const want = try hexOf(arloc, id, seq, at.cluster.shape.body_max);
     const got = body orelse return error.NullColumn;
     if (!std.mem.eql(u8, want, got)) return error.DamagedRow;
     return seq;
 }
 
-/// The tables, on the leader: the writers' rows with an index that
-/// moves with every write, a row of `beat` for each writer, and the
-/// bank with all its money in account 0.
-fn createTables(alloc: std.mem.Allocator, lead: *Member) !void {
-    var arena = std.heap.ArenaAllocator.init(alloc);
+/// The run's database when it is not the one every node starts with,
+/// and its tables, on the leader: the writers' rows with an index
+/// that moves with every write, a row of `beat` for each writer and
+/// one for the brancher, and the bank.
+fn createTables(cluster: *const Cluster, lead: *Member) !void {
+    var arena = std.heap.ArenaAllocator.init(cluster.alloc);
     defer arena.deinit();
     const arloc = arena.allocator();
-    var at = try Session.open(alloc, lead);
+    const db = cluster.shape.db;
+    if (!std.mem.eql(u8, db, sql.default_database)) {
+        var first = try openOnLeader(cluster, lead, sql.default_database);
+        defer first.close();
+        try first.exec(arloc, try std.fmt.allocPrint(
+            arloc,
+            "CREATE DATABASE {s}",
+            .{db},
+        ), "CREATE DATABASE");
+    }
+    var at = try openOnLeader(cluster, lead, db);
     defer at.close();
 
     try at.exec(
@@ -2053,12 +2667,25 @@ fn createTables(alloc: std.mem.Allocator, lead: *Member) !void {
         "CREATE TABLE beat (id int8 PRIMARY KEY, n int8)",
         "CREATE TABLE",
     );
-    for (0..num_writers) |writer| try at.exec(arloc, try std.fmt.allocPrint(
+    for (0..num_writers + 1) |id| try at.exec(arloc, try std.fmt.allocPrint(
         arloc,
         "INSERT INTO beat (id, n) VALUES ({d}, 0)",
-        .{writer},
+        .{id},
     ), "INSERT 0 1");
+    try createBank(&at, arloc);
+}
 
+// TODO: CREATE INDEX and DROP INDEX on a bank table while the tellers
+// run, each followed by the audit by index. Every index here is made
+// before any load, so a backfill and its merge of the rows written
+// during the build never meet a transfer.
+
+/// The tellers' tables, each with an index that moves with every
+/// transfer, and the accounts that open with money: each with
+/// `Shape.opening`, or account 0 with all of it. The memo gives a row
+/// bytes, so these tables flush and compact as the writers' does.
+fn createBank(at: *Session, arloc: std.mem.Allocator) !void {
+    const shape = at.cluster.shape;
     for (0..bank_tables) |tbl| {
         try at.exec(arloc, try std.fmt.allocPrint(
             arloc,
@@ -2072,19 +2699,73 @@ fn createTables(alloc: std.mem.Allocator, lead: *Member) !void {
             .{ tbl, tbl },
         ), "CREATE INDEX");
     }
-    try at.exec(arloc, try std.fmt.allocPrint(
+    const each = shape.opening orelse
+        return insertAccounts(at, arloc, 0, &.{0}, account0_opening);
+    for (0..bank_tables) |tbl| {
+        var ids: std.ArrayList(u32) = .empty;
+        var id: u32 = @intCast(tbl);
+        while (id < shape.accounts) : (id += bank_tables)
+            try ids.append(arloc, id);
+        var rest = ids.items;
+        while (rest.len > 0) {
+            const batch = rest[0..@min(rest.len, insert_rows)];
+            rest = rest[batch.len..];
+            try insertAccounts(at, arloc, tbl, batch, each);
+        }
+    }
+}
+
+/// The most accounts one INSERT opens.
+const insert_rows = 64;
+
+/// One INSERT of accounts `ids`, all in table `tbl`, each with `each`.
+fn insertAccounts(
+    at: *Session,
+    arloc: std.mem.Allocator,
+    tbl: usize,
+    ids: []const u32,
+    each: i64,
+) !void {
+    var text: std.ArrayList(u8) = .empty;
+    try text.print(
         arloc,
-        "INSERT INTO bank0 (id, balance, memo) VALUES (0, {d}, '{s}')",
-        .{ bank_total, try memoOf(arloc, 0, bank_total) },
-    ), "INSERT 0 1");
+        "INSERT INTO bank{d} (id, balance, memo) VALUES",
+        .{tbl},
+    );
+    for (ids, 0..) |id, nth| try text.print(arloc, "{s} ({d}, {d}, '{s}')", .{
+        if (nth == 0) "" else ",",
+        id,
+        each,
+        try memoOf(at.cluster, arloc, id, each),
+    });
+    const tag = try std.fmt.allocPrint(arloc, "INSERT 0 {d}", .{ids.len});
+    try at.exec(arloc, text.items, tag);
+}
+
+/// A session on the node that leads. Among several nodes that one
+/// listens: it was elected while it ran. A node that is alone leads
+/// from its start, before it has applied its log and listens.
+fn openOnLeader(
+    cluster: *const Cluster,
+    lead: *Member,
+    db: String,
+) !Session {
+    if (cluster.alone()) return openWhenUp(cluster, lead, db);
+    return Session.open(cluster, lead, db);
 }
 
 /// The first session a node takes once it listens: a node that just
-/// started refuses until it has applied what its log held.
-fn openWhenUp(alloc: std.mem.Allocator, member: *Member) !Session {
+/// started refuses until it has applied what its log held. That it
+/// has by then is the lone node's writers' to check: `Writer.settle`
+/// reads there before any write.
+fn openWhenUp(
+    cluster: *const Cluster,
+    member: *Member,
+    db: String,
+) !Session {
     var waited_ms: u64 = 0;
     while (waited_ms < converge_ms) : (waited_ms += poll_ms) {
-        return Session.open(alloc, member) catch |err| {
+        return Session.open(cluster, member, db) catch |err| {
             if (err != error.ConnectionRefused) return err;
             fiber.sleepMs(poll_ms);
             continue;
@@ -2126,6 +2807,11 @@ const Disturbance = enum {
     store_errors,
     /// The store, failing every op.
     store_outage,
+    /// A node's WAL and the store on disks that come and go, each
+    /// working, with errors or out for a time it draws.
+    falter,
+    /// The same, until the node loses power.
+    falter_cut,
     /// A node whose allocations fail, at the rate it draws.
     mem_errors,
     /// A node whose wall clock steps forward.
@@ -2136,50 +2822,443 @@ const Disturbance = enum {
     clocks_apart,
 };
 
-const Clients = struct {
+/// One database and the clients that work in it.
+const Site = struct {
+    cluster: *Cluster,
+    db: String,
+    /// `dropping` from when its DROP is sent: its clients may then be
+    /// told it is gone, and end there.
+    state: enum { live, dropping, dropped } = .live,
+    /// Compactions that wrote a table here, over every boot that
+    /// ended.
+    compactions: u64 = 0,
     writers: [num_writers]Writer,
     tellers: [num_tellers]Teller,
     observers: [num_observers]Observer,
 
-    fn init(self: *Clients, alloc: std.mem.Allocator, cluster: *Cluster) void {
-        for (&self.writers, 0..) |*writer, nth| writer.* = .{
-            .id = @intCast(nth),
+    const clients = num_writers + num_tellers + num_observers;
+
+    /// Site `nth` of the run, where it stays: its clients point at
+    /// it. They draw their seeds here, the writers first.
+    fn init(self: *Site, cluster: *Cluster, db: String, nth: usize) void {
+        self.* = .{
             .cluster = cluster,
-            .alloc = alloc,
+            .db = db,
+            .writers = undefined,
+            .tellers = undefined,
+            .observers = undefined,
+        };
+        for (&self.writers, 0..) |*writer, id| writer.* = .{
+            .id = @intCast(id),
+            .cluster = cluster,
+            .site = self,
+            .alloc = cluster.alloc,
+            .prng = .init(fiber.random().int(u64)),
+            .next_seq = nth * seqs_per_site + 1,
+        };
+        for (&self.tellers, 0..) |*teller, id| teller.* = .{
+            .id = @intCast(id),
+            .cluster = cluster,
+            .site = self,
+            .alloc = cluster.alloc,
             .prng = .init(fiber.random().int(u64)),
         };
-        for (&self.tellers, 0..) |*teller, nth| teller.* = .{
-            .id = @intCast(nth),
+        for (&self.observers, 0..) |*observer, id| observer.* = .{
+            .id = @intCast(id),
             .cluster = cluster,
-            .alloc = alloc,
-            .prng = .init(fiber.random().int(u64)),
-        };
-        for (&self.observers, 0..) |*observer, nth| observer.* = .{
-            .id = @intCast(nth),
-            .cluster = cluster,
-            .writers = &self.writers,
-            .alloc = alloc,
+            .site = self,
+            .alloc = cluster.alloc,
             .prng = .init(fiber.random().int(u64)),
         };
     }
 
-    fn deinit(self: *Clients) void {
+    fn deinit(self: *Site) void {
         for (&self.writers) |*writer| writer.deinit();
     }
 
-    fn firstFailure(self: *const Clients) !void {
+    /// Whether `err` is what a client gets for its database being
+    /// dropped, which it may only once the DROP was sent.
+    fn left(self: *const Site, err: anyerror) bool {
+        if (self.state == .live) return false;
+        return err == error.DatabaseGone or err == error.StartupRefused;
+    }
+
+    /// Its clients' fibers, until `stop`.
+    fn spawn(
+        self: *Site,
+        group: *fiber.Group(void),
+        stop: *const bool,
+    ) !void {
+        if (self.state == .dropped) return;
+
+        for (&self.writers) |*writer|
+            try group.spawn(.{}, Writer.run, .{ writer, stop });
+        for (&self.tellers) |*teller|
+            try group.spawn(.{}, Teller.run, .{ teller, stop });
+        for (&self.observers) |*observer|
+            try group.spawn(.{}, Observer.run, .{ observer, stop });
+    }
+
+    fn firstFailure(self: *const Site) !void {
         for (self.writers) |writer| if (writer.failed) |err| {
-            log.err("writer {d} failed", .{writer.id});
+            log.err("{s}: writer {d} failed", .{ self.db, writer.id });
             return err;
         };
         for (self.tellers) |teller| if (teller.failed) |err| {
-            log.err("teller {d} failed", .{teller.id});
+            log.err("{s}: teller {d} failed", .{ self.db, teller.id });
             return err;
         };
         for (self.observers) |observer| if (observer.failed) |err| {
-            log.err("observer {d} failed", .{observer.id});
+            log.err("{s}: observer {d} failed", .{ self.db, observer.id });
             return err;
         };
+    }
+
+    /// Once nothing disturbs the cluster: what each writer had in
+    /// flight is settled on the leader, and a branch's writers take
+    /// the rows they find.
+    fn recover(self: *Site) !void {
+        if (self.state == .dropped) return;
+
+        for (&self.writers) |*writer| try writer.recover();
+    }
+
+    /// Once the nodes agree: every node shows the acknowledged rows
+    /// and the same accounts.
+    fn expectOnEveryNode(self: *Site, alloc: std.mem.Allocator) !void {
+        if (self.state == .dropped) return;
+
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const arloc = arena.allocator();
+        var conflicts: [conflict_codes.len]u64 = @splat(0);
+        var accounts: ?Balances = null;
+        for (self.cluster.members.items) |*member| {
+            var at = try openWhenUp(self.cluster, member, self.db);
+            defer at.close();
+            for (&self.writers) |*writer| {
+                const found = try writer.readAll(&at, arloc);
+                try expectRows(writer.id, "node", writer.acked, found);
+            }
+            const found = try audit(&at, arloc, &conflicts);
+            const want = accounts orelse {
+                accounts = found;
+                continue;
+            };
+            if (sameBalances(want, found)) continue;
+            log.err("{s} on node {d}: accounts {any}, node 1 has {any}", .{
+                self.db, member.id, found, want,
+            });
+            return error.NodesDiffer;
+        }
+    }
+
+    /// Before `inst` goes: what it compacted here.
+    fn countCompactions(self: *Site, inst: *Instance) void {
+        const forest = inst.eng.forest;
+        const ns = forest.ground.manifest.lookupNamespace(self.db) orelse
+            return;
+        self.compactions += forest.compactionsIn(ns);
+    }
+
+    /// Compactions here over every boot, those still running included.
+    fn compacted(self: *const Site) u64 {
+        var count = self.compactions;
+        for (self.cluster.members.items) |*member| {
+            const inst = member.boot orelse continue;
+            const forest = inst.eng.forest;
+            const ns = forest.ground.manifest.lookupNamespace(self.db) orelse
+                continue;
+            count += forest.compactionsIn(ns);
+        }
+        return count;
+    }
+
+    /// Each bank table here has more than one tree on `inst`.
+    fn expectSplit(self: *const Site, inst: *Instance) !void {
+        const forest = inst.eng.forest;
+        const ns = forest.ground.manifest.lookupNamespace(self.db) orelse
+            return error.DatabaseGone;
+        for (0..bank_tables) |tbl| {
+            var name_buf: [16]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "bank{d}", .{tbl});
+            const table_id = forest.ground.manifest.lookupTable(ns, name) orelse
+                return error.BankTableGone;
+            const trees = forest.getTable(.{
+                .namespace = ns,
+                .table_id = table_id,
+            }) orelse return error.BankTableGone;
+            const held = trees.mu.hold(.shared, @src());
+            defer held.release();
+            const count = trees.list(held).len;
+            log.info("{s}: {s} has {d} trees", .{ self.db, name, count });
+            if (count < 2) return error.BankNeverSplit;
+        }
+    }
+};
+
+/// Makes the run's branches and drops its first database, each with
+/// one statement sent to the leader while the clients of every site
+/// run.
+const Brancher = struct {
+    cluster: *Cluster,
+    /// Never grows past its capacity: the clients hold pointers into it.
+    sites: *std.ArrayList(Site),
+    /// Branches asked for so far, and whether the drop was.
+    branches: usize = 0,
+    drop: bool = false,
+    /// How far into the round the statement is sent.
+    wait_ms: u64 = 0,
+    /// Sent and not acknowledged: its session ended under it. It
+    /// applied whole or not at all, which `resolve` finds out.
+    sent: ?Due = null,
+    /// The steps of each writer of the source when a branch was sent.
+    lo: [num_writers]u32 = @splat(0),
+    /// The node its next session tries first.
+    at: usize = 0,
+    failed: ?anyerror = null,
+
+    const Due = enum { branch, drop };
+    /// Its row of `beat`, after the writers'.
+    const beat_id = num_writers;
+
+    /// What there is to send. A branch before the drop, so a branch
+    /// always has a source, and the drop leaves a database to work in.
+    fn due(self: *const Brancher) ?Due {
+        const sites = self.sites.items;
+        if (sites.len - 1 < self.branches) return .branch;
+        if (!self.drop or sites.len == 1) return null;
+        return if (sites[0].state == .dropped) null else .drop;
+    }
+
+    /// Nothing to send and nothing in doubt.
+    fn idle(self: *const Brancher) bool {
+        return self.due() == null and self.sent == null;
+    }
+
+    /// Before round `round`, which does `what`: what the shape has
+    /// for it, and when in the least the round lasts that is sent.
+    fn plan(self: *Brancher, round: u32, what: Disturbance) void {
+        const shape = self.cluster.shape;
+        for (shape.branch_after) |after| {
+            if (after == round) self.branches += 1;
+        }
+        if (shape.drop_first_after == round) self.drop = true;
+        if (self.idle()) return;
+
+        // A node that is alone and loses power takes nothing after
+        // the round's quiet part: three times in four the statement
+        // is sent in it, else it waits for a later round.
+        const rand = fiber.random();
+        const cut_short = self.cluster.alone() and what == .crash;
+        const early = cut_short and rand.uintLessThan(u32, 4) != 0;
+        self.wait_ms = rand.uintLessThan(u64, if (early)
+            shape.quiet_ms
+        else
+            shape.quiet_ms + shape.disturbed_ms + shape.healed_ms);
+    }
+
+    /// The newest database: the one a branch is made of, and the one
+    /// this works in.
+    fn source(self: *const Brancher) *Site {
+        const sites = self.sites.items;
+        return &sites[sites.len - 1];
+    }
+
+    /// The brancher's fiber: one statement in the round, sent again
+    /// on the next node for as long as a session ends under it.
+    fn run(
+        self: *Brancher,
+        group: *fiber.Group(void),
+        stop: *const bool,
+    ) void {
+        self.sessions(group, stop) catch |err| {
+            self.failed = err;
+        };
+    }
+
+    fn sessions(
+        self: *Brancher,
+        group: *fiber.Group(void),
+        stop: *const bool,
+    ) !void {
+        fiber.sleepMs(self.wait_ms);
+        const members = self.cluster.members.items;
+        while (!stop.* and !self.idle()) {
+            self.at %= members.len;
+            self.session(&members[self.at], group, stop) catch |err| {
+                if (!self.cluster.sessionOver(err)) return err;
+                self.at = (self.at + 1) % members.len;
+                fiber.sleepMs(poll_ms);
+                continue;
+            };
+            return;
+        }
+    }
+
+    /// One session on `member`, which has to lead: what an earlier one
+    /// left in doubt is looked up, and what is due is sent.
+    fn session(
+        self: *Brancher,
+        member: *Member,
+        group: *fiber.Group(void),
+        stop: *const bool,
+    ) !void {
+        var arena = std.heap.ArenaAllocator.init(self.cluster.alloc);
+        defer arena.deinit();
+        const arloc = arena.allocator();
+        var at = try Session.open(self.cluster, member, self.source().db);
+        defer at.close();
+        try self.resolve(&at, arloc);
+        const what = self.due() orelse return;
+        if (stop.*) return;
+
+        const sites = self.sites.items;
+        const from = self.source();
+        const text = switch (what) {
+            .branch => try std.fmt.allocPrint(
+                arloc,
+                "CREATE DATABASE {s} TEMPLATE {s}",
+                .{ branch_names[sites.len - 1], from.db },
+            ),
+            .drop => try std.fmt.allocPrint(
+                arloc,
+                "DROP DATABASE {s}",
+                .{sites[0].db},
+            ),
+        };
+        for (&self.lo, &from.writers) |*lo, *writer| lo.* = writer.steps;
+        if (what == .drop) sites[0].state = .dropping;
+        self.sent = what;
+        _ = try at.ask(arloc, text);
+        self.sent = null;
+        log.info("{s}", .{text});
+        if (what == .drop) {
+            sites[0].state = .dropped;
+            return;
+        }
+        const site = try self.open(from);
+        // After `stop` the group is being waited for: the new site's
+        // clients start with the next round.
+        if (!stop.*) try site.spawn(group, stop);
+    }
+
+    /// Behind a write `at`'s node acknowledged: that node leads, and
+    /// has applied every entry committed before. What was sent and
+    /// never answered is there whole by now, or never will be, and is
+    /// then due again.
+    fn resolve(self: *Brancher, at: *Session, arloc: std.mem.Allocator) !void {
+        try at.exec(arloc, try std.fmt.allocPrint(
+            arloc,
+            "UPDATE beat SET n = n + 1 WHERE id = {d}",
+            .{beat_id},
+        ), "UPDATE 1");
+        const what = self.sent orelse return;
+        const sites = self.sites.items;
+        switch (what) {
+            .drop => {
+                const there = try self.exists(at.member, sites[0].db);
+                sites[0].state = if (there) .live else .dropped;
+            },
+            .branch => {
+                const name = branch_names[sites.len - 1];
+                if (try self.exists(at.member, name))
+                    _ = try self.open(self.source());
+            },
+        }
+        log.info("{t} in doubt: {s}", .{
+            what, if (self.due() == what) "not there" else "there",
+        });
+        self.sent = null;
+    }
+
+    /// Whether `member` opens a session in `db`.
+    fn exists(self: *Brancher, member: *Member, db: String) !bool {
+        var at = Session.open(self.cluster, member, db) catch |err| {
+            if (err == error.StartupRefused) return false;
+            return err;
+        };
+        at.close();
+        return true;
+    }
+
+    /// The site of the branch just made of `from`. Each of its
+    /// writers may start from any moment of the source's writer since
+    /// the statement was sent.
+    fn open(self: *Brancher, from: *const Site) !*Site {
+        const nth = self.sites.items.len;
+        const site = self.sites.addOneAssumeCapacity();
+        site.init(self.cluster, branch_names[nth - 1], nth);
+        for (&site.writers, &from.writers, self.lo) |*writer, *source_w, lo| {
+            writer.origin = .{
+                .source = source_w,
+                .lo = lo,
+                .hi = source_w.steps,
+                .in_flight = try self.cluster.alloc.dupe(
+                    Write,
+                    source_w.pending.items,
+                ),
+            };
+        }
+        return site;
+    }
+
+    /// Once nothing disturbs the cluster: what is in doubt is looked
+    /// up on the leader, before the sites recover.
+    fn settle(self: *Brancher) !void {
+        if (self.sent == null) return;
+
+        var arena = std.heap.ArenaAllocator.init(self.cluster.alloc);
+        defer arena.deinit();
+        const lead = try self.cluster.waitForLeader();
+        var at = try openOnLeader(self.cluster, lead, self.source().db);
+        defer at.close();
+        try self.resolve(&at, arena.allocator());
+    }
+};
+
+/// The run's databases with their clients, and what branches and
+/// drops them.
+const Clients = struct {
+    cluster: *Cluster,
+    /// All the room the run needs, taken once: a site never moves.
+    sites: std.ArrayList(Site),
+    brancher: Brancher,
+
+    fn init(
+        self: *Clients,
+        alloc: std.mem.Allocator,
+        cluster: *Cluster,
+    ) !void {
+        self.* = .{
+            .cluster = cluster,
+            .sites = .empty,
+            .brancher = .{ .cluster = cluster, .sites = &self.sites },
+        };
+        const branches = cluster.shape.branch_after.len;
+        std.debug.assert(branches <= branch_names.len);
+        try self.sites.ensureTotalCapacity(alloc, 1 + branches);
+        self.sites.addOneAssumeCapacity().init(cluster, cluster.shape.db, 0);
+        cluster.clients = self;
+    }
+
+    fn deinit(self: *Clients) void {
+        self.cluster.clients = null;
+        for (self.sites.items) |*site| site.deinit();
+        self.sites.deinit(self.cluster.alloc);
+    }
+
+    fn firstFailure(self: *const Clients) !void {
+        for (self.sites.items) |*site| try site.firstFailure();
+        if (self.brancher.failed) |err| {
+            log.err("the brancher failed", .{});
+            return err;
+        }
+    }
+
+    /// Before `inst` goes: what it compacted in each database.
+    fn countCompactions(self: *Clients, inst: *Instance) void {
+        for (self.sites.items) |*site| site.countCompactions(inst);
     }
 };
 
@@ -2194,9 +3273,11 @@ fn runRound(
     victim: *Member,
 ) !void {
     var stop = false;
+    // Room for the watcher, the brancher and every site the run may
+    // have, one made in this round included.
     var group = try fiber.Group(void).initCapacity(
         alloc,
-        num_writers + num_tellers + num_observers + 1,
+        clients.sites.capacity * Site.clients + 2,
     );
     defer group.deinit();
     defer cluster.settle();
@@ -2208,12 +3289,12 @@ fn runRound(
     defer cluster.mendMem();
 
     try group.spawn(.{}, Cluster.watch, .{ cluster, &stop });
-    for (&clients.writers) |*writer|
-        try group.spawn(.{}, Writer.run, .{ writer, &stop });
-    for (&clients.tellers) |*teller|
-        try group.spawn(.{}, Teller.run, .{ teller, &stop });
-    for (&clients.observers) |*observer|
-        try group.spawn(.{}, Observer.run, .{ observer, &stop });
+    for (clients.sites.items) |*site| try site.spawn(&group, &stop);
+    if (!clients.brancher.idle()) try group.spawn(
+        .{},
+        Brancher.run,
+        .{ &clients.brancher, &group, &stop },
+    );
 
     const rand = fiber.random();
     fiber.sleepMs(shape.quiet_ms + rand.uintLessThan(u64, shape.quiet_ms));
@@ -2230,6 +3311,7 @@ fn runRound(
         .wal_shut => try cluster.breakWal(victim, .{ .shutdown = 1000 }),
         .store_errors => try cluster.breakStore(drawFaults()),
         .store_outage => try cluster.breakStore(dead_disk),
+        .falter, .falter_cut => {},
         .mem_errors => cluster.breakMem(victim),
         .clock_forward => try cluster.stepClock(victim, drawStep()),
         .clock_back => try cluster.stepClock(victim, -drawStep()),
@@ -2238,6 +3320,14 @@ fn runRound(
     const disturbed_ms = shape.disturbed_ms +
         rand.uintLessThan(u64, shape.disturbed_ms);
     switch (what) {
+        .falter => try cluster.falter(victim, disturbed_ms),
+        .falter_cut => {
+            try cluster.falter(victim, disturbed_ms);
+            // The cut node runs on for longer than the others ride
+            // out an outage of the store they share.
+            if (!cluster.own_store) try cluster.mendStore();
+            try cluster.crash(victim);
+        },
         .crash_restart => {
             const down_ms = rand.uintLessThan(u64, disturbed_ms);
             fiber.sleepMs(down_ms);
@@ -2264,6 +3354,8 @@ fn runRound(
         .wal_shut,
         .store_errors,
         .store_outage,
+        .falter,
+        .falter_cut,
         => try cluster.mendDisks(),
         .mem_errors => cluster.mendMem(),
         // One time in two the clocks stay off for the rounds after.
@@ -2272,6 +3364,53 @@ fn runRound(
         },
     }
     fiber.sleepMs(shape.healed_ms + rand.uintLessThan(u64, shape.healed_ms));
+}
+
+/// The leader's WAL stops taking writes. The statement in flight is
+/// not acknowledged by a log that never had it, the node stops by
+/// itself within twice its log's retry bound, and with the disk
+/// working again every node has every acknowledged row.
+fn leaderLosesItsLog(
+    alloc: std.mem.Allocator,
+    cluster: *Cluster,
+    clients: *Clients,
+) !void {
+    const lead = try cluster.waitForLeader();
+    const site = clients.brancher.source();
+    var at = try openOnLeader(cluster, lead, site.db);
+    defer at.close();
+    const bound_ms = 2 * wal_opts.write_retry_ms;
+    const gave_up = cluster.gave_up;
+    try cluster.breakWal(lead, .{ .write = 1000 });
+    const started = utils.coarseMs();
+    try site.writers[0].writeWithoutLog(&at);
+    // The node is asked itself: `supervise` sees it only at its next
+    // look. Among several nodes the others may have answered the
+    // write before this one's log gives up.
+    while (true) : (fiber.sleepMs(1)) {
+        const waited_ms = utils.coarseMs() - started;
+        if (waited_ms >= bound_ms) {
+            log.err("node {d}: {d} ms on a log that takes no write", .{
+                lead.id, waited_ms,
+            });
+            return error.NodeNeverGaveUp;
+        }
+        // Started again already: `supervise` found it had given up.
+        if (lead.boots != at.boots) break;
+        const node = lead.node() orelse break;
+        if (node.shutdown.hasFailed()) break;
+    }
+    // `supervise` counts it while the disk that is its cause is still
+    // as it was.
+    var waited_ms: u64 = 0;
+    while (cluster.gave_up == gave_up) : (waited_ms += poll_ms) {
+        if (waited_ms > converge_ms) return error.NodeNeverGaveUp;
+
+        fiber.sleepMs(poll_ms);
+    }
+    try cluster.mendDisks();
+    cluster.settle();
+    try check(alloc, cluster, clients);
 }
 
 fn checkedRound(
@@ -2288,9 +3427,9 @@ fn checkedRound(
     try check(alloc, cluster, clients);
 }
 
-/// After a round: every node is up and they agree, what the writers
-/// had in flight is settled, and every node shows the acknowledged
-/// rows and the same accounts.
+/// After a round: every node is up and they agree, what the brancher
+/// and the writers had in flight is settled, and every node shows the
+/// acknowledged rows and the same accounts, in every database.
 fn check(
     alloc: std.mem.Allocator,
     cluster: *Cluster,
@@ -2299,37 +3438,122 @@ fn check(
     for (cluster.members.items) |*member| {
         if (member.down) try cluster.restart(member);
     }
-    for (&clients.writers) |*writer| try writer.recover();
+    try clients.brancher.settle();
+    for (clients.sites.items) |*site| try site.recover();
     try cluster.converge();
-
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const arloc = arena.allocator();
-    var conflicts: [conflict_codes.len]u64 = @splat(0);
-    var accounts: ?Balances = null;
-    for (cluster.members.items) |*member| {
-        var at = try openWhenUp(alloc, member);
-        defer at.close();
-        for (&clients.writers) |*writer| {
-            const found = try writer.readAll(&at, arloc);
-            try expectRows(writer.id, "node", writer.acked, found);
-        }
-        const found = try audit(&at, arloc, &conflicts);
-        const want = accounts orelse {
-            accounts = found;
-            continue;
-        };
-        if (std.meta.eql(want, found)) continue;
-        log.err("node {d}: accounts {any}, node 1 has {any}", .{
-            member.id, found, want,
-        });
-        return error.NodesDiffer;
-    }
+    for (clients.sites.items) |*site| try site.expectOnEveryNode(alloc);
     try cluster.look();
 }
 
 test "sim: cluster keeps acknowledged statements across failovers" {
     try onCluster(.{}, disturb);
+}
+
+/// `shape` on one node: a power cut takes its store with its log, no
+/// other node has what it lost, and a partition means nothing. No
+/// round waits for an election, so each is shorter, and no entry is
+/// sent to another node, so rows that are left at the shape's sizes
+/// are larger.
+fn oneNode(shape: Shape) Shape {
+    const cluster: Shape = .{};
+    var one = shape;
+    one.nodes = 1;
+    one.partitions = false;
+    one.quiet_ms = 300;
+    one.disturbed_ms = 1500;
+    one.healed_ms = 500;
+    if (one.body_max == cluster.body_max) one.body_max = 450;
+    if (one.memo_max == cluster.memo_max) one.memo_max = 200;
+    return one;
+}
+
+test "sim: sql keeps acknowledged statements across crashes" {
+    try onCluster(oneNode(.{}), disturb);
+}
+
+// Minutes per seed, so opt-in (`--bigtest`): bodies larger than a
+// block, enough of them to outgrow a table, a WAL that rotates many
+// times, and disks that come and go.
+test "BIG: sim: sql keeps acknowledged statements across many crashes" {
+    try onCluster(oneNode(.{
+        .rounds = 40,
+        .body_max = 6000,
+        .faltering_disks = true,
+    }), disturb);
+}
+
+// Opt-in: the node's disks come and go under it in five rounds of
+// six, and three of those five end in a power cut.
+test "BIG: sim: sql rides through disk errors" {
+    try onCluster(oneNode(.{
+        .crashes = false,
+        .faltering_disks = true,
+    }), disturb);
+}
+
+// A branch is made under load, takes the same load itself, and the
+// database it came from is dropped under it.
+test "sim: sql branches a database under load" {
+    try onCluster(oneNode(.{
+        .db = "src",
+        .branch_after = &.{1},
+        .drop_first_after = 3,
+    }), disturb);
+}
+
+// Opt-in: a branch and a branch of it, larger bodies so every site
+// compacts, and disks that come and go.
+test "BIG: sim: sql branches a database under disk errors" {
+    try onCluster(oneNode(.{
+        .rounds = 10,
+        .body_max = 6000,
+        .faltering_disks = true,
+        .db = "src",
+        .branch_after = &.{ 1, 4 },
+        .drop_first_after = 7,
+        .compacts = true,
+    }), disturb);
+}
+
+// Opt-in, hours a seed: the test above over 80 rounds, so one run
+// passes over a hundred snapshots, restores and orphan scans, with
+// the branches and the drop in it.
+test "BIG: sim: sql runs long with branches under disk errors" {
+    try onCluster(oneNode(.{
+        .rounds = 80,
+        .body_max = 6000,
+        .faltering_disks = true,
+        .db = "src",
+        .branch_after = &.{ 1, 40 },
+        .drop_first_after = 60,
+        .compacts = true,
+    }), disturb);
+}
+
+// Opt-in: bank tables that split while transfers run, so a transfer's
+// two rows are in two trees of one table as often as in two tables.
+// The live rows of a table alone pass the split size.
+test "BIG: sim: sql splits the bank tables under transfers" {
+    try onCluster(oneNode(.{
+        .rounds = 10,
+        .accounts = 2048,
+        .opening = 50,
+        .memo_max = 3000,
+        .faltering_disks = true,
+        .splits = true,
+    }), disturb);
+}
+
+// A branch and a drop on three nodes: the leader the statement was
+// sent to may be gone before it answers, and each node applies the
+// branch and the drop behind what it had applied.
+test "sim: cluster branches a database under failovers" {
+    try onCluster(.{
+        .rounds = 6,
+        .db = "src",
+        .branch_after = &.{1},
+        .drop_first_after = 4,
+    }, disturb);
 }
 
 // Minutes per seed, so opt-in (`--bigtest`).
@@ -2343,6 +3567,18 @@ test "sim: cluster rides out a bad network" {
 
 test "sim: cluster rides out bad disks" {
     try onCluster(.{ .partitions = false, .bad_disks = true }, disturb);
+}
+
+// A node's log and the store all three share come and go, and three
+// times in five that node then loses power, which `crashes` does not
+// turn off. No node gives up on its log before that: no outage lasts
+// as long as the log retries.
+test "sim: cluster rides out disks that come and go" {
+    try onCluster(.{
+        .partitions = false,
+        .crashes = false,
+        .faltering_disks = true,
+    }, disturb);
 }
 
 test "sim: cluster rides out allocations that fail" {
@@ -2441,7 +3677,7 @@ fn cutOffLeaderStops(
     try cluster.converge();
 
     const first = try cluster.waitForLeader();
-    var at = try openWhenUp(alloc, first);
+    var at = try openWhenUp(cluster, first, cluster.shape.db);
     defer at.close();
     try cluster.isolate(first);
     var waited_ms: u64 = 0;
@@ -2465,7 +3701,7 @@ fn cutOffLeaderStops(
     cluster.rejoin(first);
     try cluster.converge();
     for (cluster.members.items) |*member|
-        try expectLate(alloc, member, &.{ .{ 1, 10 }, .{ 2, 20 } });
+        try expectLate(cluster, member, &.{ .{ 1, 10 }, .{ 2, 20 } });
 }
 
 /// A node joins a cluster whose log no longer starts at its first
@@ -2477,11 +3713,11 @@ fn joinsLate(
     cluster: *Cluster,
     shape: Shape,
 ) !void {
-    try createTables(alloc, try cluster.waitForLeader());
+    try createTables(cluster, try cluster.waitForLeader());
     try cluster.converge();
 
     var clients: Clients = undefined;
-    clients.init(alloc, cluster);
+    try clients.init(alloc, cluster);
     defer clients.deinit();
 
     var rounds: u32 = 0;
@@ -2520,11 +3756,11 @@ fn lonelyFollowerWaits(
     cluster: *Cluster,
     shape: Shape,
 ) !void {
-    try createTables(alloc, try cluster.waitForLeader());
+    try createTables(cluster, try cluster.waitForLeader());
     try cluster.converge();
 
     var clients: Clients = undefined;
-    clients.init(alloc, cluster);
+    try clients.init(alloc, cluster);
     defer clients.deinit();
 
     const lead = try cluster.waitForLeader();
@@ -2573,11 +3809,11 @@ fn startsWithoutRemoval(
     cluster: *Cluster,
     shape: Shape,
 ) !void {
-    try createTables(alloc, try cluster.waitForLeader());
+    try createTables(cluster, try cluster.waitForLeader());
     try cluster.converge();
 
     var clients: Clients = undefined;
-    clients.init(alloc, cluster);
+    try clients.init(alloc, cluster);
     defer clients.deinit();
 
     const first = try cluster.waitForLeader();
@@ -2654,11 +3890,11 @@ fn countsDueVotes(
     cluster: *Cluster,
     shape: Shape,
 ) !void {
-    try createTables(alloc, try cluster.waitForLeader());
+    try createTables(cluster, try cluster.waitForLeader());
     try cluster.converge();
 
     var clients: Clients = undefined;
-    clients.init(alloc, cluster);
+    try clients.init(alloc, cluster);
     defer clients.deinit();
 
     const first = try cluster.waitForLeader();
@@ -2742,11 +3978,11 @@ fn votesUnheardOf(
     cluster: *Cluster,
     shape: Shape,
 ) !void {
-    try createTables(alloc, try cluster.waitForLeader());
+    try createTables(cluster, try cluster.waitForLeader());
     try cluster.converge();
 
     var clients: Clients = undefined;
-    clients.init(alloc, cluster);
+    try clients.init(alloc, cluster);
     defer clients.deinit();
 
     // The members moved when the learner was added.
@@ -2803,11 +4039,11 @@ fn staleTermVotes(
     cluster: *Cluster,
     shape: Shape,
 ) !void {
-    try createTables(alloc, try cluster.waitForLeader());
+    try createTables(cluster, try cluster.waitForLeader());
     try cluster.converge();
 
     var clients: Clients = undefined;
-    clients.init(alloc, cluster);
+    try clients.init(alloc, cluster);
     defer clients.deinit();
 
     const first = try cluster.waitForLeader();
@@ -2847,11 +4083,11 @@ fn keepsIdRemoved(
     cluster: *Cluster,
     shape: Shape,
 ) !void {
-    try createTables(alloc, try cluster.waitForLeader());
+    try createTables(cluster, try cluster.waitForLeader());
     try cluster.converge();
 
     var clients: Clients = undefined;
-    clients.init(alloc, cluster);
+    try clients.init(alloc, cluster);
     defer clients.deinit();
     try checkedRound(
         alloc,
@@ -2901,7 +4137,7 @@ fn joinsPastSilence(
     cluster: *Cluster,
     shape: Shape,
 ) !void {
-    try createTables(alloc, try cluster.waitForLeader());
+    try createTables(cluster, try cluster.waitForLeader());
     try cluster.converge();
 
     // A listener nobody accepts on: the connect succeeds.
@@ -2926,7 +4162,7 @@ fn joinsPastSilence(
     try cluster.promote(joiner);
     try cluster.converge();
     var clients: Clients = undefined;
-    clients.init(alloc, cluster);
+    try clients.init(alloc, cluster);
     defer clients.deinit();
     try checkedRound(
         alloc,
@@ -2949,11 +4185,11 @@ fn staysAfterLostRemoval(
     cluster: *Cluster,
     shape: Shape,
 ) !void {
-    try createTables(alloc, try cluster.waitForLeader());
+    try createTables(cluster, try cluster.waitForLeader());
     try cluster.converge();
 
     var clients: Clients = undefined;
-    clients.init(alloc, cluster);
+    try clients.init(alloc, cluster);
     defer clients.deinit();
 
     const first = try cluster.waitForLeader();
@@ -3017,11 +4253,11 @@ fn removesNodes(
     cluster: *Cluster,
     shape: Shape,
 ) !void {
-    try createTables(alloc, try cluster.waitForLeader());
+    try createTables(cluster, try cluster.waitForLeader());
     try cluster.converge();
 
     var clients: Clients = undefined;
-    clients.init(alloc, cluster);
+    try clients.init(alloc, cluster);
     defer clients.deinit();
     try checkedRound(
         alloc,
@@ -3100,7 +4336,7 @@ fn execOnLeader(
     var waited_ms: u64 = 0;
     while (waited_ms < converge_ms) : (waited_ms += poll_ms) {
         const lead = try cluster.waitForLeader();
-        var at = try openWhenUp(alloc, lead);
+        var at = try openWhenUp(cluster, lead, cluster.shape.db);
         defer at.close();
         at.exec(arena.allocator(), text, tag) catch |err| {
             if (err != error.LeaderMoved) return err;
@@ -3115,14 +4351,14 @@ fn execOnLeader(
 /// The rows of `late` on `member` as (id, n), read by key and through
 /// the index on `n`.
 fn expectLate(
-    alloc: std.mem.Allocator,
+    cluster: *const Cluster,
     member: *Member,
     want: []const [2]u64,
 ) !void {
-    var arena = std.heap.ArenaAllocator.init(alloc);
+    var arena = std.heap.ArenaAllocator.init(cluster.alloc);
     defer arena.deinit();
     const arloc = arena.allocator();
-    var at = try openWhenUp(alloc, member);
+    var at = try openWhenUp(cluster, member, cluster.shape.db);
     defer at.close();
     const reads = [_]String{
         "SELECT id, n FROM late",
@@ -3166,7 +4402,7 @@ fn indexOutlivesItsLeader(
         "INSERT 0 1",
     );
     try cluster.converge();
-    for (members) |*member| try expectLate(alloc, member, &.{.{ 1, 10 }});
+    for (members) |*member| try expectLate(cluster, member, &.{.{ 1, 10 }});
 
     const first = try cluster.waitForLeader();
     try execOnLeader(
@@ -3176,7 +4412,7 @@ fn indexOutlivesItsLeader(
         "CREATE INDEX",
     );
     try cluster.converge();
-    for (members) |*member| try expectLate(alloc, member, &.{.{ 1, 10 }});
+    for (members) |*member| try expectLate(cluster, member, &.{.{ 1, 10 }});
 
     try cluster.crash(first);
     try execOnLeader(
@@ -3194,7 +4430,7 @@ fn indexOutlivesItsLeader(
     try cluster.restart(first);
     try cluster.converge();
     for (members) |*member|
-        try expectLate(alloc, member, &.{ .{ 1, 11 }, .{ 2, 20 } });
+        try expectLate(cluster, member, &.{ .{ 1, 11 }, .{ 2, 20 } });
 }
 
 /// A cluster of `shape.nodes` that agrees, handed to `body`, and
@@ -3233,8 +4469,9 @@ fn onCluster(
         .net = net,
         .clock = clock,
         .store_dir = store_dir,
+        .own_store = shape.nodes == 1,
         .dir = tmp.path,
-        .tick_ms = shape.tick_ms,
+        .shape = shape,
     };
     defer cluster.deinit();
     // A member's address is held across an add.
@@ -3278,11 +4515,11 @@ fn disturb(
     const members = cluster.members.items;
     // The clients take any node from their first statement on, and
     // every node has to know the tables and the bank's money by then.
-    try createTables(alloc, try cluster.waitForLeader());
+    try createTables(cluster, try cluster.waitForLeader());
     try cluster.converge();
 
     var clients: Clients = undefined;
-    clients.init(alloc, cluster);
+    try clients.init(alloc, cluster);
     defer clients.deinit();
 
     var kinds: std.ArrayList(Disturbance) = .empty;
@@ -3298,6 +4535,9 @@ fn disturb(
     if (shape.bad_disks) try kinds.appendSlice(alloc, &.{
         .wal_errors,   .wal_outage,   .wal_shut,
         .store_errors, .store_outage,
+    });
+    if (shape.faltering_disks) try kinds.appendSlice(alloc, &.{
+        .falter, .falter, .falter_cut, .falter_cut, .falter_cut,
     });
     if (shape.bad_memory)
         try kinds.appendSlice(alloc, &.{ .mem_errors, .mem_errors });
@@ -3322,19 +4562,50 @@ fn disturb(
             victim.id,
             if (victim == lead) ", the leader" else "",
         });
+        clients.brancher.plan(@intCast(round), what);
         try checkedRound(alloc, cluster, &clients, shape, what, victim);
+    }
+
+    // A branch or a drop that every session ended under is sent in a
+    // round of the clients alone, where nothing ends one.
+    var quiet_rounds: u32 = 0;
+    while (!clients.brancher.idle()) : (quiet_rounds += 1) {
+        if (quiet_rounds == 3) return error.NeverBranched;
+
+        const lead = try cluster.waitForLeader();
+        log.info("a round more, for the brancher", .{});
+        clients.brancher.plan(shape.rounds + quiet_rounds, .none);
+        try checkedRound(alloc, cluster, &clients, shape, .none, lead);
+    }
+
+    // A clean stop loses nothing either.
+    try cluster.restartAll();
+    try check(alloc, cluster, &clients);
+    try leaderLosesItsLog(alloc, cluster, &clients);
+
+    const sites = clients.sites.items;
+    for (sites) |*site| {
+        const compactions = site.compacted();
+        log.info("{s}: {t}, {d} compactions", .{
+            site.db, site.state, compactions,
+        });
+        if (site.state != .live) continue;
+
+        if (shape.compacts) try testing.expect(compactions > 0);
+        if (!shape.splits) continue;
+        for (members) |*member| try site.expectSplit(member.boot.?);
     }
 
     var ops: u64 = 0;
     var kept: u32 = 0;
     var lost: u64 = 0;
-    for (clients.writers) |writer| {
+    // No writer of the first database was shut out for the whole run.
+    for (sites[0].writers) |writer| try testing.expect(writer.steps > 0);
+    for (sites) |site| for (site.writers) |writer| {
         ops += writer.ops;
         kept += writer.kept_in_flight;
         lost += writer.lost;
-        // No writer was shut out for the whole run.
-        try testing.expect(writer.steps > 0);
-    }
+    };
     log.info("{d} statements and blocks over {d} rounds and {d} leaders," ++
         " {d} sessions ended under a writer, {d} of them with a" ++
         " statement in flight that was kept; {d} snapshots sent to a" ++
@@ -3348,18 +4619,20 @@ fn disturb(
     var transfers: u64 = 0;
     var short: u64 = 0;
     var conflicts: [conflict_codes.len]u64 = @splat(0);
-    for (clients.tellers) |teller| {
-        transfers += teller.transfers;
-        short += teller.short;
-        for (&conflicts, teller.conflicts) |*sum, count| sum.* += count;
-    }
     var reads: u64 = 0;
     var behind: u64 = 0;
     var audits: u64 = 0;
-    for (clients.observers) |observer| {
-        reads += observer.reads;
-        behind += observer.behind;
-        audits += observer.audits;
+    for (sites) |site| {
+        for (site.tellers) |teller| {
+            transfers += teller.transfers;
+            short += teller.short;
+            for (&conflicts, teller.conflicts) |*sum, count| sum.* += count;
+        }
+        for (site.observers) |observer| {
+            reads += observer.reads;
+            behind += observer.behind;
+            audits += observer.audits;
+        }
     }
     log.info("bank: {d} transfers, {d} more from an empty account, ended" ++
         " by another transaction: {d} with 40001, {d} with 40P01, {d}" ++

@@ -1,7 +1,7 @@
 # The simulation on seeds nobody has run, nightly and by hand
-# (scripts/sim_soak.sh): the SQL harness of sql/sim_test.zig, a whole
-# node on a simulated disk and network with power cuts and disk
-# errors, one process per seed on every core for some hours, in a
+# (scripts/sim_soak.sh): the SQL harness of sql/cluster_sim_test.zig,
+# a whole node on a simulated disk and network with power cuts and
+# disk errors, one process per seed on every core for some hours, in a
 # ReleaseSafe build. ci.yml runs the same tests on ten fixed seeds per
 # push; this is where a new failure is found.
 #
@@ -39,19 +39,20 @@ jobs:
         variant: [errors, many-crashes, branches, long]
         shard: [0, 1]
         include:
-          # Four crashes, with disk errors while the writers run.
+          # Five rounds: in five of six the disks come and go under
+          # the writers, and three of those five end in a power cut.
           - variant: errors
             filter: 'BIG: sim: sql rides'
             hours: 4
             limit_s: 3600
-          # Forty crashes and larger rows, with disk errors. One seed
+          # Forty rounds and larger rows, with disk errors. One seed
           # takes half an hour on a fast machine, so each gets two
           # hours and the job an hour less of them.
           - variant: many-crashes
             filter: 'BIG: sim: sql keeps'
             hours: 3
             limit_s: 7200
-          # Ten crashes and larger rows, with disk errors: a database
+          # Ten rounds and larger rows, with disk errors: a database
           # is branched, the branch is branched, and the first one is
           # dropped, each under the same load. A seed takes up to as
           # long as one of many-crashes, so the same hours and limit.
@@ -59,7 +60,7 @@ jobs:
             filter: 'BIG: sim: sql branches'
             hours: 3
             limit_s: 7200
-          # The branches test over 80 crashes: a seed takes up to two
+          # The branches test over 80 rounds: a seed takes up to two
           # hours here, so seeds start in the first hour and each gets
           # four.
           - variant: long
