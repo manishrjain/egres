@@ -643,10 +643,9 @@ pub const KeyRange = struct {
     /// lock); duping into an allocator the caller controls keeps the
     /// range usable after that storage is released.
     pub fn dupe(self: KeyRange, allocator: std.mem.Allocator) !KeyRange {
-        return .{
-            .left = try self.left.dupe(allocator),
-            .right = try self.right.dupe(allocator),
-        };
+        const left = try self.left.dupe(allocator);
+        errdefer left.free(allocator);
+        return .{ .left = left, .right = try self.right.dupe(allocator) };
     }
 
     pub fn overlapsWith(self: KeyRange, other: KeyRange) bool {

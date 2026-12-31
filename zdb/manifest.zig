@@ -766,11 +766,15 @@ pub const Manifest = struct {
             // A re-apply during WAL replay over snapshot-restored state is a
             // no-op: putting over the existing record would leak its keys.
             if (self.trees.contains(key)) return;
+            const left = try Key.initAlloc(self.allocator, tc.left_key);
+            errdefer left.free(self.allocator);
+            const right = try Key.initAlloc(self.allocator, tc.right_key);
+            errdefer right.free(self.allocator);
             try self.trees.put(key, .{
                 .namespace_id = tc.namespace_id,
                 .levels = std.ArrayList(LevelState).empty,
-                .left = try Key.initAlloc(self.allocator, tc.left_key),
-                .right = try Key.initAlloc(self.allocator, tc.right_key),
+                .left = left,
+                .right = right,
                 .kind = tc.kind,
             });
         } else if (tc.op == .delete) {
@@ -791,11 +795,16 @@ pub const Manifest = struct {
         } else if (tc.op == .update) {
             const tree = self.trees.getPtr(key) orelse
                 return ManifestError.TreeNotFound;
+            // The new keys first: refused, the tree keeps the old ones,
+            // which `freeTree` frees once.
+            const left = try Key.initAlloc(self.allocator, tc.left_key);
+            errdefer left.free(self.allocator);
+            const right = try Key.initAlloc(self.allocator, tc.right_key);
+
             tree.left.free(self.allocator);
             tree.right.free(self.allocator);
-
-            tree.left = try Key.initAlloc(self.allocator, tc.left_key);
-            tree.right = try Key.initAlloc(self.allocator, tc.right_key);
+            tree.left = left;
+            tree.right = right;
         }
     }
 

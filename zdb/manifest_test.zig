@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 const std = @import("std");
+const utils = @import("utils");
+const String = utils.String;
 const fiber = @import("zfiber");
 const zdb = @import("zdb");
 const vfs = zdb.vfs;
@@ -154,6 +156,39 @@ test "manifest tree key range update" {
         try std.testing.expectEqualStrings("aaa", tree.left.primary);
         try std.testing.expectEqualStrings("zzz", tree.right.primary);
     }
+}
+
+// A tree with both bounds, as one between two splits is: each of its
+// keys, and the map's room for it, is an allocation that can fail, at
+// its create and again when a split gives it new bounds.
+test "manifest: a tree change that fails for memory loses no key" {
+    const alloc = std.testing.allocator;
+    const Key = zdb.kv.Key;
+    const left_raw = try (Key{ .primary = "aaa" }).marshal(alloc);
+    defer alloc.free(left_raw);
+    const right_raw = try (Key{ .primary = "mmm" }).marshal(alloc);
+    defer alloc.free(right_raw);
+
+    try std.testing.checkAllAllocationFailures(alloc, createBounded, .{
+        left_raw, right_raw,
+    });
+}
+
+fn createBounded(
+    alloc: std.mem.Allocator,
+    left_raw: String,
+    right_raw: String,
+) !void {
+    var manifest = _manifest.Manifest.init(alloc);
+    defer manifest.deinit();
+    try manifest.commit(1, &.{}, &.{
+        createTreeChange(1, 0, left_raw, right_raw, .posting_index),
+    });
+    try manifest.commit(
+        2,
+        &.{},
+        &.{updateTreeChange(1, 0, left_raw, right_raw)},
+    );
 }
 
 // -------------------------------------------------------------------------

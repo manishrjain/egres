@@ -1174,31 +1174,31 @@ pub const Node = struct {
     }
 
     pub fn confState(self: *Node) !_diskwal.ConfState {
-        const gone = try self.removedIds();
-        errdefer self.allocator.free(gone);
+        // Frees the addresses copied so far too, when a later one
+        // has no memory.
+        var conf: _diskwal.ConfState = .{};
+        errdefer conf.deinit(self.allocator);
+        conf.removed = try self.removedIds();
         const total = self.peers.count() + 1; // +1 for self
-        var cs_peers = try self.allocator.alloc(_diskwal.ConfStatePeer, total);
-        errdefer self.allocator.free(cs_peers);
-        @memset(cs_peers, .{});
+        conf.peers = try self.allocator.alloc(_diskwal.ConfStatePeer, total);
+        @memset(conf.peers, .{});
 
         // Add self, with the address the others dial: a node that
         // restores this state has no other record of it.
-        cs_peers[0] = .{
+        conf.peers[0] = .{
             .id = self.id,
             .addr = try self.allocator.dupe(u8, self.config.listen_addr),
             .role = if (self.standing.state != .learner) .voter else .learner,
         };
 
-        var i: usize = 1;
-        for (self.peers.values()) |peer| {
-            cs_peers[i] = .{
+        for (self.peers.values(), conf.peers[1..]) |peer, *out| {
+            out.* = .{
                 .id = peer.id,
                 .addr = try self.allocator.dupe(u8, peer.addr),
                 .role = peer.role,
             };
-            i += 1;
         }
-        return .{ .peers = cs_peers, .removed = gone };
+        return conf;
     }
 
     /// Parks until the shutdown signal fires — `shutdown.startShutdown()`
