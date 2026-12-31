@@ -46,10 +46,14 @@ const String = utils.String;
 /// deadline machinery in `deadlines.zig` operates on these by pointer.
 pub const Timeout = struct {
     /// Invoked (on the owner worker) when the deadline fires before it is
-    /// cancelled. For a fiber's own timeout this bumps `Timeout._timed_out` and
-    /// wakes the fiber; `ctx` is the `*Fiber`.
+    /// cancelled, with `ctx` the `*Fiber`. It sets `_fired`, and wakes
+    /// the fiber (a sleep, a timed wait) or ends the socket its op is
+    /// parked on, whose completion then wakes it (`net.IdleLimit`).
     on_fire: *const fn (ctx: *anyopaque) void,
     on_fire_ctx: *anyopaque,
+    /// What else `on_fire` acts on, read through the fiber `ctx` is: a
+    /// socket op's limit keeps its socket here (`net.IdleLimit`).
+    arg: usize = 0,
     /// Set to true if timer actually fired.
     _fired: std.atomic.Value(bool) = .init(false),
     /// Absolute monotonic-ms deadline. Filled by `register`.
@@ -402,9 +406,10 @@ pub const Fiber = struct {
     host: u32 = 0,
 
     /// This fiber's OWN deadline timeout (see `Timeout`). Reused across every
-    /// timed op — `sleepMs`, watermark timed waits, and future timed I/O. Lives
-    /// here (in the leaked Fiber) instead of on the op's stack so a late fire
-    /// can't dangle. `on_fire`/`on_fire_ctx` are armed by `deadlines.armSelf`.
+    /// timed op: `sleepMs`, watermark timed waits, a socket op with an idle
+    /// limit. Lives here (in the leaked Fiber) instead of on the op's stack
+    /// so a late fire can't dangle. `on_fire`/`on_fire_ctx` are armed by
+    /// `deadlines.armSelf` and by `net.IdleLimit.arm`.
     timeout: Timeout,
 
     /// Queue-membership invariant: 0 = in no ready/global/remote queue,

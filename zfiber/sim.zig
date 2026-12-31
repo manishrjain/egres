@@ -244,6 +244,11 @@ pub const Sim = struct {
                 inline for (info.field_names) |name|
                     self.recordValue(@field(v, name));
             },
+            // Whether it is there first: null and 0 stay apart.
+            .optional => {
+                self.recordValue(v != null);
+                if (v) |some| self.recordValue(some);
+            },
             // A slot for the op's result: nothing in it yet.
             .error_union => {},
             else => @compileError("recordOp: no rule for " ++ @typeName(T)),

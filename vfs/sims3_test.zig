@@ -18,6 +18,7 @@ const testing = std.testing;
 
 const keys: s3.Keys = .{ .access = "AKIASIMS3", .secret = "not-a-secret" };
 const hour_ms: i64 = 60 * 60 * 1000;
+const client_limit_ms: u64 = s3.idle_limit_ms;
 
 /// A store and a client of it. Under a sim the store is on the machine
 /// `ip` names and the client on the test's own.
@@ -337,6 +338,24 @@ test "sims3: a slow answer is waited for" {
     try testing.expect(took >= 300);
 }
 
+test "sims3: an answer just inside the client's limit is waited for" {
+    // 19 s for one answer: the sim's clock only.
+    _ = fiber.simNet() orelse return error.SkipZigTest;
+    var bed: Bed = undefined;
+    try bed.init(.{ .slow_ms = client_limit_ms - 1000 });
+    defer bed.deinit();
+    try bed.client.put("a.sst", "x");
+
+    bed.store.setFaults(.{ .slow = 1000 });
+    const before = bed.store.statsNow().requests;
+    const started = utils.timestampNow(.monotonic, .millis);
+    try testing.expect(try bed.client.exists("a.sst"));
+    const took = utils.timestampNow(.monotonic, .millis) - started;
+    try testing.expect(took >= client_limit_ms - 1000);
+    try testing.expect(took < client_limit_ms);
+    try testing.expectEqual(before + 1, bed.store.statsNow().requests);
+}
+
 const Putter = struct {
     client: *s3.S3Store,
     done: bool = false,
@@ -350,8 +369,9 @@ const Putter = struct {
     }
 };
 
-test "sims3: an outage holds a request until it is over" {
-    // Reads a flag another fiber sets: one worker only.
+test "sims3: a request an outage holds fails at the client's limit" {
+    // A minute of waits, and a flag another fiber sets: the sim's
+    // clock and its one worker only.
     _ = fiber.simNet() orelse return error.SkipZigTest;
     var bed: Bed = undefined;
     try bed.init(.{});
@@ -361,20 +381,41 @@ test "sims3: an outage holds a request until it is over" {
     var putter: Putter = .{ .client = &bed.client };
     var group = fiber.Group(void).init(testing.allocator);
     defer group.deinit();
+    const started = utils.timestampNow(.monotonic, .millis);
     try group.spawn(.{}, Putter.run, .{&putter});
 
-    // Nothing gives up on the store meanwhile.
-    fiber.sleepMs(60_000);
+    // One try is given up on, not yet all three.
+    fiber.sleepMs(client_limit_ms + client_limit_ms / 2);
     try testing.expect(!putter.done);
+    try testing.expectEqual(@as(u64, 2), bed.store.statsNow().unanswered);
+
+    group.wait();
+    const took = utils.timestampNow(.monotonic, .millis) - started;
+    try testing.expectEqual(@as(?anyerror, error.Timeout), putter.failed);
+    try testing.expect(took >= 3 * client_limit_ms);
+    try testing.expect(took < 4 * client_limit_ms);
+    try testing.expectEqual(@as(u64, 3), bed.store.statsNow().unanswered);
     try testing.expect(!bed.store.holds("late.sst"));
 
-    // The store ends the connection it held; the client's next try
-    // is answered.
+    // Each of the client's four slots is free again: as many requests
+    // at once are all given up on together, none behind another.
+    var putters: [4]Putter = @splat(.{ .client = &bed.client });
+    var all = fiber.Group(void).init(testing.allocator);
+    defer all.deinit();
+    const again = utils.timestampNow(.monotonic, .millis);
+    for (&putters) |*each| try all.spawn(.{}, Putter.run, .{each});
+    all.wait();
+    for (putters) |each| {
+        try testing.expectEqual(@as(?anyerror, error.Timeout), each.failed);
+    }
+    const all_took = utils.timestampNow(.monotonic, .millis) - again;
+    try testing.expect(all_took < 4 * client_limit_ms);
+
+    // The store works again, and so does the next request.
     bed.store.setOutage(false);
-    group.wait();
-    try testing.expectEqual(@as(?anyerror, null), putter.failed);
+    try bed.client.put("late.sst", "after the outage");
     try testing.expect(bed.store.holds("late.sst"));
-    try testing.expectEqual(@as(u64, 1), bed.store.statsNow().unanswered);
+    try testing.expectEqual(@as(u64, 15), bed.store.statsNow().unanswered);
 }
 
 test "sims3: a date over 15 minutes off the store's clock is refused" {

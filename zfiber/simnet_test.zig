@@ -413,16 +413,125 @@ test "simnet: a slow link delivers later, and in order" {
     try testing.expectEqualStrings("hello", &buf);
     try testing.expect(run.elapsedMs() - began >= 300);
 
-    // What is sent once the link is fast again waits its turn.
+    // What is sent once the link is fast again waits its turn. From
+    // before the writes: each may take a millisecond of its own.
+    const sent = run.elapsedMs();
     try pair.a.writeAll("first");
     try sim.delay(pair.host_a, pair.host_b, 0);
     try pair.a.writeAll("after");
-    const sent = run.elapsedMs();
     try pair.b.readAll(&buf);
     try testing.expectEqualStrings("first", &buf);
     try pair.b.readAll(&buf);
     try testing.expectEqualStrings("after", &buf);
     try testing.expect(run.elapsedMs() - sent >= 300);
+}
+
+/// A read under an idle limit, on a fiber of its own.
+const LimitedRead = struct {
+    stream: net.Stream,
+    idle_ms: u64,
+    result: anyerror!usize = 0,
+
+    fn run(self: *LimitedRead) anyerror!void {
+        var buf: [8]u8 = undefined;
+        self.result = net.submit(.read, .{
+            .stream = self.stream,
+            .buf = &buf,
+            .idle_ms = self.idle_ms,
+        });
+    }
+};
+
+test "simnet: a read's idle limit ends a connection that is too late" {
+    const sim = fiber.simNet() orelse return error.SkipZigTest;
+    const run = fiber.runtime().simState().?;
+    defer sim.undelayAll();
+    defer sim.healAll();
+    var buf: [5]u8 = undefined;
+
+    // Bytes 300 ms away arrive within a limit of 500 ms: time alone
+    // brings them, so the read sleeps and arms no limit.
+    const slow = try Pair.open(7115);
+    defer slow.close();
+    try sim.delay(slow.host_a, slow.host_b, 300);
+    try slow.a.writeAll("hello");
+    try testing.expectEqual(5, try net.submit(.read, .{
+        .stream = slow.b,
+        .buf = &buf,
+        .idle_ms = 500,
+    }));
+
+    // They do not within 100 ms: the read parks under the limit, and
+    // the connection is over for both.
+    try slow.a.writeAll("again");
+    var began = run.elapsedMs();
+    try testing.expectError(error.Timeout, net.submit(.read, .{
+        .stream = slow.b,
+        .buf = &buf,
+        .idle_ms = 100,
+    }));
+    try testing.expect(run.elapsedMs() - began >= 100);
+    try testing.expect(run.elapsedMs() - began < 300);
+    try testing.expectError(error.EOF, slow.b.read(&buf));
+    try testing.expectError(error.BrokenPipe, slow.b.writeAll("x"));
+    try testing.expectError(error.EOF, slow.a.read(&buf));
+
+    // A reset while the bytes are on their way is the reset, at
+    // once, and not the limit a second later.
+    const late = try Pair.open(7118);
+    defer late.close();
+    try sim.delay(late.host_a, late.host_b, 5000);
+    try late.a.writeAll("hello");
+    var reading: LimitedRead = .{ .stream = late.b, .idle_ms = 1000 };
+    var group = Group.init(testing.allocator);
+    defer group.deinit();
+    try group.spawn(.{}, LimitedRead.run, .{&reading});
+    fiber.sleepMs(100);
+    began = run.elapsedMs();
+    sim.reset(late.host_a, late.host_b);
+    for (group.wait()) |r| try r;
+    try testing.expectError(error.ConnectionResetByPeer, reading.result);
+    try testing.expect(run.elapsedMs() - began < 100);
+
+    // Across a cut link nothing arrives at all.
+    const cut = try Pair.open(7116);
+    defer cut.close();
+    try sim.cut(cut.host_a, cut.host_b);
+    try cut.a.writeAll("hello");
+    began = run.elapsedMs();
+    try testing.expectError(error.Timeout, net.submit(.read, .{
+        .stream = cut.b,
+        .buf = &buf,
+        .idle_ms = 200,
+    }));
+    try testing.expect(run.elapsedMs() - began >= 200);
+    try testing.expect(run.elapsedMs() - began < 400);
+}
+
+test "simnet: a connect with a limit waits that long for a cut link" {
+    const sim = fiber.simNet() orelse return error.SkipZigTest;
+    const run = fiber.runtime().simState().?;
+    const from = try hostNamed(host_a);
+    const to = try hostNamed(host_b);
+    const addr = try addrAt(host_b, 7117);
+    const srv = try addr.listen(.{});
+    defer srv.close();
+    const was = fiber.setHost(from);
+    defer _ = fiber.setHost(was);
+    try sim.cut(from, to);
+    defer sim.heal(from, to);
+
+    // Shorter and longer than the second a connect without one waits.
+    for ([_]u64{ 250, 2500 }) |limit_ms| {
+        const began = run.elapsedMs();
+        try testing.expectError(
+            error.Timeout,
+            addr.connect(.{ .timeout_ms = limit_ms }),
+        );
+        const took_ms = run.elapsedMs() - began;
+        try testing.expect(took_ms >= limit_ms);
+        try testing.expect(took_ms < limit_ms + 100);
+    }
 }
 
 const Resetting = struct {

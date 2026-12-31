@@ -64,8 +64,8 @@ pub fn hostOf(addr: std.Io.net.IpAddress) Host {
 
 /// How long a connect across a cut link waits for the link before it
 /// fails with `TimedOut`, and how often it looks. The kernel's SYN
-/// retries take minutes; nothing above has a connect deadline of its
-/// own yet, so the simulation's is short.
+/// retries take minutes; the simulation's are short. A connect with a
+/// limit of its own (`Op.Connect.timeout_ms`) waits that long instead.
 const connect_timeout_ms: u64 = 1000;
 const connect_poll_ms: u64 = 100;
 
@@ -416,16 +416,22 @@ pub const SimNet = struct {
 
     // ───────────────────────── connections ─────────────────────────
 
-    fn connect(self: *SimNet, addr: _net.IpAddress) !Stream {
+    fn connect(self: *SimNet, op: Op.Connect) !Stream {
+        const addr = op.addr;
         const from = _rt.currentFiber().host;
         const to = hostOf(addr.inner);
         // The handshake needs both directions, and a cut one hides a
         // refusal as well.
+        const limit_ms = op.timeout_ms orelse connect_timeout_ms;
         var waited_ms: u64 = 0;
         while (self.isCut(from, to) or self.isCut(to, from)) {
-            if (waited_ms >= connect_timeout_ms) return error.TimedOut;
-            _dl.sleepMs(connect_poll_ms);
-            waited_ms += connect_poll_ms;
+            if (waited_ms >= limit_ms) {
+                if (op.timeout_ms != null) return error.Timeout;
+                return error.TimedOut;
+            }
+            const ms = @min(connect_poll_ms, limit_ms - waited_ms);
+            _dl.sleepMs(ms);
+            waited_ms += ms;
         }
 
         const l = self.listenerOn(to, addr.inner.getPort()) orelse
@@ -453,6 +459,7 @@ pub const SimNet = struct {
 
         // Across a cut link neither the bytes nor the peer's close
         // have arrived; its own shutdown of this side needs no link.
+        const idle_until = idleUntil(op.idle_ms);
         var ready: usize = 0;
         while (true) {
             if (end.closed) return error.Unexpected;
@@ -462,18 +469,24 @@ pub const SimNet = struct {
                 ready = arrived(end);
                 if (ready > 0) break;
                 // On a slow link: nothing wakes a reader for bytes
-                // that only time brings.
+                // that only time brings. Bytes due past the limit are
+                // waited for below, as bytes not sent yet are: the
+                // limit ends that wait, or a reset or a close first.
                 if (end.due.items.len > 0) {
-                    _dl.sleepMs(end.due.items[0].at_ms -| nowMs());
-                    continue;
-                }
-                if (end.ended) return error.EOF;
+                    const at_ms = end.due.items[0].at_ms;
+                    if (at_ms <= (idle_until orelse at_ms)) {
+                        _dl.sleepMs(at_ms -| nowMs());
+                        continue;
+                    }
+                } else if (end.ended) return error.EOF;
             }
             std.debug.assert(end.reader == null);
 
+            const idle = try _net.IdleLimit.arm(op.stream, left(idle_until));
             end.reader = _rt.currentFiber();
             _rt.park();
             end.reader = null;
+            if (idle.disarm()) return error.Timeout;
         }
 
         const n = self.some(@min(op.buf.len, ready));
@@ -490,6 +503,7 @@ pub const SimNet = struct {
         if (op.data.len == 0) return 0;
         end.parked += 1;
         defer self.unpark(fd, end);
+        const idle_until = idleUntil(op.idle_ms);
         while (true) {
             if (end.closed) return error.Unexpected;
             if (end.reset or end.send_shut) return error.BrokenPipe;
@@ -509,10 +523,29 @@ pub const SimNet = struct {
                 return n;
             }
             std.debug.assert(end.writer == null);
+            const idle = try _net.IdleLimit.arm(op.stream, left(idle_until));
             end.writer = _rt.currentFiber();
             _rt.park();
             end.writer = null;
+            if (idle.disarm()) return error.Timeout;
         }
+    }
+
+    /// When an op that may move nothing for `idle_ms` gives up.
+    fn idleUntil(idle_ms: ?u64) ?u64 {
+        return nowMs() + (idle_ms orelse return null);
+    }
+
+    /// How long from now until `until_ms`; null when there is no limit.
+    fn left(until_ms: ?u64) ?u64 {
+        return (until_ms orelse return null) -| nowMs();
+    }
+
+    /// `IdleLimit` fired for an op parked on `stream`: the connection
+    /// is shut down both ways, which wakes that op. Run by the loop,
+    /// outside any fiber, so it may not park.
+    pub fn endIdle(self: *SimNet, stream: Stream) void {
+        self.shutdown(.{ .stream = stream, .how = .both }) catch {};
     }
 
     /// `data` from `end` into `peer`'s inbox, due later when the link

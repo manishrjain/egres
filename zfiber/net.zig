@@ -17,8 +17,11 @@
 //! operations are in `fs.zig`: one function sees them all, and under a
 //! sim it hands every op to `simnet.zig` instead of the kernel.
 //!
-//! Unlike zio, the read/write methods take no timeout argument (fiber has
-//! no per-op cancellation yet) — call sites drop the trailing timeout.
+//! Unlike zio, the read/write methods take no timeout argument. A
+//! connection that must not wait for ever on a silent peer is given a
+//! limit on how long one op may move nothing (`IdleLimit`), which ends
+//! the connection: `Conn.Options.idle_ms`, or `idle_ms` on a `Reader`
+//! and a `Writer`.
 //! The Reader/Writer adapters do single-buffer socket reads/writes rather
 //! than vectored I/O (libxev's TCP watcher takes one buffer per op); the
 //! `std.Io.Writer` buffer coalesces small writes so framed sends still go
@@ -92,7 +95,7 @@ fn socketShutdown(fd: Sionet.Socket.Handle, how: ShutdownHow) !void {
 /// it.
 pub const Op = union(enum) {
     listen: Listen,
-    connect: IpAddress,
+    connect: Connect,
     accept: Server,
     read: Read,
     write: Write,
@@ -111,8 +114,24 @@ pub const Op = union(enum) {
         addr: IpAddress,
         options: IpAddress.ListenOptions,
     };
-    pub const Read = struct { stream: Stream, buf: []u8 };
-    pub const Write = struct { stream: Stream, data: String };
+    pub const Connect = struct {
+        addr: IpAddress,
+        /// `IpAddress.ConnectOptions.timeout_ms`.
+        timeout_ms: ?u64 = null,
+    };
+    /// `idle_ms` is how long the op may move no byte before its
+    /// stream is ended under it (`IdleLimit`); null is no limit. The
+    /// stream has one owner while an op with a limit runs.
+    pub const Read = struct {
+        stream: Stream,
+        buf: []u8,
+        idle_ms: ?u64 = null,
+    };
+    pub const Write = struct {
+        stream: Stream,
+        data: String,
+        idle_ms: ?u64 = null,
+    };
     pub const Shutdown = struct { stream: Stream, how: ShutdownHow };
 };
 
@@ -139,8 +158,8 @@ pub fn submit(comptime tag: Op.Tag, args: Op.Args(tag)) Result(tag) {
         .listen => return listenImpl(args),
         .connect => return connectImpl(args),
         .accept => return acceptImpl(args),
-        .read => return socketRead(args.stream.tcp, args.buf),
-        .write => return socketWrite(args.stream.tcp, args.data),
+        .read => return socketRead(args),
+        .write => return socketWrite(args),
         .shutdown => return socketShutdown(args.stream.tcp.fd, args.how),
         .close, .close_server => socketClose(args.tcp.fd),
     }
@@ -257,20 +276,37 @@ pub const Conn = struct {
         ca_lock: *std.Io.RwLock,
     };
 
-    /// Dial `addr` and, when `tls_opts` is set, complete the TLS
-    /// handshake before returning.
-    pub fn connect(a: std.mem.Allocator, addr: IpAddress, tls_opts: ?TlsOptions) !*Conn {
-        const stream = try addr.connect(.{});
+    pub const Options = struct {
+        tls: ?TlsOptions = null,
+        /// How long the dial, and after it any one read or write, the
+        /// handshake's included, may move nothing before the connection
+        /// is ended (`IdleLimit`). Null waits for as long as it takes.
+        /// The dial is bounded as `ConnectOptions.timeout_ms` says, and
+        /// the connection has one owner while an op of it runs.
+        idle_ms: ?u64 = null,
+    };
+
+    /// Dial `addr` and, when `options.tls` is set, complete the TLS
+    /// handshake before returning. `error.Timeout` when the dial or
+    /// the handshake ran into `options.idle_ms`.
+    pub fn connect(
+        a: std.mem.Allocator,
+        addr: IpAddress,
+        options: Options,
+    ) !*Conn {
+        const stream = try addr.connect(.{ .timeout_ms = options.idle_ms });
         errdefer stream.close();
         const conn = try a.create(Conn);
         errdefer a.destroy(conn);
         conn.stream = stream;
         conn.tls = null;
-        if (tls_opts) |opts| {
+        if (options.tls) |opts| {
             const t = try a.create(TlsConn);
             errdefer a.destroy(t);
             t.stream_reader = stream.reader(&t.sock_rbuf);
+            t.stream_reader.idle_ms = options.idle_ms;
             t.stream_writer = stream.writer(&t.sock_wbuf);
+            t.stream_writer.idle_ms = options.idle_ms;
             const io = _context.g().io;
             io.random(&t.entropy);
             t.client = std.crypto.tls.Client.init(
@@ -290,15 +326,34 @@ pub const Conn = struct {
                     .realtime_now = std.Io.Timestamp.now(io, .real),
                 },
             ) catch |err| {
-                net_log.err("tls handshake with {s} failed: {s}", .{ opts.host, @errorName(err) });
+                // The limit ended it, as it ends a request later: the
+                // caller hears the same of both.
+                const timed_out = t.stream_reader.timed_out or
+                    t.stream_writer.timed_out;
+                if (timed_out) return error.Timeout;
+
+                // A caller's retry loop comes through here each pass.
+                logEvery(.warn, 10, "tls handshake with {s} failed: {s}", .{
+                    opts.host, @errorName(err),
+                });
                 return error.TlsHandshakeFailed;
             };
             conn.tls = t;
         } else {
             conn.stream_reader = stream.reader(&conn.plain_rbuf);
+            conn.stream_reader.idle_ms = options.idle_ms;
             conn.stream_writer = stream.writer(&conn.plain_wbuf);
+            conn.stream_writer.idle_ms = options.idle_ms;
         }
         return conn;
+    }
+
+    /// Whether a read or a write ran into `Options.idle_ms`. The
+    /// std.Io interfaces say of it only that it failed.
+    pub fn timedOut(self: *const Conn) bool {
+        if (self.tls) |t|
+            return t.stream_reader.timed_out or t.stream_writer.timed_out;
+        return self.stream_reader.timed_out or self.stream_writer.timed_out;
     }
 
     pub fn rd(self: *Conn) *std.Io.Reader {
@@ -330,9 +385,14 @@ pub const IpAddress = struct {
         reuse_address: bool = false,
         backlog: u31 = 128,
     };
-    /// `timeout` accepted for zio API parity but ignored today (fiber has
-    /// no per-op cancellation — TODO: honor a connect deadline).
-    pub const ConnectOptions = struct {};
+    pub const ConnectOptions = struct {
+        /// A dial still under way after this long fails with
+        /// `error.Timeout`: at the limit where a shutdown ends a dial
+        /// in progress, which Linux does, and elsewhere only once the
+        /// kernel has given up on it. Null leaves it to the kernel
+        /// alone, a minute or two for an address that never answers.
+        timeout_ms: ?u64 = null,
+    };
     pub const AcceptOptions = struct {};
 
     pub fn parseIpAndPort(name: []const u8) !IpAddress {
@@ -344,8 +404,10 @@ pub const IpAddress = struct {
     }
 
     pub fn connect(self: IpAddress, options: ConnectOptions) !Stream {
-        _ = options;
-        return submit(.connect, self);
+        return submit(.connect, .{
+            .addr = self,
+            .timeout_ms = options.timeout_ms,
+        });
     }
 };
 
@@ -509,6 +571,13 @@ pub const Stream = struct {
 
     pub const Reader = struct {
         stream: Stream,
+        /// How long one read may bring nothing before the stream is
+        /// ended under it (`IdleLimit`); null is no limit. With a
+        /// limit the stream has one owner while a read runs.
+        idle_ms: ?u64 = null,
+        /// A read ran into `idle_ms`. `ReadFailed` is all the
+        /// interface says of it.
+        timed_out: bool = false,
         interface: std.Io.Reader,
 
         pub fn init(stream: Stream, buffer: []u8) Reader {
@@ -535,8 +604,16 @@ pub const Stream = struct {
         ) std.Io.Reader.StreamError!usize {
             const r: *Reader = @alignCast(@fieldParentPtr("interface", io_r));
             const dest = limit.slice(try io_w.writableSliceGreedy(1));
-            const n = r.stream.read(dest) catch |err| switch (err) {
+            const n = submit(.read, .{
+                .stream = r.stream,
+                .buf = dest,
+                .idle_ms = r.idle_ms,
+            }) catch |err| switch (err) {
                 error.EOF => return error.EndOfStream,
+                error.Timeout => {
+                    r.timed_out = true;
+                    return error.ReadFailed;
+                },
                 else => return error.ReadFailed,
             };
             io_w.advance(n);
@@ -546,6 +623,9 @@ pub const Stream = struct {
 
     pub const Writer = struct {
         stream: Stream,
+        /// As `Reader.idle_ms`, for one write that takes no byte.
+        idle_ms: ?u64 = null,
+        timed_out: bool = false,
         interface: std.Io.Writer,
 
         pub fn init(stream: Stream, buffer: []u8) Writer {
@@ -568,53 +648,149 @@ pub const Stream = struct {
             // 1. Flush the writer's own buffer (coalesced small writes).
             const buffered = io_w.buffered();
             if (buffered.len > 0) {
-                w.stream.writeAll(buffered) catch
-                    return error.WriteFailed;
+                try w.writeAll(buffered);
                 total += buffered.len;
             }
             // 2. Then each explicit slice; the last repeated `splat` times.
             if (data.len > 0) {
                 for (data[0 .. data.len - 1]) |slice| {
                     if (slice.len == 0) continue;
-                    w.stream.writeAll(slice) catch
-                        return error.WriteFailed;
+                    try w.writeAll(slice);
                     total += slice.len;
                 }
                 const last = data[data.len - 1];
                 if (last.len > 0) {
                     var i: usize = 0;
                     while (i < splat) : (i += 1) {
-                        w.stream.writeAll(last) catch
-                            return error.WriteFailed;
+                        try w.writeAll(last);
                         total += last.len;
                     }
                 }
             }
             return io_w.consume(total);
         }
+
+        /// All of `buf` to the socket, each write under `idle_ms`.
+        fn writeAll(w: *Writer, buf: String) std.Io.Writer.Error!void {
+            var off: usize = 0;
+            while (off < buf.len) off += submit(.write, .{
+                .stream = w.stream,
+                .data = buf[off..],
+                .idle_ms = w.idle_ms,
+            }) catch |err| {
+                if (err == error.Timeout) w.timed_out = true;
+                return error.WriteFailed;
+            };
+        }
     };
+};
+
+/// The limit on how long one socket op may move nothing, armed on the
+/// fiber's own `Timeout` before the op parks. When it fires, on the
+/// worker that owns the op and outside any fiber, the socket is shut
+/// down both ways: the op then completes with an error through its own
+/// completion, which is what wakes the fiber, and it returns
+/// `error.Timeout`. No completion in flight is cancelled (deadlines.zig
+/// says why not). The connection is over with it: nothing tells how
+/// much of a request the peer has.
+///
+/// The stream has one owner while an op with a limit runs. The limit
+/// knows the socket by its fd: were another fiber to close the stream
+/// meanwhile, the number could go to a new socket, and the limit would
+/// shut that one down.
+pub const IdleLimit = struct {
+    /// Where the timeout is registered; null without a limit.
+    owner: ?*_dl.Deadlines = null,
+
+    /// Before the op on `stream` parks, on the worker it parks on.
+    pub fn arm(stream: Stream, idle_ms: ?u64) !IdleLimit {
+        const ms = idle_ms orelse return .{};
+
+        const f = _rt.currentFiber();
+        f.timeout.reset();
+        f.timeout.on_fire = &endIdle;
+        f.timeout.on_fire_ctx = f;
+        f.timeout.arg = @intCast(stream.tcp.fd);
+        const owner = &_rt.currentWorker().deadlines;
+        try owner.register(&f.timeout, ms);
+        return .{ .owner = owner };
+    }
+
+    /// After the op, on its fiber: whether the limit ended it.
+    pub fn disarm(self: IdleLimit) bool {
+        const owner = self.owner orelse return false;
+
+        const timeout = &_rt.currentFiber().timeout;
+        if (timeout.winRace()) {
+            owner.cancel(timeout);
+            return false;
+        }
+
+        // The deadline claimed it, on its worker's thread, and shuts
+        // the socket down there. Until it has, the fd must stay this
+        // connection's: closed now, the shutdown could land on whoever
+        // is given the number next.
+        while (!timeout.didFire()) std.atomic.spinLoopHint();
+        return true;
+    }
+
+    /// `Timeout.on_fire`: `ctx` is the fiber, its socket in
+    /// `Timeout.arg`. May not park.
+    fn endIdle(ctx: *anyopaque) void {
+        const f: *Fiber = @ptrCast(@alignCast(ctx));
+        const stream: Stream = .{
+            .tcp = xev.TCP.initFd(@intCast(f.timeout.arg)),
+        };
+        // Neither parks: the simulation's is a change of state, the
+        // kernel's a call it answers at once.
+        if (_rt.simNet()) |net| {
+            net.endIdle(stream);
+        } else {
+            socketShutdown(stream.tcp.fd, .both) catch {};
+        }
+        f.timeout._fired.store(true, .release);
+    }
 };
 
 // ───────────────────────── low-level socket ops ─────────────────────────
 
-// TODO: Add timeouts to socketRead and socketWrite, perhaps.
-fn socketRead(tcp: xev.TCP, buf: []u8) xev.ReadError!usize {
+fn socketRead(op: Op.Read) !usize {
     const w = _rt.currentWorker();
     const f = w.current_fiber.?;
     var c: xev.Completion = undefined;
     var waiter: ReadWaiter = .{ .fiber = f, .result = 0 };
-    tcp.read(&w.loop, &c, .{ .slice = buf }, ReadWaiter, &waiter, readCallback);
+    const idle = try IdleLimit.arm(op.stream, op.idle_ms);
+    op.stream.tcp.read(
+        &w.loop,
+        &c,
+        .{ .slice = op.buf },
+        ReadWaiter,
+        &waiter,
+        readCallback,
+    );
     parkAssertDone(&waiter.done);
+    if (idle.disarm()) return error.Timeout;
+
     return waiter.result;
 }
 
-fn socketWrite(tcp: xev.TCP, buf: []const u8) xev.WriteError!usize {
+fn socketWrite(op: Op.Write) !usize {
     const w = _rt.currentWorker();
     const f = w.current_fiber.?;
     var c: xev.Completion = undefined;
     var waiter: WriteWaiter = .{ .fiber = f, .result = 0 };
-    tcp.write(&w.loop, &c, .{ .slice = buf }, WriteWaiter, &waiter, writeCallback);
+    const idle = try IdleLimit.arm(op.stream, op.idle_ms);
+    op.stream.tcp.write(
+        &w.loop,
+        &c,
+        .{ .slice = op.data },
+        WriteWaiter,
+        &waiter,
+        writeCallback,
+    );
     parkAssertDone(&waiter.done);
+    if (idle.disarm()) return error.Timeout;
+
     return waiter.result;
 }
 
@@ -636,24 +812,27 @@ fn listenImpl(op: Op.Listen) !Server {
     };
 }
 
-fn connectImpl(addr: IpAddress) !Stream {
-    var tcp = try xev.TCP.init(addr.inner);
+fn connectImpl(op: Op.Connect) !Stream {
+    var tcp = try xev.TCP.init(op.addr.inner);
     errdefer socketClose(tcp.fd);
 
     const w = _rt.currentWorker();
     const f = w.current_fiber.?;
     var c: xev.Completion = undefined;
     var waiter: ConnectWaiter = .{ .fiber = f, .result = {} };
+    // `ConnectOptions.timeout_ms` says where this ends the dial.
+    const limit = try IdleLimit.arm(.{ .tcp = tcp }, op.timeout_ms);
     tcp.connect(
         &w.loop,
         &c,
-        addr.inner,
+        op.addr.inner,
         ConnectWaiter,
         &waiter,
         connectCallback,
     );
 
     parkAssertDone(&waiter.done);
+    if (limit.disarm()) return error.Timeout;
 
     try waiter.result;
     const stream: Stream = .{ .tcp = tcp };

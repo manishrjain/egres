@@ -2,8 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 const std = @import("std");
+const builtin = @import("builtin");
 const fiber = @import("zfiber");
+const utils = @import("utils");
 const testing = std.testing;
+
+const net = fiber.net;
+const Group = fiber.Group(anyerror!void);
 
 const loopback: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
 
@@ -433,4 +438,219 @@ test "net: parseEndpoint splits scheme/host/port" {
     try testing.expectError(error.BadEndpoint, fiber.net.parseEndpoint("https://"));
     try testing.expectError(error.BadEndpoint, fiber.net.parseEndpoint("http://host:notaport"));
     try testing.expectError(error.BadEndpoint, fiber.net.parseEndpoint("http://[::1"));
+}
+
+fn nowMs() i64 {
+    return utils.timestampNow(.monotonic, .millis);
+}
+
+fn listenLoopback() !net.Server {
+    const laddr: net.IpAddress = .{ .inner = loopback };
+    return laddr.listen(.{ .reuse_address = true });
+}
+
+fn dialServer(server: *const net.Server) !net.Stream {
+    const addr: net.IpAddress = .{ .inner = server.bound_addr };
+    return addr.connect(.{});
+}
+
+/// Takes a connection, sends nothing, and reads until it ends.
+fn silentPeer(server: *net.Server, saw_end: *bool) anyerror!void {
+    const conn = try server.accept(.{});
+    defer conn.close();
+    var buf: [64]u8 = undefined;
+    while (true) {
+        const n = conn.read(&buf) catch break;
+        if (n == 0) break;
+    }
+    saw_end.* = true;
+}
+
+test "net.tcp: a read past its idle limit fails and ends the connection" {
+    var server = try listenLoopback();
+    defer server.close();
+    var saw_end = false;
+    var group = Group.init(testing.allocator);
+    defer group.deinit();
+    try group.spawn(.{}, silentPeer, .{ &server, &saw_end });
+
+    const conn = try dialServer(&server);
+    defer conn.close();
+    var buf: [64]u8 = undefined;
+    var reader = conn.reader(&buf);
+    reader.idle_ms = 100;
+    const start_ms = nowMs();
+    try testing.expectError(error.ReadFailed, reader.interface.takeByte());
+    const took_ms = nowMs() - start_ms;
+    try testing.expect(reader.timed_out);
+    try testing.expect(took_ms >= 95);
+    try testing.expect(took_ms < 5000);
+
+    // The socket was shut down, not closed: the peer reads the end
+    // while the client still holds the connection.
+    for (group.wait()) |r| try r;
+    try testing.expect(saw_end);
+}
+
+test "net.tcp: a TLS handshake nothing answers fails at its limit" {
+    // The handshake draws from the OS's randomness, not the run's:
+    // real sockets only.
+    if (fiber.simNet() != null) return error.SkipZigTest;
+
+    var server = try listenLoopback();
+    defer server.close();
+    var saw_end = false;
+    var group = Group.init(testing.allocator);
+    defer group.deinit();
+    try group.spawn(.{}, silentPeer, .{ &server, &saw_end });
+
+    var ca_bundle: std.crypto.Certificate.Bundle = .empty;
+    defer ca_bundle.deinit(testing.allocator);
+    var ca_lock: std.Io.RwLock = .init;
+    const start_ms = nowMs();
+    try testing.expectError(error.Timeout, net.Conn.connect(
+        testing.allocator,
+        .{ .inner = server.bound_addr },
+        .{
+            .tls = .{
+                .host = "silent.test",
+                .ca_bundle = &ca_bundle,
+                .ca_lock = &ca_lock,
+            },
+            .idle_ms = 100,
+        },
+    ));
+    const took_ms = nowMs() - start_ms;
+    try testing.expect(took_ms >= 95);
+    try testing.expect(took_ms < 5000);
+
+    // The peer got the hello and then the end: nothing is left open.
+    for (group.wait()) |r| try r;
+    try testing.expect(saw_end);
+}
+
+/// Sends `count` bytes, one every `every_ms`.
+fn slowPeer(server: *net.Server, count: usize, every_ms: u64) anyerror!void {
+    const conn = try server.accept(.{});
+    defer conn.close();
+    for (0..count) |_| {
+        fiber.sleepMs(every_ms);
+        try conn.writeAll("z");
+    }
+}
+
+test "net.tcp: a peer slower in all than the idle limit is read to the end" {
+    var server = try listenLoopback();
+    defer server.close();
+    var group = Group.init(testing.allocator);
+    defer group.deinit();
+    // 600 ms of bytes under a limit of 400 ms: the limit is on one
+    // read, not on the connection.
+    try group.spawn(.{}, slowPeer, .{ &server, 30, 20 });
+
+    const conn = try dialServer(&server);
+    defer conn.close();
+    var buf: [64]u8 = undefined;
+    var reader = conn.reader(&buf);
+    reader.idle_ms = 400;
+    for (0..30) |_| {
+        try testing.expectEqual('z', try reader.interface.takeByte());
+    }
+    try testing.expect(!reader.timed_out);
+    try testing.expectError(
+        error.EndOfStream,
+        reader.interface.takeByte(),
+    );
+    try testing.expect(!reader.timed_out);
+    for (group.wait()) |r| try r;
+}
+
+test "net.tcp: a read without a limit waits for a late byte" {
+    var server = try listenLoopback();
+    defer server.close();
+    var group = Group.init(testing.allocator);
+    defer group.deinit();
+    try group.spawn(.{}, slowPeer, .{ &server, 1, 300 });
+
+    const conn = try dialServer(&server);
+    defer conn.close();
+    var buf: [64]u8 = undefined;
+    var reader = conn.reader(&buf);
+    try testing.expectEqual('z', try reader.interface.takeByte());
+    for (group.wait()) |r| try r;
+}
+
+/// Takes a connection and reads nothing from it until `done`.
+fn deafPeer(server: *net.Server, done: *bool) anyerror!void {
+    const conn = try server.accept(.{});
+    defer conn.close();
+    while (!done.*) fiber.sleepMs(10);
+}
+
+test "net.tcp: a write past its idle limit fails once nothing takes it" {
+    var server = try listenLoopback();
+    defer server.close();
+    var done = false;
+    var group = Group.init(testing.allocator);
+    defer group.deinit();
+    try group.spawn(.{}, deafPeer, .{ &server, &done });
+    defer done = true;
+
+    const conn = try dialServer(&server);
+    defer conn.close();
+    var buf: [64]u8 = undefined;
+    var writer = conn.writer(&buf);
+    writer.idle_ms = 100;
+    // The kernel takes megabytes on loopback before a write waits, the
+    // simulated network 64 KiB. However large its buffers are set,
+    // they are full well within the half minute.
+    const chunk = try testing.allocator.alloc(u8, 256 << 10);
+    defer testing.allocator.free(chunk);
+    @memset(chunk, 'w');
+    const start_ms = nowMs();
+    const failed = while (nowMs() - start_ms < 30_000) {
+        writer.interface.writeAll(chunk) catch break true;
+    } else false;
+    done = true;
+    try testing.expect(failed);
+    try testing.expect(writer.timed_out);
+    for (group.wait()) |r| try r;
+}
+
+/// Dials `server`, which takes no connection, until its queue is
+/// full and a dial runs into its limit. How long that one took.
+fn dialUntilTimeout(
+    server: *net.Server,
+    held: *std.ArrayList(net.Stream),
+) !i64 {
+    const addr: net.IpAddress = .{ .inner = server.bound_addr };
+    for (0..8) |_| {
+        const start_ms = nowMs();
+        const conn = addr.connect(.{ .timeout_ms = 200 }) catch |err| {
+            try testing.expectEqual(error.Timeout, err);
+            return nowMs() - start_ms;
+        };
+        try held.append(testing.allocator, conn);
+    }
+    return error.TestExpectedError;
+}
+
+test "net.tcp: a connect nothing answers fails at its limit" {
+    // Linux drops the SYN of a connect once the listener's queue is
+    // full, and ends a dial whose socket is shut down. The simulated
+    // network's own test cuts the link.
+    if (fiber.simNet() != null) return error.SkipZigTest;
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const laddr: net.IpAddress = .{ .inner = loopback };
+    var server = try laddr.listen(.{ .reuse_address = true, .backlog = 1 });
+    defer server.close();
+    var held: std.ArrayList(net.Stream) = .empty;
+    defer {
+        for (held.items) |conn| conn.close();
+        held.deinit(testing.allocator);
+    }
+    const took_ms = try dialUntilTimeout(&server, &held);
+    try testing.expect(took_ms >= 195);
+    try testing.expect(took_ms < 5000);
 }

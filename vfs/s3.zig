@@ -37,6 +37,18 @@ const page_size = _vfs.page_size;
 const max_put_bytes: u64 = 5 << 30; // single-PUT ceiling (S3 hard limit)
 const attempts_max = 3; // connect/5xx retries per request
 const idle_ttl_ms = 30_000; // drop idle conns older than this at checkout
+/// How long a dial, or one read or write of a request, may move
+/// nothing before the connection is ended and the request counts as
+/// failed: a store that took a request and never answers, or a peer
+/// that is gone without a reset, would hold the fiber and its slot
+/// for ever. On one read or write, not on the request, so a large
+/// object takes the time it takes. A store that works answers within
+/// a second or two; the SDKs wait 50 to 60 s. 20 s gives a request's
+/// three tries up within the minute, and replaces one dead connection
+/// before the engine calls a flush or a compaction stuck at 30 s.
+pub const idle_limit_ms = 20_000;
+/// How often a failure is logged while the store goes on failing.
+const log_every_s = 10;
 
 /// What a request is signed with.
 pub const Keys = struct {
@@ -211,11 +223,14 @@ pub const S3Store = struct {
 
     /// Dial + (optionally) TLS-handshake a new pooled connection.
     fn newConn(self: *S3Store) !*Conn {
-        return Conn.connect(self.a, self.dial_addr, if (self.use_tls) .{
-            .host = self.host,
-            .ca_bundle = &self.ca_bundle,
-            .ca_lock = &self.ca_lock,
-        } else null);
+        return Conn.connect(self.a, self.dial_addr, .{
+            .tls = if (self.use_tls) .{
+                .host = self.host,
+                .ca_bundle = &self.ca_bundle,
+                .ca_lock = &self.ca_lock,
+            } else null,
+            .idle_ms = idle_limit_ms,
+        });
     }
 
     /// Take a slot, parking while all are in flight. A conn idle past
@@ -671,7 +686,10 @@ pub const S3Store = struct {
         resp: *const Response,
     ) error{S3Error} {
         _ = self;
-        log.err("s3 {s} {s}: status={d} body={s}", .{
+        // Every request fails while the store refuses this one, and a
+        // caller that tries again asks many times a second.
+        utils.logEvery(.err, log_every_s, "s3 {s} {s}: status={d} " ++
+            "body={s}", .{
             @tagName(method), name, resp.status, if (resp.body) |b| b else "",
         });
         return error.S3Error;
@@ -715,7 +733,9 @@ pub const S3Store = struct {
     /// connect failures, transport errors and 5xx; definitive statuses
     /// (2xx/4xx) return immediately. A failure closes the slot's conn and
     /// the retry dials a fresh one into the same slot, so a stale
-    /// keep-alive costs one attempt, never the slot.
+    /// keep-alive costs one attempt, never the slot. A try that ran
+    /// into `idle_limit_ms`, in its dial, its TLS handshake or the
+    /// request, fails as `error.Timeout`.
     fn request(self: *S3Store, req: Req) !Response {
         const method = @tagName(req.method);
         var slot = try self.acquire();
@@ -724,20 +744,21 @@ pub const S3Store = struct {
         while (true) : (attempt += 1) {
             const conn = slot.conn orelse self.newConn() catch |err| {
                 if (attempt + 1 >= attempts_max) return err;
-                log.warn("s3 {s} {s}: connect: {s}, retrying", .{
-                    method, req.path, @errorName(err),
-                });
+                utils.logEvery(.warn, log_every_s, "s3 {s} {s}: connect:" ++
+                    " {s}, retrying", .{ method, req.path, @errorName(err) });
                 fiber.sleepMs(100 * (attempt + 1));
                 continue;
             };
             slot.conn = conn;
-            const resp = self.requestOnce(conn, req) catch |err| {
+            const resp = self.requestOnce(conn, req) catch |failure| {
+                // The limit ends the connection, and the try then
+                // fails as on any ended connection: name the cause.
+                const err = if (conn.timedOut()) error.Timeout else failure;
                 conn.deinit(self.a);
                 slot.conn = null;
                 if (attempt + 1 >= attempts_max) return err;
-                log.warn("s3 {s} {s}: {s}, retrying", .{
-                    method, req.path, @errorName(err),
-                });
+                utils.logEvery(.warn, log_every_s, "s3 {s} {s}: {s}, " ++
+                    "retrying", .{ method, req.path, @errorName(err) });
                 fiber.sleepMs(100 * (attempt + 1));
                 continue;
             };
@@ -750,9 +771,8 @@ pub const S3Store = struct {
             if (resp.status >= 500 and attempt + 1 < attempts_max) {
                 var r = resp;
                 r.deinit(self.a);
-                log.warn("s3 {s} {s}: status={d}, retrying", .{
-                    method, req.path, resp.status,
-                });
+                utils.logEvery(.warn, log_every_s, "s3 {s} {s}: " ++
+                    "status={d}, retrying", .{ method, req.path, resp.status });
                 fiber.sleepMs(100 * (attempt + 1));
                 continue;
             }
