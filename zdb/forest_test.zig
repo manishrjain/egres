@@ -4080,7 +4080,7 @@ fn sstExists(alloc: std.mem.Allocator, store: *vfs.Store, id: u64) !bool {
 }
 
 /// The file behind `id` in a file store at `dir`, for the tests that
-/// reach under the store (backdating, non-SST bytes). Caller frees.
+/// reach under the store (non-SST bytes). Caller frees.
 fn sstFilePath(alloc: std.mem.Allocator, dir: String, id: u64) ![]u8 {
     const name = try zdb.sstName(alloc, id);
     defer alloc.free(name);
@@ -4227,10 +4227,11 @@ test "forest: deleteFiles unlinks compaction inputs at the retire index" {
     }
 }
 
-/// Backdate a file's mtime so the orphan scan sees it as old, without a
-/// test ever sleeping.
-fn backdate(path: String, secs: i64) !void {
-    try vfs.setMtime(path, secs);
+/// The path of snapshot `id`'s manifest object in `dir`. Caller frees.
+fn snapFilePath(alloc: std.mem.Allocator, dir: String, id: u64) ![]u8 {
+    const name = try zdb.snapshot.objectName(alloc, id);
+    defer alloc.free(name);
+    return std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, name });
 }
 
 test "table cache: a table loaded for an install survives an evict before it is installed" {
@@ -4290,13 +4291,7 @@ test "table cache: a table loaded for an install survives an evict before it is 
     try std.testing.expect(needs[0].table == null);
 }
 
-// The forest's snapshot timestamp, at `secs` on the realtime clock.
-fn snapshotAt(f: *Forest, secs: i64) void {
-    const ts = utils.hlc.HLC{ .seconds = @intCast(secs), .logical = 0 };
-    _ = f.setSnapshotTs(ts.asU64());
-}
-
-test "forest: removeOrphans unlinks only unknown files at or before the cutoff" {
+test "forest: removeOrphans unlinks only what stayed unknown for long enough" {
     const alloc = std.testing.allocator;
     var tmp = try vfs.TmpDir.init(alloc);
     defer tmp.deinit();
@@ -4320,117 +4315,114 @@ test "forest: removeOrphans unlinks only unknown files at or before the cutoff" 
     try f.applyFlush(3, flush.changes.items, flush.newest_memtable_id);
     const listed = flush.changes.items[0].sst_id;
 
-    // Four SST-named files the manifest never heard of. Three are backdated
-    // two hours, one a minute — the young one stands in for a file written
-    // after the cutoff: some writer may still be working on it.
-    const now = utils.timestampNow(.realtime, .secs);
+    // Three SST-named files the manifest never heard of.
     const old_junk = [_]u64{ 0xdead, 0xbeef, 0xcafe };
-    const young_junk: u64 = 0xf00d;
-    for (old_junk ++ [_]u64{young_junk}, 0..) |id, i| {
-        const path = try sstFilePath(alloc, dir_path, id);
-        defer alloc.free(path);
-        try vfs.writeFile(path, "not a real sst");
-        const age_s: i64 = if (i < old_junk.len)
-            2 * std.time.s_per_hour
-        else
-            std.time.s_per_min;
-        try backdate(path, now - age_s);
-    }
+    for (old_junk) |id| try writeJunk(alloc, dir_path, id);
 
     // A file whose name is not an SST name at all.
     const other = try std.fmt.allocPrint(alloc, "{s}/NOTES.txt", .{dir_path});
     defer alloc.free(other);
     try vfs.writeFile(other, "keep me");
-    try backdate(other, now - 2 * std.time.s_per_hour);
 
-    // Snapshot manifest objects: the installed snapshot's and another
-    // backdated two hours, and a young one, as a snapshot whose
-    // proposal is in flight leaves.
+    // Snapshot manifest objects: the installed snapshot's, and one a
+    // lost proposal left.
     const installed_snap: u64 = 0x5a5a;
     const old_snap: u64 = 0x6b6b;
-    const young_snap: u64 = 0x7c7c;
-    for ([_]u64{ installed_snap, old_snap, young_snap }, 0..) |id, i| {
-        const name = try zdb.snapshot.objectName(alloc, id);
-        defer alloc.free(name);
-        const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{
-            dir_path, name,
-        });
+    for ([_]u64{ installed_snap, old_snap }) |id| {
+        const path = try snapFilePath(alloc, dir_path, id);
         defer alloc.free(path);
         try vfs.writeFile(path, "not a real manifest");
-        const age_s: i64 = if (i < 2)
-            2 * std.time.s_per_hour
-        else
-            std.time.s_per_min;
-        try backdate(path, now - age_s);
     }
 
     // A real SST pre-opened into the table cache for a create that never
     // applies (the follower prefetch path): the scan must evict it, or
     // its open fd keeps the unlinked file's blocks.
     const prewarmed: u64 = 0xabcd;
+    _ = try copySst(alloc, f, listed, prewarmed);
+    try std.testing.expect(f.ground.cache.contains(prewarmed));
+
+    var unknowns: zdb.forest.Unknowns = .{};
+    defer unknowns.deinit(alloc);
+
+    // Found for the first time, at 1000 ms on the scan's clock: nothing
+    // is an orphan yet, whatever the store's stamps say.
+    try f.findUnknowns(&unknowns, 1000, installed_snap);
+    try std.testing.expectEqual(5, unknowns.first_seen_ms.count());
+    try std.testing.expect(!unknowns.anySeenBy(999));
+    try f.removeOrphans(&unknowns, 999);
+    for (old_junk) |id|
+        try std.testing.expect(try sstExists(alloc, &store, id));
+    try std.testing.expect(try sstExists(alloc, &store, prewarmed));
+    try std.testing.expect(try snapExists(alloc, &store, old_snap));
+
+    // Later arrivals, as a compaction and a snapshot leave while their
+    // proposals are in flight: an unknown file, a table that an entry
+    // is about to list, and a snapshot's manifest object.
+    const young_junk: u64 = 0xf00d;
+    try writeJunk(alloc, dir_path, young_junk);
+    try putRow(f, "b", 4, "two");
+    try f.newMemtable(5);
+    var late = (try f.buildFlush()) orelse return error.TestExpectedFlush;
+    defer late.changes.deinit(alloc);
+    const late_sst = late.changes.items[0].sst_id;
+    const young_snap: u64 = 0x7c7c;
     {
-        _ = try copySst(alloc, f, listed, prewarmed);
-        try std.testing.expect(f.ground.cache.contains(prewarmed));
-        const path = try sstFilePath(alloc, dir_path, prewarmed);
+        const path = try snapFilePath(alloc, dir_path, young_snap);
         defer alloc.free(path);
-        try backdate(path, now - 2 * std.time.s_per_hour);
+        try vfs.writeFile(path, "not a real manifest");
     }
 
-    // No snapshot yet, or a snapshot older than every file: nothing is
-    // an orphan.
-    for ([_]bool{ false, true }) |with_snapshot| {
-        if (with_snapshot) snapshotAt(f, now - 3 * std.time.s_per_hour);
-        try f.removeOrphans(0, installed_snap);
-        for (old_junk) |id|
-            try std.testing.expect(try sstExists(alloc, &store, id));
-        try std.testing.expect(try sstExists(alloc, &store, prewarmed));
-        try std.testing.expect(try sstExists(alloc, &store, young_junk));
-        for ([_]u64{ installed_snap, old_snap, young_snap }) |id|
-            try std.testing.expect(try snapExists(alloc, &store, id));
-    }
+    try f.findUnknowns(&unknowns, 5000, installed_snap);
+    try std.testing.expectEqual(8, unknowns.first_seen_ms.count());
+    try std.testing.expect(unknowns.anySeenBy(1000));
+    try f.removeOrphans(&unknowns, 1000);
 
-    // A snapshot between the old files and the young one.
-    snapshotAt(f, now - std.time.s_per_hour);
-    try f.removeOrphans(0, installed_snap);
-
-    // Only the old unknown SSTs go, the pre-opened one with its cache
-    // entry, and the old snapshot object that is not the installed one.
+    // What was found at 1000 goes: the unknown SSTs, the pre-opened
+    // one with its cache entry, and the snapshot object that is not
+    // the installed one. What was found at 5000 stays.
     for (old_junk) |id|
         try std.testing.expect(!try sstExists(alloc, &store, id));
     try std.testing.expect(!try sstExists(alloc, &store, prewarmed));
     try std.testing.expect(!f.ground.cache.contains(prewarmed));
-    try std.testing.expect(try sstExists(alloc, &store, young_junk));
-    try std.testing.expect(try sstExists(alloc, &store, listed));
-    try vfs.access(other);
-    try std.testing.expect(try snapExists(alloc, &store, installed_snap));
     try std.testing.expect(!try snapExists(alloc, &store, old_snap));
-    try std.testing.expect(try snapExists(alloc, &store, young_snap));
-
-    // A listed file is left alone however old it is.
-    {
-        const path = try sstFilePath(alloc, dir_path, listed);
-        defer alloc.free(path);
-        try backdate(path, now - 2 * std.time.s_per_hour);
-    }
-    try f.removeOrphans(0, installed_snap);
-    try std.testing.expect(try sstExists(alloc, &store, listed));
     try std.testing.expect(try sstExists(alloc, &store, young_junk));
-
-    // A snapshot past the young file does not remove it while it is
-    // younger than the minimum age.
-    snapshotAt(f, now);
-    try f.removeOrphans(std.time.s_per_hour, installed_snap);
-    try std.testing.expect(try sstExists(alloc, &store, young_junk));
+    try std.testing.expect(try sstExists(alloc, &store, late_sst));
     try std.testing.expect(try snapExists(alloc, &store, young_snap));
-
-    // Without that age it goes too, and still nothing the manifest
-    // lists, nor the installed snapshot's object.
-    try f.removeOrphans(0, installed_snap);
-    try std.testing.expect(!try sstExists(alloc, &store, young_junk));
     try std.testing.expect(try sstExists(alloc, &store, listed));
-    try vfs.access(other);
-    try std.testing.expect(!try snapExists(alloc, &store, young_snap));
     try std.testing.expect(try snapExists(alloc, &store, installed_snap));
+    try vfs.access(other);
+
+    // The two proposals apply after the scan found their objects: the
+    // table is listed and the snapshot, installed, is forgotten, and
+    // neither goes however long ago it was found. The file no entry
+    // named does.
+    try f.applyFlush(6, late.changes.items, late.newest_memtable_id);
+    unknowns.forget(.{ .kind = .snapshot, .id = young_snap });
+    try f.removeOrphans(&unknowns, 5000);
+    try std.testing.expect(try sstExists(alloc, &store, late_sst));
+    try std.testing.expect(try snapExists(alloc, &store, young_snap));
+    try std.testing.expect(!try sstExists(alloc, &store, young_junk));
+
+    // The snapshot it replaced was the installed one at each scan, so
+    // it is found only now, and is as young as that.
+    try f.findUnknowns(&unknowns, 9000, young_snap);
+    try std.testing.expectEqual(1, unknowns.first_seen_ms.count());
+    try f.removeOrphans(&unknowns, 8999);
+    try std.testing.expect(try snapExists(alloc, &store, installed_snap));
+    try f.removeOrphans(&unknowns, 9000);
+    try std.testing.expect(!try snapExists(alloc, &store, installed_snap));
+
+    // Nothing the manifest lists went, nor a file of another kind.
+    try std.testing.expect(try sstExists(alloc, &store, listed));
+    try std.testing.expect(try sstExists(alloc, &store, late_sst));
+    try vfs.access(other);
+}
+
+/// Write a file with SST `id`'s name that is no table.
+fn writeJunk(alloc: std.mem.Allocator, dir: String, id: u64) !void {
+    const path = try sstFilePath(alloc, dir, id);
+    defer alloc.free(path);
+    try vfs.writeFile(path, "not a real sst");
 }
 
 fn snapExists(alloc: std.mem.Allocator, store: *vfs.Store, id: u64) !bool {

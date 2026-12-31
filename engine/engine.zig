@@ -37,9 +37,9 @@ pub const SnapshotCfg = struct {
         .poll_interval_seconds = "How often the snapshot loop checks the" ++
             " criteria.",
         .orphan_min_age_seconds = "SST files the manifest does not know are" ++
-            " removed only once older than this and not written after the" ++
-            " snapshot; must exceed one compaction's window from first" ++
-            " output write to proposal.",
+            " removed once the leader has found them so for this long;" ++
+            " must exceed one compaction's window from first output" ++
+            " write to proposal.",
         .orphan_scan_interval_seconds = "How often the remote store is" ++
             " scanned for orphan SST files.",
         .max_txn_age_seconds = "How long an open transaction on any" ++
@@ -1205,9 +1205,10 @@ pub const Engine = struct {
     /// snapshot index has advanced since the last tick the leader unlinks
     /// the SSTs queued for deletion at or below it (`Forest.deleteFiles`)
     /// and the manifest object of the snapshot it saw installed before,
-    /// and every `orphan_scan_interval_seconds` it rescans the data
-    /// directory for files the manifest does not know
-    /// (`Forest.removeOrphans`); the first tick as leader runs a scan.
+    /// and every `orphan_scan_interval_seconds` it rescans the store
+    /// for files the manifest does not know (`removeOrphans`), which go
+    /// once a scan `orphan_min_age_seconds` back found them too; the
+    /// first tick as leader runs a scan.
     ///
     /// Leader-only because the store is shared: one node must own
     /// deletion. A follower's `to_delete` records accumulate until it
@@ -1242,6 +1243,12 @@ pub const Engine = struct {
         // `deleteFiles` takes; one this loop never saw, from before
         // it led, is the orphan scan's.
         var swept_object: u64 = 0;
+
+        // What the orphan scan found that the manifest does not know,
+        // and since when. It is kept while another node leads: what
+        // that one wrote is new here, or known once its entries apply.
+        var unknowns: zdb.forest.Unknowns = .{};
+        defer unknowns.deinit(self.allocator);
 
         while (!self.node.isShuttingDown()) {
             const cfg = self.snapshot_cfg.cur();
@@ -1284,9 +1291,11 @@ pub const Engine = struct {
                 true;
             if (all_installed and scan_due) {
                 last_scan_ms = now_ms;
-                const min_age_secs = cfg.orphan_min_age_seconds;
-                self.forest.removeOrphans(
-                    min_age_secs,
+                const min_age_ms = cfg.orphan_min_age_seconds * 1000;
+                self.removeOrphans(
+                    &unknowns,
+                    now_ms,
+                    now_ms - @as(i64, @intCast(min_age_ms)),
                     snap_object,
                 ) catch |err| {
                     log.warn("removeOrphans: {s}", .{@errorName(err)});
@@ -1301,6 +1310,33 @@ pub const Engine = struct {
                 log.warn("maybeProposeSnapshot: {s}", .{@errorName(err)});
             }
         }
+    }
+
+    /// One pass of the orphan scan: note at `now_ms` what the store
+    /// holds that the manifest does not know, and delete what was
+    /// first noted at or before `seen_by_ms` and is unknown still.
+    ///
+    /// Between the two an empty entry is proposed and applied.
+    /// Everything committed before it is applied by then, so no file
+    /// an entry names is unknown when the deletes run. It does not
+    /// commit on a node that was replaced before it proposed, which
+    /// then deletes nothing; a node that replaces this one later
+    /// writes its files after the names were noted.
+    fn removeOrphans(
+        self: *Engine,
+        unknowns: *zdb.forest.Unknowns,
+        now_ms: i64,
+        seen_by_ms: i64,
+        snap_object: u64,
+    ) !void {
+        try self.forest.findUnknowns(unknowns, now_ms, snap_object);
+        if (!unknowns.anySeenBy(seen_by_ms)) return;
+
+        try self.node.proposeAndWaitForApply(&.{}, .manifest);
+        // A snapshot installed meanwhile may be one noted above.
+        const installed = try snapshotObjectId(self.node.log.snapshot());
+        unknowns.forget(.{ .kind = .snapshot, .id = installed });
+        try self.forest.removeOrphans(unknowns, seen_by_ms);
     }
 
     /// The id of the manifest object `snap` names, 0 when there is no

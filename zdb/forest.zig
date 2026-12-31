@@ -636,6 +636,47 @@ pub const Memtables = struct {
     }
 };
 
+/// The objects in the store that the manifest does not know, each
+/// with the moment the orphan scan first found it
+/// (`Forest.findUnknowns`), on the clock of the node that scans.
+pub const Unknowns = struct {
+    pub const Kind = enum { sst, snapshot };
+    pub const Object = struct { kind: Kind, id: u64 };
+
+    first_seen_ms: std.AutoArrayHashMapUnmanaged(Object, i64) = .empty,
+
+    pub fn deinit(self: *Unknowns, alloc: std.mem.Allocator) void {
+        self.first_seen_ms.deinit(alloc);
+    }
+
+    /// `object`, found at `now_ms`: kept with the moment `earlier`
+    /// first found it, or with this one when it had not.
+    fn keep(
+        self: *Unknowns,
+        alloc: std.mem.Allocator,
+        earlier: *const Unknowns,
+        object: Object,
+        now_ms: i64,
+    ) !void {
+        const seen_ms = earlier.first_seen_ms.get(object) orelse now_ms;
+        try self.first_seen_ms.put(alloc, object, seen_ms);
+    }
+
+    /// `object` is known by now: the manifest object of a snapshot
+    /// installed since the scan found it.
+    pub fn forget(self: *Unknowns, object: Object) void {
+        _ = self.first_seen_ms.swapRemove(object);
+    }
+
+    /// Whether any was first found at or before `at_ms`.
+    pub fn anySeenBy(self: *const Unknowns, at_ms: i64) bool {
+        for (self.first_seen_ms.values()) |seen_ms| {
+            if (seen_ms <= at_ms) return true;
+        }
+        return false;
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Forest
 // ---------------------------------------------------------------------------
@@ -1466,112 +1507,122 @@ pub const Forest = struct {
         );
     }
 
-    /// Delete every SST-shaped object in the store that the manifest does
-    /// not know and that was last written at or before a cutoff, the
-    /// earlier of two moments:
-    ///   - `snapshot_ts`, 0 before the first snapshot, and then the scan
-    ///     removes nothing. A file written after it may belong to an
-    ///     entry the snapshot does not cover.
-    ///   - now minus `min_age_secs`. A file still being written is in no
-    ///     manifest yet, so this has to exceed one compaction's window
-    ///     from its first output write to its proposal.
+    /// List the store and keep in `unknowns` every SST-shaped object the
+    /// manifest does not know and every snapshot manifest object
+    /// (zdb/snapshot.zig) other than `snapshot_object`, the installed
+    /// snapshot's, 0 for none. One found by an earlier pass keeps the
+    /// moment it was first found, a new one gets `now_ms`, and one
+    /// that is gone or known by now is dropped.
+    ///
+    /// Unknown is not yet orphan: a table still being written, or
+    /// written and not yet proposed, is in no manifest either, and a
+    /// snapshot whose proposal is in flight is not the installed one.
+    /// `removeOrphans` takes what stayed unknown for long enough.
+    ///
+    /// An object's age is how long this node has found it, on the
+    /// clock the caller reads `now_ms` from. The store's stamp on it
+    /// is not read: a store whose clock steps back stamps a table
+    /// still being written as an old one, and so does a node's own
+    /// disk when its wall clock does. It also saves a stat for each.
+    pub fn findUnknowns(
+        self: *Forest,
+        unknowns: *Unknowns,
+        now_ms: i64,
+        snapshot_object: u64,
+    ) !void {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const arloc = arena.allocator();
+
+        var found: Unknowns = .{};
+        errdefer found.deinit(self.allocator);
+
+        const entries = try self.store.list(arloc, .names);
+        for (entries) |entry| {
+            const id = _snapshot.parseName(entry.name) orelse continue;
+            if (id == snapshot_object) continue;
+
+            const object: Unknowns.Object = .{ .kind = .snapshot, .id = id };
+            try found.keep(self.allocator, unknowns, object, now_ms);
+        }
+        for (try self.ground.manifest.unknownFiles(arloc, entries)) |id| {
+            const object: Unknowns.Object = .{ .kind = .sst, .id = id };
+            try found.keep(self.allocator, unknowns, object, now_ms);
+        }
+
+        unknowns.deinit(self.allocator);
+        unknowns.* = found;
+    }
+
+    /// Delete every object in `unknowns` first found at or before
+    /// `seen_by_ms` that is unknown still: an SST the manifest does
+    /// not list, and every snapshot manifest object left in it.
+    ///
+    /// The caller has applied every entry committed since
+    /// `findUnknowns` filled `unknowns`, and has taken out the object
+    /// of a snapshot installed since (`Engine.removeOrphans`), so a
+    /// file some entry names is known here. One being written is in no
+    /// entry yet: the time from `seen_by_ms` to now has to exceed a
+    /// compaction's window from its first output write to its
+    /// proposal, and a snapshot's from its object to its proposal.
     ///
     /// It catches three kinds of leftovers: files retired at or below the
     /// snapshot index before a crash (the `to_delete` map is not persisted, so
     /// `deleteFiles` will never hear of them again), partial files from a
     /// crash between writing an SST and proposing its manifest change, and
-    /// orphans from before file GC existed. The second kind is newer than
-    /// the cutoff when the node comes back, which is why the scan runs
-    /// periodically and not just at startup.
-    ///
-    /// The store is listed by name only, and only the objects the
-    /// manifest does not know are stat'ed: normally a handful out of
-    /// hundreds of thousands.
-    ///
-    /// A snapshot's manifest object (zdb/snapshot.zig) other than
-    /// `snapshot_object`, the installed snapshot's, goes at the same
-    /// cutoff: the leader deletes the one before as the next installs,
-    /// and this catches one a crash or a lost proposal left. One whose
-    /// proposal is still in flight is newer than the cutoff.
+    /// a snapshot's manifest object that a crash or a lost proposal
+    /// left: the leader deletes the one before as the next installs.
     pub fn removeOrphans(
         self: *Forest,
-        min_age_secs: u64,
-        snapshot_object: u64,
+        unknowns: *const Unknowns,
+        seen_by_ms: i64,
     ) !void {
-        // Whole seconds on the realtime clock, like a file's mtime.
-        const snapshot_hlc = utils.hlc.HLC.fromU64(self.snapshotTs());
-        const snapshot_s: i64 = snapshot_hlc.seconds;
-        const min_age_s: i64 = @intCast(min_age_secs);
-        const now_s = utils.timestampNow(.realtime, .secs);
-        const cutoff_s = @min(snapshot_s, now_s - min_age_s);
-
-        var snapshots: std.ArrayList(u64) = .empty;
-        defer snapshots.deinit(self.allocator);
-        const unknowns = blk: {
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena.deinit();
-            const arloc = arena.allocator();
-
-            const entries = try self.store.list(arloc, .names);
-            for (entries) |entry| {
-                const id = _snapshot.parseName(entry.name) orelse continue;
-                if (id == snapshot_object) continue;
-                try snapshots.append(self.allocator, id);
-            }
-            break :blk try self.ground.manifest.unknownFiles(
-                self.allocator,
-                entries,
-            );
-        };
-        defer self.allocator.free(unknowns);
-
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const arloc = arena.allocator();
 
-        var removed: usize = 0;
-        for (unknowns) |id| {
-            const name = try sstName(arloc, id);
-            // Gone between the listing and here: someone else's delete.
-            const st = self.store.stat(name) catch continue;
-            if (st.mtime_s > cutoff_s) continue;
+        var ssts: usize = 0;
+        var snapshots: usize = 0;
+        var it = unknowns.first_seen_ms.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.* > seen_by_ms) continue;
 
-            const deleted = self.removeFile(name, id) catch |err| {
-                log.warn(
-                    "removeOrphans: delete {s}: {s}",
-                    .{ name, @errorName(err) },
-                );
-                continue;
-            };
-            if (deleted) removed += 1;
-        }
-        if (removed > 0) log.info(
-            "removeOrphans: deleted {d} of {d} unknown SST(s) last " ++
-                "written at or before the cutoff",
-            .{ removed, unknowns.len },
-        );
+            const id = kv.key_ptr.id;
+            switch (kv.key_ptr.kind) {
+                .sst => {
+                    if (self.ground.manifest.knowsFile(id)) continue;
 
-        removed = 0;
-        for (snapshots.items) |id| {
-            const name = try _snapshot.objectName(arloc, id);
-            const st = self.store.stat(name) catch continue;
-            if (st.mtime_s > cutoff_s) continue;
-
-            self.store.delete(name) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                else => {
-                    log.warn(
-                        "removeOrphans: delete {s}: {s}",
-                        .{ name, @errorName(err) },
-                    );
-                    continue;
+                    const name = try sstName(arloc, id);
+                    const deleted = self.removeFile(name, id) catch |err| {
+                        log.warn(
+                            "removeOrphans: delete {s}: {s}",
+                            .{ name, @errorName(err) },
+                        );
+                        continue;
+                    };
+                    if (deleted) ssts += 1;
                 },
-            };
-            removed += 1;
+                .snapshot => {
+                    const name = try _snapshot.objectName(arloc, id);
+                    self.store.delete(name) catch |err| switch (err) {
+                        // Gone since the listing: someone else's delete.
+                        error.FileNotFound => continue,
+                        else => {
+                            log.warn(
+                                "removeOrphans: delete {s}: {s}",
+                                .{ name, @errorName(err) },
+                            );
+                            continue;
+                        },
+                    };
+                    snapshots += 1;
+                },
+            }
         }
-        if (removed > 0) log.info(
-            "removeOrphans: deleted {d} of {d} old snapshot object(s)",
-            .{ removed, snapshots.items.len },
+        if (ssts + snapshots > 0) log.info(
+            "removeOrphans: deleted {d} SST(s) and {d} snapshot " ++
+                "object(s) of {d} unknown",
+            .{ ssts, snapshots, unknowns.first_seen_ms.count() },
         );
     }
 
