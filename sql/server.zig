@@ -1461,10 +1461,7 @@ pub const Handler = struct {
         const kvs = try tx.wireKvs(a);
         if (kvs.len == 0) return;
         fiber.ctx().record("{d} kvs on the wire", .{kvs.len});
-        const node = self.srv.engine.node;
-        if (!node.isLeader() or node.standing.term != tx.term)
-            return error.LeaderChanged;
-        try self.srv.engine.proposeWrites(tx.ns, kvs, .apply);
+        try self.srv.engine.proposeWrites(tx.ns, kvs, tx.term, .apply);
     }
 
     /// Commit + shared reply mapping for DML: leader change → 40001

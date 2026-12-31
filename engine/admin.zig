@@ -1043,7 +1043,8 @@ pub const AdminServer = struct {
         kvs: []zdb_bufs.KeyValueStruct,
         comptime verb: String,
     ) !void {
-        self.engine.proposeWrites(ns, kvs, .commit) catch |err| switch (err) {
+        const eng = self.engine;
+        eng.proposeWrites(ns, kvs, null, .commit) catch |err| switch (err) {
             error.NotLeader => {
                 const leader = self.engine.node.getLeaderId() orelse 0;
                 log.info(verb ++ " rejected: not leader (leader={d})", .{leader});

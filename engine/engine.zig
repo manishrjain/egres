@@ -2254,11 +2254,30 @@ pub const Engine = struct {
     /// authority apply validates against). Callers pick `wait_for`:
     /// `.apply` when the writes must be locally readable on return
     /// (catalog rows), `.commit` when durable + ordered is enough.
-    pub fn proposeWrites(self: *Engine, namespace: u64, kvs: []zdb_bufs.KeyValueStruct, wait_for: Wait) !void {
+    /// `term`, when given, is the term the writes were made in, from
+    /// rows read under that leader's locks: a node that no longer
+    /// leads it proposes nothing, `error.LeaderChanged`.
+    pub fn proposeWrites(
+        self: *Engine,
+        namespace: u64,
+        kvs: []zdb_bufs.KeyValueStruct,
+        term: ?u64,
+        wait_for: Wait,
+    ) !void {
         // Every data proposal enters here: row commits, catalog rows,
         // index builds, the admin set and set_batch. The brake is applied
         // once, for all of them.
         self.applyWriteBackpressure(kvs);
+        // After the two waits a data proposal has, the brake and the
+        // boot's first memtable, which `Node.propose` then finds
+        // there: an election may come and go while either sleeps.
+        try self.node.waitReady();
+        if (term) |made_in| {
+            const node = self.node;
+            if (!node.isLeader() or node.standing.term != made_in)
+                return error.LeaderChanged;
+        }
+
         const payload = try encodeMutations(self.allocator, namespace, kvs);
         defer self.allocator.free(payload);
         fiber.ctx().record("mutations encoded, {d} bytes", .{payload.len});

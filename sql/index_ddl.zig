@@ -769,7 +769,7 @@ const IndexBuild = struct {
             &.{vdef},
         );
         const eng = self.handler.srv.engine;
-        try eng.proposeWrites(self.ns, rows, .apply);
+        try eng.proposeWrites(self.ns, rows, null, .apply);
         try self.handler.srv.forgetTable(base_key);
     }
 };
