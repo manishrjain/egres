@@ -17,7 +17,9 @@
 //!
 //! Credentials come from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY at
 //! init, plus AWS_SESSION_TOKEN when the keys are temporary (SSO, an
-//! assumed role). Local testing: SeaweedFS — `weed server -s3`.
+//! assumed role), unless the config carries them (`S3Config.keys`).
+//! Local testing: SeaweedFS — `weed server -s3`; under the simulation
+//! and in the unit tests, the store in sims3.zig.
 
 const std = @import("std");
 const fiber = @import("zfiber");
@@ -35,6 +37,32 @@ const page_size = _vfs.page_size;
 const max_put_bytes: u64 = 5 << 30; // single-PUT ceiling (S3 hard limit)
 const attempts_max = 3; // connect/5xx retries per request
 const idle_ttl_ms = 30_000; // drop idle conns older than this at checkout
+
+/// What a request is signed with.
+pub const Keys = struct {
+    access: String,
+    secret: String,
+    /// The session token of temporary keys; null for long-lived ones.
+    token: ?String = null,
+
+    /// The keys a deployment puts in the environment.
+    fn fromEnv() !Keys {
+        const ctx = utils.context.g();
+        const access = ctx.env("AWS_ACCESS_KEY_ID") orelse "";
+        const secret = ctx.env("AWS_SECRET_ACCESS_KEY") orelse "";
+        if (access.len == 0 or secret.len == 0) {
+            log.err("s3 store requires AWS_ACCESS_KEY_ID and " ++
+                "AWS_SECRET_ACCESS_KEY in the environment", .{});
+            return error.MissingCredentials;
+        }
+        const token = ctx.env("AWS_SESSION_TOKEN") orelse "";
+        return .{
+            .access = access,
+            .secret = secret,
+            .token = if (token.len > 0) token else null,
+        };
+    }
+};
 
 pub const S3Config = struct {
     /// Endpoint URL: `http://host[:port]` or `https://host[:port]`. The
@@ -56,6 +84,9 @@ pub const S3Config = struct {
     /// connection.
     max_inflight: u32 = 32,
     cache: _chunkcache.ChunkCache.Config = .{},
+    /// Null reads them from the environment. A test that runs its own
+    /// store hands them in: the environment is the whole process's.
+    keys: ?Keys = null,
 };
 
 pub const S3Store = struct {
@@ -77,7 +108,7 @@ pub const S3Store = struct {
     /// re-resolution (endpoint DNS rotation) is a recorded follow-up.
     dial_addr: fiber.net.IpAddress,
     use_tls: bool,
-    // Environ-backed slices: process lifetime, never freed.
+    // The store's own copies, in `arena`.
     access_key: String,
     secret_key: String,
     /// AWS_SESSION_TOKEN; null for long-lived keys.
@@ -112,14 +143,7 @@ pub const S3Store = struct {
         errdefer arena.deinit();
         const arloc = arena.allocator();
 
-        const ctx = utils.context.g();
-        const access = ctx.env("AWS_ACCESS_KEY_ID") orelse "";
-        const secret = ctx.env("AWS_SECRET_ACCESS_KEY") orelse "";
-        if (access.len == 0 or secret.len == 0) {
-            log.err("s3 store requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment", .{});
-            return error.MissingCredentials;
-        }
-        const token = ctx.env("AWS_SESSION_TOKEN") orelse "";
+        const keys = cfg.keys orelse try Keys.fromEnv();
         const ep = fiber.net.parseEndpoint(cfg.endpoint) catch {
             log.err("s3 endpoint must be http(s)://host[:port], got '{s}'", .{cfg.endpoint});
             return error.BadEndpoint;
@@ -151,9 +175,12 @@ pub const S3Store = struct {
                 try std.fmt.allocPrint(arloc, "{s}:{d}", .{ ep.host, ep.port }),
             .dial_addr = dial_addr,
             .use_tls = ep.tls,
-            .access_key = access,
-            .secret_key = secret,
-            .session_token = if (token.len > 0) token else null,
+            .access_key = try arloc.dupe(u8, keys.access),
+            .secret_key = try arloc.dupe(u8, keys.secret),
+            .session_token = if (keys.token) |token|
+                try arloc.dupe(u8, token)
+            else
+                null,
             .conns = try fiber.Channel(Slot).initAlloc(a, cfg.max_inflight),
             .cache = try _chunkcache.ChunkCache.init(a, cfg.cache),
         };
@@ -162,7 +189,7 @@ pub const S3Store = struct {
         // slot count, so a send can never block.
         for (0..cfg.max_inflight) |_| ret.conns.trySend(.{}) catch unreachable;
         if (ep.tls) {
-            const io = ctx.io;
+            const io = utils.context.g().io;
             ret.ca_bundle.rescan(a, io, std.Io.Timestamp.now(io, .real)) catch |err| {
                 log.err("loading system CA bundle failed: {s}", .{@errorName(err)});
                 return error.NoTrustRoots;

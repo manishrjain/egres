@@ -22,6 +22,8 @@ pub const BlockCache =
 pub const Object = store.Object;
 pub const sigv4 = @import("sigv4.zig");
 pub const s3 = @import("s3.zig");
+/// An S3 store for tests and the simulation; no server code names it.
+pub const sims3 = @import("sims3.zig");
 pub const lookahead = @import("lookahead.zig");
 pub const calibrate = @import("calibrate.zig");
 
