@@ -154,8 +154,10 @@ pub const Event = union(enum) {
 };
 
 pub const Config = struct {
-    /// Sent in BackendKeyData. We have no cancel support, so a
-    /// constant is fine; see TODO on encodeBackendKeyData in proto.zig.
+    /// Sent in BackendKeyData: the server's number for the
+    /// connection, which tells its sessions apart. No cancel is
+    /// supported, so the secret is a constant; see the TODO on
+    /// encodeBackendKeyData in proto.zig.
     backend_pid: u32 = 1,
     backend_secret: u32 = 0,
     /// Sent in ParameterStatus messages right after AuthenticationOk.

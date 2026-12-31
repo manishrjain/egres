@@ -171,6 +171,14 @@ pub const Server = struct {
         return self.sessions.count();
     }
 
+    /// Whether the session of connection `conn` is still here: until
+    /// its fiber returns, which is after the statement it was in. A
+    /// client whose socket died first learns nothing of that
+    /// statement, which may yet commit.
+    pub fn sessionOpen(self: *Server, conn: u64) bool {
+        return self.sessions.contains(conn);
+    }
+
     /// The Database for `ns`, created on first use and never deleted
     /// after — callers may hold the pointer without `databases_mu`. A
     /// txn must resolve this BEFORE reading its read_ts: once the
@@ -441,6 +449,7 @@ fn handleConn(self: *Server, id: u64, stream: fiber.net.Stream) void {
     var handler = Handler{
         .srv = self,
         .alloc = self.engine.allocator,
+        .conn = id,
     };
     // LIFO: deinit (roll back any open txn — locks released, pending
     // writes dropped) runs BEFORE the socket closes above. Covers clean
@@ -501,6 +510,8 @@ pub const Handler = struct {
     pub const Mode = enum { simple, extended };
 
     srv: *Server,
+    /// The connection's number, its key in `Server.sessions`.
+    conn: u64,
     /// Which protocol the statement in flight came in on. Set by the
     /// two entry points (onQuery, onExecute) before runStatement.
     mode: Mode = .simple,
@@ -603,10 +614,12 @@ pub const Handler = struct {
     /// ReadyForQuery here; an extended batch gets it from the state
     /// machine at Sync (see pgwire.driver).
     fn serve(self: *Handler, stream: *fiber.net.Stream) !void {
+        // The client is told the connection's number, the low half
+        // of it: enough to tell this server's open sessions apart.
         const session = try pgwire.Session.open(
             self.srv.engine.allocator,
             stream,
-            .{},
+            .{ .conn = .{ .backend_pid = @truncate(self.conn) } },
         );
         defer session.close();
         while (!session.closed()) {

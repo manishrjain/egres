@@ -52,6 +52,9 @@ pub const Client = struct {
     inbox: std.ArrayList(u8) = .empty,
     taken: usize = 0,
     outbox: std.ArrayList(u8) = .empty,
+    /// The low half of the server's number for this connection,
+    /// from BackendKeyData.
+    backend_pid: u32 = 0,
 
     /// Connects and starts a session on `database`: returns once the
     /// server is ready for a query.
@@ -81,7 +84,13 @@ pub const Client = struct {
                     return error.StartupRefused;
                 },
                 'Z' => return self,
-                // ParameterStatus, BackendKeyData, a notice.
+                'K' => {
+                    if (msg.body.len < 4) return error.Truncated;
+
+                    self.backend_pid =
+                        std.mem.readInt(u32, msg.body[0..4], .big);
+                },
+                // ParameterStatus, a notice.
                 else => {},
             }
         }

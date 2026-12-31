@@ -482,8 +482,8 @@ pub fn encodeParameterStatus(
 }
 
 /// BackendKeyData: tag 'K', body is int32(pid) + int32(secret_key).
-/// Used by the cancel-request flow. We send constant placeholders
-/// because libpq still expects the bytes during startup.
+/// Used by the cancel-request flow. The secret is a constant
+/// placeholder: libpq still expects the bytes during startup.
 /// TODO: support CancelRequest — track per-connection (pid, secret)
 /// and route a matching CancelRequest to the executor running on
 /// the original connection.

@@ -350,6 +350,10 @@ const sql_port = 5432;
 const converge_ms = 60_000;
 /// How often a waiting test looks again.
 const poll_ms = 20;
+/// Longer than a node takes to end a session whose client is gone,
+/// its statement held up by a store that is out: a wait past it
+/// fails the run.
+const session_end_ms = 120_000;
 
 /// One boot of a node: the store and the flags `egres/main.zig` hands
 /// to `Engine.open`, then its calls in its order, without the admin
@@ -565,7 +569,7 @@ const Cluster = struct {
     /// The leader each term had, as far as `watch` saw one.
     leaders: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     seen: std.ArrayList(Seen) = .empty,
-    /// What `watch` found wrong first.
+    /// What `watch` found wrong first, or a session's close.
     failed: ?anyerror = null,
     elections: u64 = 0,
     /// Manifest changes the boots so far skipped at apply.
@@ -1686,7 +1690,7 @@ const Cluster = struct {
 /// A client's connection to one node, and what that node was when it
 /// opened.
 const Session = struct {
-    cluster: *const Cluster,
+    cluster: *Cluster,
     client: pgwire.Client,
     member: *Member,
     db: String,
@@ -1698,7 +1702,7 @@ const Session = struct {
 
     /// Connects to `member`, which may be down or not listening yet,
     /// for a session in `db`, which it may not have.
-    fn open(cluster: *const Cluster, member: *Member, db: String) !Session {
+    fn open(cluster: *Cluster, member: *Member, db: String) !Session {
         const node = member.node() orelse return error.NodeDown;
         const term = node.standing.term;
         const boots = member.boots;
@@ -1729,8 +1733,34 @@ const Session = struct {
         };
     }
 
+    /// Closes the connection and waits for the node to end its side.
+    /// A statement whose client is gone runs on there, and may commit,
+    /// until the node finds the socket dead: only then is everything
+    /// the session will ever commit in a log.
     fn close(self: *Session) void {
         self.client.close();
+        const started = utils.coarseMs();
+        while (self.served()) : (fiber.sleepMs(1)) {
+            if (utils.coarseMs() - started < session_end_ms) continue;
+
+            log.err("node {d}: session {d} runs on {d} ms after its" ++
+                " client closed", .{
+                self.member.id, self.client.backend_pid, session_end_ms,
+            });
+            const cluster = self.cluster;
+            if (cluster.failed == null)
+                cluster.failed = error.SessionNeverEnded;
+            return;
+        }
+    }
+
+    /// Whether the node still runs its side of the session. A boot
+    /// numbers far fewer connections than the half of the number the
+    /// client was told can hold.
+    fn served(self: *const Session) bool {
+        if (self.member.boots != self.boots) return false;
+        const inst = self.member.boot orelse return false;
+        return inst.sqlsrv.sessionOpen(self.client.backend_pid);
     }
 
     /// Whether the node is no longer the leader this session opened
@@ -1967,8 +1997,10 @@ const Writer = struct {
         }
     }
 
-    /// The write a session starts with. A node that acknowledges it
-    /// leads a term no earlier than that of any write sent before, and
+    /// The write a session starts with. Every earlier session of this
+    /// writer has ended on its node (`Session.close`), so what it
+    /// sent is in a log or nowhere. A node that acknowledges this
+    /// write leads a term no earlier than that of any of those, and
     /// has applied its log up to it: every earlier write of this
     /// writer that will ever be committed is applied here.
     fn beat(self: *Writer, at: *Session, arloc: std.mem.Allocator) !void {
@@ -2751,7 +2783,7 @@ fn idOf(writer: u32, row: u32) u64 {
 /// the two, so a row put together from two versions does not read as
 /// one of them.
 fn memoOf(
-    cluster: *const Cluster,
+    cluster: *Cluster,
     arloc: std.mem.Allocator,
     id: u32,
     balance: i64,
@@ -2798,7 +2830,7 @@ fn seqOf(
 /// and its tables, on the leader: the writers' rows with an index
 /// that moves with every write, a row of `beat` for each writer and
 /// one for the brancher, and the bank.
-fn createTables(cluster: *const Cluster, lead: *Member) !void {
+fn createTables(cluster: *Cluster, lead: *Member) !void {
     var arena = std.heap.ArenaAllocator.init(cluster.alloc);
     defer arena.deinit();
     const arloc = arena.allocator();
@@ -2905,7 +2937,7 @@ fn insertAccounts(
 /// listens: it was elected while it ran. A node that is alone leads
 /// from its start, before it has applied its log and listens.
 fn openOnLeader(
-    cluster: *const Cluster,
+    cluster: *Cluster,
     lead: *Member,
     db: String,
 ) !Session {
@@ -2918,7 +2950,7 @@ fn openOnLeader(
 /// has by then is the lone node's writers' to check: `Writer.settle`
 /// reads there before any write.
 fn openWhenUp(
-    cluster: *const Cluster,
+    cluster: *Cluster,
     member: *Member,
     db: String,
 ) !Session {
@@ -4557,7 +4589,7 @@ fn execOnLeader(
 /// The rows of `late` on `member` as (id, n), read by key and through
 /// the index on `n`.
 fn expectLate(
-    cluster: *const Cluster,
+    cluster: *Cluster,
     member: *Member,
     want: []const [2]u64,
 ) !void {
