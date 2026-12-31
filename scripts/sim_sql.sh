@@ -10,9 +10,11 @@
 #   filter      a test name filter that matches one of the tests: two
 #               in one process would share the simulated network. One
 #               that starts with "BIG:" runs a slow test, such as the
-#               one with disk errors. "sim: sql keeps" and "sim: sql
-#               branches" are one node. The multi-node ones are
+#               one with disk errors. "sim: sql keeps", "sim: sql
+#               branches" and "sim: sql on S3" are one node. The
+#               multi-node ones are
 #               "sim: cluster keeps" (crashes and partitions),
+#               "sim: cluster on S3" (the store in S3, which fails),
 #               "sim: cluster branches" (a database, under failovers),
 #               "sim: cluster rides out a bad network",
 #               "sim: cluster rides out bad disks",

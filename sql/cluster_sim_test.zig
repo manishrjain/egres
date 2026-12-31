@@ -53,6 +53,13 @@
 //! run (`Brancher`). A branch is a `Site` with clients of its own, and
 //! must start as its source was at one moment.
 //!
+//! A shape may keep the store in S3 (`Shape.store`): a simulated one
+//! on a machine of its own (`vfs.sims3`), which each node reaches with
+//! the server's S3 client over the simulated network. Its rounds are
+//! requests that fail, answers that never come or come late, and with
+//! `bad_clocks` a clock of its own that steps: S3 takes no request
+//! dated more than 15 minutes from it.
+//!
 //! At the end every node is stopped cleanly and started again, and
 //! then the leader's WAL stops taking writes: that node must stop
 //! by itself once the log gives up, and with the disk working again
@@ -77,6 +84,7 @@ const String = utils.String;
 const Host = fiber.simnet.Host;
 const Faults = fiber.simdisk.Faults;
 const vfs = zdb.vfs;
+const sims3 = vfs.sims3;
 const log = std.log.scoped(.cluster_sim);
 
 const num_writers = 3;
@@ -103,8 +111,19 @@ const gone_code = "3D000";
 
 /// What one run does. The values here are the test every run of the
 /// suite includes: seconds per seed.
+/// Where the nodes keep their tables.
+const StoreKind = enum {
+    /// A directory: one every node opens, or the one node's own.
+    dir,
+    /// A bucket of the simulated S3.
+    s3,
+};
+
 const Shape = struct {
     nodes: u32 = 3,
+    /// With `s3` a round may also be the store's: requests that fail,
+    /// an outage, answers that are late.
+    store: StoreKind = .dir,
     /// How many of them the run adds itself, after the rest have
     /// agreed.
     late: u32 = 0,
@@ -127,6 +146,7 @@ const Shape = struct {
     bad_memory: bool = false,
     /// Wall clocks that step, a node's forward or back or every
     /// node's its own way, and step again when they are set right.
+    /// S3's steps too.
     bad_clocks: bool = false,
     /// The clients run this long before the disturbance, under it,
     /// and after it is over, and up to as long again each.
@@ -211,6 +231,41 @@ fn drawFaults() Faults {
     faults.shutdown = 0;
     return faults;
 }
+
+/// S3 with errors: each kind off one time in two, and else at 1%, 5%
+/// or 30% of its requests, so that some fail all three tries of one.
+fn drawS3Faults() sims3.Faults {
+    const rates = [_]u16{ 10, 50, 300 };
+    const rand = fiber.random();
+    var faults: sims3.Faults = .{};
+    inline for (@typeInfo(sims3.Faults).@"struct".field_names) |name| {
+        if (rand.boolean()) @field(faults, name) =
+            rates[rand.uintLessThan(usize, rates.len)];
+    }
+    faults.slow = 0;
+    return faults;
+}
+
+/// The simulated S3: its machine, and what the nodes sign with.
+const s3_addr = "10.0.1.1:9000";
+const s3_bucket = "depot";
+const s3_keys: vfs.s3.Keys = .{ .access = "AKIASIM", .secret = "sim" };
+/// How late a slow answer is.
+const s3_slow_ms = 400;
+/// How long a node waits on a connection to S3 that moves nothing.
+const s3_limit_ms: u64 = vfs.s3.idle_limit_ms;
+/// The longest S3 is out: the limit and half again, so a request's
+/// first try runs into it. No longer, and once a run: with the store
+/// out nothing is flushed or compacted, and the reads of a simulated
+/// second then take seconds of the machine's.
+const s3_outage_max_ms: u64 = s3_limit_ms + s3_limit_ms / 2;
+/// A node this far from the store's clock is refused, or soon will
+/// be: a minute under S3's bound, for the seconds a request is under
+/// way and the rounding of its date.
+const s3_skew_ms: u64 = (sims3.max_skew_s - 60) * 1000;
+/// A clock this far off may stay so after its round: two of them are
+/// then well within S3's bound of each other.
+const s3_skew_kept_ms: u64 = s3_skew_ms / 3;
 
 /// A directory on a disk that comes and goes: it works, has the errors
 /// it drew, or fails every op, each for a time it draws.
@@ -317,6 +372,7 @@ const Instance = struct {
     fn open(
         alloc: std.mem.Allocator,
         member: *const Member,
+        store_kind: StoreKind,
         store_dir: String,
         seeds: []const String,
         tick_ms: u32,
@@ -330,7 +386,15 @@ const Instance = struct {
         self.alloc = alloc;
 
         // One object store, and each node's own handle on it.
-        self.store = try vfs.Store.initFile(alloc, store_dir, vfs.g());
+        self.store = switch (store_kind) {
+            .dir => try vfs.Store.initFile(alloc, store_dir, vfs.g()),
+            .s3 => try vfs.Store.initS3(alloc, .{
+                .endpoint = "http://" ++ s3_addr,
+                .bucket = s3_bucket,
+                .prefix = "sim",
+                .keys = s3_keys,
+            }),
+        };
         errdefer self.store.deinit();
         self.zdb_live = try flags.Live(zdb.config.Config).create(
             alloc,
@@ -482,8 +546,14 @@ const Cluster = struct {
     net: *fiber.simnet.SimNet,
     clock: *fiber.simclock.SimClock,
     store_dir: String,
+    /// The store when it is S3; `store_dir` is then an empty
+    /// directory nothing opens.
+    s3: ?*sims3.SimS3 = null,
+    /// An S3 outage of this run has outlasted the client's limit.
+    outlasted: bool = false,
     /// The store is on the one node's own machine, and loses power
-    /// with it. Several nodes share one that never does.
+    /// with it. Several nodes share one that never does, and S3 is
+    /// no node's own.
     own_store: bool = false,
     /// Where each node's WAL directory is made.
     dir: String,
@@ -528,6 +598,9 @@ const Cluster = struct {
         if (self.removed) |*member| self.members.appendAssumeCapacity(
             member.*,
         );
+        // A node that stops waits for its requests to the store,
+        // which a run that failed may have left out.
+        if (self.s3 != null) self.mendStore() catch {};
         for (self.members.items) |*member| {
             if (member.boot) |inst| inst.close(member);
             self.alloc.destroy(member.mem);
@@ -609,6 +682,7 @@ const Cluster = struct {
         member.boot = try Instance.open(
             member.mem.allocator(),
             member,
+            self.shape.store,
             self.store_dir,
             seeds.items,
             self.shape.tick_ms,
@@ -811,10 +885,10 @@ const Cluster = struct {
     }
 
     /// Whether `member`'s disk, the store or its allocator has errors
-    /// at this moment.
+    /// at this moment, or S3 takes no request from it.
     fn faultsOn(self: *const Cluster, member: *const Member) bool {
         return member.wal_faults or self.store_faults or
-            member.mem.one_in != 0;
+            member.mem.one_in != 0 or self.refused(member);
     }
 
     /// One node, with nobody to lose its lead to or to fall behind.
@@ -1045,6 +1119,7 @@ const Cluster = struct {
             member.id, by_ms, self.clock.offsetMs(member.host) + by_ms,
         });
         try self.clock.step(member.host, by_ms);
+        self.markRefused();
     }
 
     /// Every node's wall clock steps, each by its own draw and its own
@@ -1057,13 +1132,48 @@ const Cluster = struct {
         }
     }
 
-    /// Every wall clock is set right: one that is off steps once more,
-    /// the other way.
-    fn mendClocks(self: *Cluster) !void {
+    /// S3's wall clock steps by `by_ms`, back when negative: every
+    /// object is stamped by it from here, and a node's request is
+    /// dated against it.
+    fn stepStoreClock(self: *Cluster, by_ms: i64) !void {
+        const host = self.s3.?.host;
+        log.info("the store's clock steps {d} ms, to {d} ms off", .{
+            by_ms, self.clock.offsetMs(host) + by_ms,
+        });
+        try self.clock.step(host, by_ms);
+        self.markRefused();
+    }
+
+    /// Whether S3 takes no request from `member`, with the clocks as
+    /// they are.
+    fn refused(self: *const Cluster, member: *const Member) bool {
+        const store = self.s3 orelse return false;
+        const apart_ms = self.clock.offsetMs(member.host) -
+            self.clock.offsetMs(store.host);
+        return @abs(apart_ms) > s3_skew_ms;
+    }
+
+    /// With the clocks as they are: a node S3 takes no request from
+    /// fails a statement that reads the store, and may not start.
+    fn markRefused(self: *Cluster) void {
+        for (self.members.items) |*member| {
+            if (self.refused(member)) member.faulty = true;
+        }
+    }
+
+    /// Every wall clock more than `kept_ms` off is set right: it steps
+    /// once more, the other way. S3 then takes every node's requests
+    /// again, which is a fault's end.
+    fn mendClocks(self: *Cluster, kept_ms: u64) !void {
+        self.lifecycle.lock(@src());
+        defer self.lifecycle.unlock();
         for (self.members.items) |*member| {
             const off_ms = self.clock.offsetMs(member.host);
-            if (off_ms != 0) try self.stepClock(member, -off_ms);
+            if (@abs(off_ms) > kept_ms) try self.stepClock(member, -off_ms);
         }
+        const store = self.s3 orelse return;
+        const off_ms = self.clock.offsetMs(store.host);
+        if (@abs(off_ms) > kept_ms) try self.stepStoreClock(-off_ms);
     }
 
     /// `member`'s WAL is on a disk with `rates`.
@@ -1080,6 +1190,44 @@ const Cluster = struct {
         for (self.members.items) |*member| member.faulty = true;
         self.store_faults = true;
         try self.disk.setFaults(self.store_dir, rates);
+    }
+
+    /// The store has errors: its disk at the rates it draws, or S3
+    /// failing requests at its own.
+    fn storeErrors(self: *Cluster) !void {
+        const store = self.s3 orelse return self.breakStore(drawFaults());
+        const faults = drawS3Faults();
+        log.info("the store has {any}", .{faults});
+        for (self.members.items) |*member| member.faulty = true;
+        self.store_faults = true;
+        store.setFaults(faults);
+    }
+
+    /// The store is out: its disk fails every op. S3 takes a request
+    /// and never answers it, or one time in two no node reaches it.
+    fn storeOutage(self: *Cluster) !void {
+        const store = self.s3 orelse return self.breakStore(dead_disk);
+        const cut = fiber.random().boolean();
+        log.info("the store {s}", .{
+            if (cut) "is cut off" else "answers nothing",
+        });
+        for (self.members.items) |*member| member.faulty = true;
+        self.store_faults = true;
+        if (!cut) return store.setOutage(true);
+
+        for (self.members.items) |member| {
+            try self.net.cut(member.host, store.host);
+            try self.net.cut(store.host, member.host);
+        }
+    }
+
+    /// S3 answers late: every request, or one in ten.
+    fn storeSlow(self: *Cluster) void {
+        const rate: u16 = if (fiber.random().boolean()) 1000 else 100;
+        log.info("the store answers {d} ms late, {d} times in 1000", .{
+            s3_slow_ms, rate,
+        });
+        self.s3.?.setFaults(.{ .slow = rate });
     }
 
     /// `member`'s WAL and the store are on disks that come and go for
@@ -1113,13 +1261,16 @@ const Cluster = struct {
             member.id,   wal.rates,     wal.outages,
             store.rates, store.outages,
         });
+        // S3 is on no disk: there the directory is one nothing
+        // opens, and only the WAL's changes are felt.
+        const on_disk = self.s3 == null;
         for (self.members.items) |*other| {
             other.faltering = true;
-            other.faulty = store.refuses() or
+            other.faulty = (on_disk and store.refuses()) or
                 (other == member and wal.refuses());
         }
         member.wal_faults = true;
-        self.store_faults = true;
+        self.store_faults = on_disk;
         try wal.enter(if (rand.boolean()) .works else .errors);
         try store.enter(if (rand.boolean()) .works else .errors);
 
@@ -1138,12 +1289,20 @@ const Cluster = struct {
         fiber.sleepMs(ms - elapsed_ms);
     }
 
-    /// The store the nodes share works again.
+    /// The store the nodes share works again: its directory's disk,
+    /// or S3, which answers every request. A link to S3 that was cut
+    /// is `mendNet`'s.
     fn mendStore(self: *Cluster) !void {
         std.debug.assert(!self.own_store);
+        // Before the lock: a node that is being stopped waits for the
+        // store's answers, with the lock held. A start that ran into
+        // the faults is over once the lock is had.
+        if (self.s3) |store| {
+            store.setFaults(.{});
+            store.setOutage(false);
+        } else try self.disk.setFaults(self.store_dir, .{});
         self.lifecycle.lock(@src());
         defer self.lifecycle.unlock();
-        try self.disk.setFaults(self.store_dir, .{});
         self.store_faults = false;
     }
 
@@ -2807,6 +2966,10 @@ const Disturbance = enum {
     store_errors,
     /// The store, failing every op.
     store_outage,
+    /// S3, answering late.
+    store_slow,
+    /// S3, its wall clock stepping forward or back.
+    store_clock,
     /// A node's WAL and the store on disks that come and go, each
     /// working, with errors or out for a time it draws.
     falter,
@@ -3309,16 +3472,32 @@ fn runRound(
         .wal_errors => try cluster.breakWal(victim, drawFaults()),
         .wal_outage => try cluster.breakWal(victim, dead_disk),
         .wal_shut => try cluster.breakWal(victim, .{ .shutdown = 1000 }),
-        .store_errors => try cluster.breakStore(drawFaults()),
-        .store_outage => try cluster.breakStore(dead_disk),
+        .store_errors => try cluster.storeErrors(),
+        .store_outage => try cluster.storeOutage(),
+        .store_slow => cluster.storeSlow(),
+        .store_clock => try cluster.stepStoreClock(
+            if (rand.boolean()) drawStep() else -drawStep(),
+        ),
         .falter, .falter_cut => {},
         .mem_errors => cluster.breakMem(victim),
         .clock_forward => try cluster.stepClock(victim, drawStep()),
         .clock_back => try cluster.stepClock(victim, -drawStep()),
         .clocks_apart => try cluster.spreadClocks(),
     }
-    const disturbed_ms = shape.disturbed_ms +
+    var disturbed_ms = shape.disturbed_ms +
         rand.uintLessThan(u64, shape.disturbed_ms);
+    // One S3 outage in three outlasts the client's limit on a silent
+    // connection, the first of a run that draws so: a try the nodes
+    // made is ended and made again, where a shorter outage is waited
+    // out.
+    if (what == .store_outage and cluster.s3 != null and
+        rand.uintLessThan(u8, 3) == 0 and !cluster.outlasted)
+    {
+        cluster.outlasted = true;
+        disturbed_ms = s3_limit_ms +
+            rand.uintLessThan(u64, s3_outage_max_ms - s3_limit_ms);
+        log.info("the store is out for {d} ms", .{disturbed_ms});
+    }
     switch (what) {
         .falter => try cluster.falter(victim, disturbed_ms),
         .falter_cut => {
@@ -3353,14 +3532,22 @@ fn runRound(
         .wal_outage,
         .wal_shut,
         .store_errors,
-        .store_outage,
         .falter,
         .falter_cut,
         => try cluster.mendDisks(),
+        .store_outage => {
+            cluster.mendNet();
+            try cluster.mendDisks();
+        },
+        .store_slow => try cluster.mendStore(),
         .mem_errors => cluster.mendMem(),
-        // One time in two the clocks stay off for the rounds after.
-        .clock_forward, .clock_back, .clocks_apart => {
-            if (rand.boolean()) try cluster.mendClocks();
+        // One time in two the clocks stay off for the rounds after,
+        // as far as S3 takes requests across them.
+        .clock_forward, .clock_back, .clocks_apart, .store_clock => {
+            if (rand.boolean())
+                try cluster.mendClocks(0)
+            else if (cluster.s3 != null)
+                try cluster.mendClocks(s3_skew_kept_ms);
         },
     }
     fiber.sleepMs(shape.healed_ms + rand.uintLessThan(u64, shape.healed_ms));
@@ -3469,6 +3656,25 @@ fn oneNode(shape: Shape) Shape {
 
 test "sim: sql keeps acknowledged statements across crashes" {
     try onCluster(oneNode(.{}), disturb);
+}
+
+// The store is S3, which fails requests, answers late or not at all,
+// and whose clock steps against the nodes' as theirs do against it.
+test "sim: cluster on S3 keeps acknowledged statements" {
+    try onCluster(.{
+        .rounds = 8,
+        .store = .s3,
+        .bad_clocks = true,
+    }, disturb);
+}
+
+// One node: a power cut takes its log and leaves the store.
+test "sim: sql on S3 keeps acknowledged statements" {
+    try onCluster(oneNode(.{
+        .rounds = 8,
+        .store = .s3,
+        .bad_clocks = true,
+    }), disturb);
 }
 
 // Minutes per seed, so opt-in (`--bigtest`): bodies larger than a
@@ -4445,12 +4651,18 @@ fn onCluster(
     const alloc = testing.allocator;
 
     // Four times what the waits of this shape add up to at their
-    // longest. A run past it is stuck and ends with its fibers
-    // printed. The runner's `--sim-until` is used when given.
+    // longest, where on S3 the longest disturbance is the outage that
+    // outlasts the client's limit. A run past it is stuck and ends
+    // with its fibers printed. The runner's `--sim-until` is used
+    // when given.
     const run_state = fiber.runtime().simState().?;
     const own_bound = run_state.opts.until_ms == null;
-    const round_max_ms = 2 * (shape.quiet_ms + shape.disturbed_ms +
-        shape.healed_ms) + 10_000;
+    const disturbed_max_ms = if (shape.store == .s3)
+        @max(2 * shape.disturbed_ms, s3_outage_max_ms)
+    else
+        2 * shape.disturbed_ms;
+    const round_max_ms = 2 * (shape.quiet_ms + shape.healed_ms) +
+        disturbed_max_ms + 10_000;
     if (own_bound) run_state.opts.until_ms = run_state.elapsedMs() +
         4 * (shape.rounds + 2) * round_max_ms;
     defer if (own_bound) {
@@ -4463,13 +4675,28 @@ fn onCluster(
     defer alloc.free(store_dir);
     try vfs.createDirPath(store_dir);
 
+    // Short pages, so that a listing takes several.
+    const s3: ?*sims3.SimS3 = if (shape.store == .s3)
+        try sims3.SimS3.start(alloc, .{
+            .listen_addr = s3_addr,
+            .bucket = s3_bucket,
+            .keys = s3_keys,
+            .page_keys = 7,
+            .slow_ms = s3_slow_ms,
+            .seed = fiber.random().int(u64),
+        })
+    else
+        null;
+    defer if (s3) |store| store.stop();
+
     var cluster: Cluster = .{
         .alloc = alloc,
         .disk = disk,
         .net = net,
         .clock = clock,
         .store_dir = store_dir,
-        .own_store = shape.nodes == 1,
+        .s3 = s3,
+        .own_store = shape.nodes == 1 and shape.store == .dir,
         .dir = tmp.path,
         .shape = shape,
     };
@@ -4503,6 +4730,9 @@ fn onCluster(
 
     for (cluster.members.items) |*member| cluster.halt(member);
     try testing.expectEqual(@as(u64, 0), cluster.stale_changes);
+    if (s3) |store| log.info("the store: {d} objects, {any}", .{
+        store.count(), store.statsNow(),
+    });
 }
 
 /// The clients against a cluster that is disturbed `shape.rounds`
@@ -4545,6 +4775,11 @@ fn disturb(
         .clock_forward, .clock_back, .clocks_apart,
         .clock_forward, .clock_back, .clocks_apart,
     });
+    if (shape.store == .s3) try kinds.appendSlice(alloc, &.{
+        .store_errors, .store_errors, .store_outage, .store_slow,
+    });
+    if (shape.store == .s3 and shape.bad_clocks)
+        try kinds.appendSlice(alloc, &.{ .store_clock, .store_clock });
 
     const rand = fiber.random();
     for (0..shape.rounds) |round| {
