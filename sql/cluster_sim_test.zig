@@ -90,6 +90,9 @@ const Shape = struct {
     bad_disks: bool = false,
     /// A node whose allocations fail.
     bad_memory: bool = false,
+    /// Wall clocks that step, a node's forward or back or every
+    /// node's its own way, and step again when they are set right.
+    bad_clocks: bool = false,
     /// The clients run this long before the disturbance, under it,
     /// and after it is over, and up to as long again each.
     quiet_ms: u64 = 400,
@@ -145,6 +148,15 @@ fn drawFaults() Faults {
     }
     faults.shutdown = 0;
     return faults;
+}
+
+/// How far a wall clock steps: under a raft tick, about an election
+/// timeout, past every age the sizes above set, or by hours.
+fn drawStep() i64 {
+    const sizes = [_]i64{ 50, 1500, 30_000, 7_200_000 };
+    const rand = fiber.random();
+    const size = sizes[rand.uintLessThan(usize, sizes.len)];
+    return size + rand.intRangeLessThan(i64, 0, size);
 }
 
 const raft_port = 7000;
@@ -291,6 +303,7 @@ const Cluster = struct {
     alloc: std.mem.Allocator,
     disk: *fiber.simdisk.SimDisk,
     net: *fiber.simnet.SimNet,
+    clock: *fiber.simclock.SimClock,
     store_dir: String,
     /// Where each node's WAL directory is made.
     dir: String,
@@ -684,6 +697,35 @@ const Cluster = struct {
                 member.id, member.mem.refused, member.mem.asked,
             });
             member.mem.one_in = 0;
+        }
+    }
+
+    /// `member`'s wall clock steps by `by_ms`, back when negative, as
+    /// an operator's `date` or a clock sync that steps does. Its
+    /// timers run on the monotonic clock, which goes on.
+    fn stepClock(self: *Cluster, member: *Member, by_ms: i64) !void {
+        log.info("node {d}: its clock steps {d} ms, to {d} ms off", .{
+            member.id, by_ms, self.clock.offsetMs(member.host) + by_ms,
+        });
+        try self.clock.step(member.host, by_ms);
+    }
+
+    /// Every node's wall clock steps, each by its own draw and its own
+    /// way: no two agree on the time from here on.
+    fn spreadClocks(self: *Cluster) !void {
+        for (self.members.items) |*member| {
+            const by_ms = drawStep();
+            const back = fiber.random().boolean();
+            try self.stepClock(member, if (back) -by_ms else by_ms);
+        }
+    }
+
+    /// Every wall clock is set right: one that is off steps once more,
+    /// the other way.
+    fn mendClocks(self: *Cluster) !void {
+        for (self.members.items) |*member| {
+            const off_ms = self.clock.offsetMs(member.host);
+            if (off_ms != 0) try self.stepClock(member, -off_ms);
         }
     }
 
@@ -2086,6 +2128,12 @@ const Disturbance = enum {
     store_outage,
     /// A node whose allocations fail, at the rate it draws.
     mem_errors,
+    /// A node whose wall clock steps forward.
+    clock_forward,
+    /// A node whose wall clock steps back.
+    clock_back,
+    /// Every node's wall clock steps, each its own way.
+    clocks_apart,
 };
 
 const Clients = struct {
@@ -2183,6 +2231,9 @@ fn runRound(
         .store_errors => try cluster.breakStore(drawFaults()),
         .store_outage => try cluster.breakStore(dead_disk),
         .mem_errors => cluster.breakMem(victim),
+        .clock_forward => try cluster.stepClock(victim, drawStep()),
+        .clock_back => try cluster.stepClock(victim, -drawStep()),
+        .clocks_apart => try cluster.spreadClocks(),
     }
     const disturbed_ms = shape.disturbed_ms +
         rand.uintLessThan(u64, shape.disturbed_ms);
@@ -2215,6 +2266,10 @@ fn runRound(
         .store_outage,
         => try cluster.mendDisks(),
         .mem_errors => cluster.mendMem(),
+        // One time in two the clocks stay off for the rounds after.
+        .clock_forward, .clock_back, .clocks_apart => {
+            if (rand.boolean()) try cluster.mendClocks();
+        },
     }
     fiber.sleepMs(shape.healed_ms + rand.uintLessThan(u64, shape.healed_ms));
 }
@@ -2296,6 +2351,10 @@ test "sim: cluster rides out allocations that fail" {
         .crashes = false,
         .bad_memory = true,
     }, disturb);
+}
+
+test "sim: cluster rides out clocks that step" {
+    try onCluster(.{ .rounds = 8, .bad_clocks = true }, disturb);
 }
 
 // Minutes per seed, so opt-in (`--bigtest`).
@@ -3146,6 +3205,7 @@ fn onCluster(
 ) !void {
     const disk = fiber.simDisk() orelse return error.SkipZigTest;
     const net = fiber.simNet() orelse return error.SkipZigTest;
+    const clock = fiber.simClock() orelse return error.SkipZigTest;
     const alloc = testing.allocator;
 
     // Four times what the waits of this shape add up to at their
@@ -3171,6 +3231,7 @@ fn onCluster(
         .alloc = alloc,
         .disk = disk,
         .net = net,
+        .clock = clock,
         .store_dir = store_dir,
         .dir = tmp.path,
         .tick_ms = shape.tick_ms,
@@ -3240,6 +3301,10 @@ fn disturb(
     });
     if (shape.bad_memory)
         try kinds.appendSlice(alloc, &.{ .mem_errors, .mem_errors });
+    if (shape.bad_clocks) try kinds.appendSlice(alloc, &.{
+        .clock_forward, .clock_back, .clocks_apart,
+        .clock_forward, .clock_back, .clocks_apart,
+    });
 
     const rand = fiber.random();
     for (0..shape.rounds) |round| {

@@ -15,6 +15,7 @@
 #               (crashes and partitions), "sim: cluster rides out a
 #               bad network", "sim: cluster rides out bad disks",
 #               "sim: cluster rides out allocations" (that fail),
+#               "sim: cluster rides out clocks" (that step),
 #               "sim: cluster takes" (a node that joins late),
 #               "sim: cluster goes on" (nodes that are removed),
 #               "sim: cluster never takes" (the id of one removed),
