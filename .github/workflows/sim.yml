@@ -39,8 +39,8 @@ jobs:
         variant: [errors, many-crashes, branches, long]
         shard: [0, 1]
         include:
-          # Five rounds: in five of six the disks come and go under
-          # the writers, and three of those five end in a power cut.
+          # Five rounds: in seven of eight the disks come and go under
+          # the writers, and six of those seven end in a power cut.
           - variant: errors
             filter: 'BIG: sim: sql rides'
             hours: 4
