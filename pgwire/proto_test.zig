@@ -1066,6 +1066,26 @@ test "ext: Describe(statement) emits ParameterDescription" {
     try testing.expect(saw_param_desc);
 }
 
+test "ext: Flush after an error sends it without a Sync" {
+    const a = std.testing.allocator;
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+
+    // Describe of a statement never parsed fails the batch.
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(a);
+    try input.appendSlice(a, &hexToBytes(startup_golden_hex));
+    try frame(a, &input, 'D', "Snope\x00");
+    try frame(a, &input, 'H', "");
+
+    var rdr = std.Io.Reader.fixed(input.items);
+    var s = try primedConnState(a, &rdr, &aw);
+    defer s.deinit();
+
+    // The driver writes out what is queued on this event.
+    try testing.expect(try s.nextEvent() == .flush);
+}
+
 test "ext: Close(statement) drops dependent portals" {
     const a = std.testing.allocator;
     var aw: std.Io.Writer.Allocating = .init(a);
